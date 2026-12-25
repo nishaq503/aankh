@@ -1,5 +1,33 @@
 {
   "skills": {
+    "caveman": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "b51af74aacdadbc3c2d6bb79f05db58dc521854b87f7ffabd48faf286a81ed31",
+      "skillPath": "skills/caveman/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
+    "caveman-compress": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "fe66a5fe14b80da85b027dcefccf5618aa5cf84ec2c21b7b1e454c489618c259",
+      "skillPath": "skills/caveman-compress/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
+    "code-review": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "1bcd7a01fbe7aac807def8ae9248b2c30ee8ccf0c4b66971de1b2f44eb8fcd9f",
+      "skillPath": "skills/code-review/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
+    "codebase-design": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "d40f025dc1b0f2020663260f38f2bcb8d6ed3523afb11e5fda624b01238677e8",
+      "skillPath": "skills/codebase-design/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
     "domain-modeling": {
       "commit": "41ed78fbe7b692e2f384074b66fbb2548832bdac",
       "computedHash": "0309daaa3e5520b6a1d9c8496bb20284c478748148910730294311ee5690e364",
@@ -21,6 +49,41 @@
       "source": "nishaq503/agents-skills",
       "sourceType": "github"
     },
+    "impeccable": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "b8aa2b17eacffd2d44122e1fe104c456d1998e3a8272a8ad33329980e9b2113a",
+      "skillPath": "skills/impeccable/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
+    "implement": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "62be85c2864040b54ed175f14b4765ae53183f3404b487f0b7a8b06f4c2df0b8",
+      "skillPath": "skills/implement/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
+    "implement-spec": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "983bc63ce4a72365704441a9078e12e0038ed6fb3f02c19b30a8d429ede7b7dd",
+      "skillPath": "skills/implement-spec/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
+    "megacave": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "d38301dd11ffdbf9c876cb5a15ff245a31fe7806a29f7800e7fbe44fc306fd62",
+      "skillPath": "skills/megacave/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
+    "ponytail": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "56d72677aca02689ac89bd48734e8c19b40ab86716d1257eaf5f1238b43cda6b",
+      "skillPath": "skills/ponytail/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
     "prototype": {
       "commit": "41ed78fbe7b692e2f384074b66fbb2548832bdac",
       "computedHash": "3401d13909707b567ebffae8759651699929ab1a4a771b71a2de9730712c6361",
@@ -32,6 +95,34 @@
       "commit": "41ed78fbe7b692e2f384074b66fbb2548832bdac",
       "computedHash": "7662666af51f8b1672ed7d88360d4b82656da21bb7b11c49e956eeb3036b85d5",
       "skillPath": "skills/research/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
+    "rust-skills": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "eb4cf75480d31d48bd1ff4f4ac7d9eabe19b50e294d3166fc558b9d8adf526c4",
+      "skillPath": "skills/rust-skills/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
+    "setup-matt-pocock-skills": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "9374516d587925001361f819bf849fbd023255deaf8b0b33d1e26fc2f1b50d05",
+      "skillPath": "skills/setup-matt-pocock-skills/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
+    "tdd": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "bffd3030bb0bf970d839dbff3e643492a45932d2a33e61edc8f193f4f69159a1",
+      "skillPath": "skills/tdd/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
+    "ultracave": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "b9814ef35fbc9f4359f682c7f2e4944b30428f8c8d79463efa070f99fffaa453",
+      "skillPath": "skills/ultracave/SKILL.md",
       "source": "nishaq503/agents-skills",
       "sourceType": "github"
     },
