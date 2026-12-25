@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-wasm:
+    name: Format, Lint & WASM Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "wasm-lint"
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Check Dioxus frontend (wasm32)
+        run: cargo check -p aankh-ui --target wasm32-unknown-unknown
+
+  headless-matrix:
+    name: Headless Crates (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "headless-${{ matrix.os }}"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Clippy (headless crates)
+        run: >
+          cargo clippy
+          -p aankh-protocol
+          -p aankh-core
+          -p aankh-slack
+          -p aankhd
+          --all-targets -- -D warnings
+
+      - name: Test (headless crates)
+        run: >
+          cargo nextest run
+          -p aankh-protocol
+          -p aankh-core
+          -p aankh-slack
+          -p aankhd
+
+  desktop-check:
+    name: Desktop Build Check (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux WebKitGTK dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "desktop-${{ matrix.os }}"
+
+      - name: Install Dioxus CLI
+        uses: taiki-e/install-action@v2
+        with:
+          tool: dioxus-cli
+
+      - name: Build Dioxus frontend
+        working-directory: crates/aankh-ui
+        run: dx build --release
+
+      - name: Check Tauri desktop host
+        run: cargo clippy -p aankh-desktop --all-targets -- -D warnings
