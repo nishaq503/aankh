@@ -10,37 +10,37 @@ Four phases — daemon → protocol → core → cockpit — cut into session-si
 
 ### Phase 1 — daemon
 
-| ID | Milestone | Scope | Demo |
-|----|-----------|-------|------|
-| M1 | Scaffold | Workspace root + stub crates (aankh-protocol, aankh-core, aankhd, adapter, cockpit); ci.yml (lint, fmt, clippy, nextest, headless-isolation check); `aankh.toml` parsing; Node keygen at install; service install (systemd unit / LaunchDaemon, dedicated `aankh` user) | `aankhd` installed as a service, config + key present |
-| M2 | Node baseline | Supervisor OS probes (NVML on Linux; pressure + unified memory + swap on macOS); bundled adapter binary + first engine profile (spawn + attach, stdio handshake + loopback HTTP contract); normalized engine record; telemetry to local SQLite (raw / rollup / high-water) | Real engine supervised, metrics queryable |
+| ID  | Milestone     | Scope                                                                                                                                                                                                                                                                      | Demo                                                  |
+| --- | ------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
+| M1  | Scaffold      | Workspace root + stub crates (aankh-protocol, aankh-core, aankhd, adapter, cockpit); ci.yml (lint, fmt, clippy, nextest, headless-isolation check); `aankh.toml` parsing; Node keygen at install; service install (systemd unit / LaunchDaemon, dedicated `aankh` user)    | `aankhd` installed as a service, config + key present |
+| M2  | Node baseline | Supervisor OS probes (NVML on Linux; pressure + unified memory + swap on macOS); bundled adapter binary + first engine profile (spawn + attach, stdio handshake + loopback HTTP contract); normalized engine record; telemetry to local SQLite (raw / rollup / high-water) | Real engine supervised, metrics queryable             |
 
 ### Phase 2 — protocol
 
-| ID | Milestone | Scope | Demo |
-|----|-----------|-------|------|
-| M3 | Wire + identity | Wire envelope (epoch, node_id, seq, high-water acks); ed25519 challenge-response; Introduction / Roster propagation + revocation (CLI-driven until the cockpit exists); hub↔daemon channel; un-admitted keys discovery-only | Handshake + roster between two machines |
-| M4 | Outbox + push | Outbox (quotas, group-commit); durable acks; telemetry push (5 s default) + node-driven backfill; epoch enforcement on every channel | Two Nodes, telemetry flowing to a Hub-role aankhd, stale epoch rejected loudly |
+| ID  | Milestone       | Scope                                                                                                                                                                                                                       | Demo                                                                           |
+| --- | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| M3  | Wire + identity | Wire envelope (epoch, node_id, seq, high-water acks); ed25519 challenge-response; Introduction / Roster propagation + revocation (CLI-driven until the cockpit exists); hub↔daemon channel; un-admitted keys discovery-only | Handshake + roster between two machines                                        |
+| M4  | Outbox + push   | Outbox (quotas, group-commit); durable acks; telemetry push (5 s default) + node-driven backfill; epoch enforcement on every channel                                                                                        | Two Nodes, telemetry flowing to a Hub-role aankhd, stale epoch rejected loudly |
 
 ### Phase 3 — core
 
-| ID | Milestone | Scope | Demo |
-|----|-----------|-------|------|
-| M5 | Hub state: registry + telemetry | Node registry; telemetry store (tiered retention, rollups, persistent high-water); Lab config (tier set, Role mappings, footprint hints) in the hub state DB | Hub holds registry, telemetry, Lab config |
-| M6 | Run engine | Workflow model (Dependencies hard/soft + minimums, Loopback edges, Branch edges, Iteration budgets); Crystallization; 8-state Run machine; retries (default 3, any eligible Node); worker-pool instantiation; reconcile-on-restart via outbox redelivery | Authored workflow with a loop + branch runs headless |
-| M7 | HITL + recovery | HITL queue; Cascade recovery (cancel / re-run / force-proceed / edit); Reframing; runtime requests; one-shot retry-tier override | Unmet minimum skips, pauses for a recovery decision, resumes |
-| M8 | Router | Model role resolution; strict top-candidate mapping; dynamic dispatch (filter: epoch / serve-load / memory-fit / cap; score: residency → headroom → pressure → load); hub-triggered loads; Queued + reason; hard pins; tags display-only | Step lands on the right Node/Engine by role |
-| M9 | Promotion + handoff | Promotion (acquire → swap → demote); handoff channels (direct default, storage fallback, Node-outbox last resort); hub→storage replication; epoch bump | Promotion between two machines with state handoff |
-| M10 | Storage capability | Registry + Source spec resolution; weight-cache LRU tiers (upload-on-use, native registry pull); eviction floor + in-use pins; Run artifacts + provenance run-tree (outbox-backed); human purge + disk-pressure prompt | Weights flow toward the cluster; provenance lands on storage |
+| ID  | Milestone                       | Scope                                                                                                                                                                                                                                                    | Demo                                                         |
+| --- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------ |
+| M5  | Hub state: registry + telemetry | Node registry; telemetry store (tiered retention, rollups, persistent high-water); Lab config (tier set, Role mappings, footprint hints) in the hub state DB                                                                                             | Hub holds registry, telemetry, Lab config                    |
+| M6  | Run engine                      | Workflow model (Dependencies hard/soft + minimums, Loopback edges, Branch edges, Iteration budgets); Crystallization; 8-state Run machine; retries (default 3, any eligible Node); worker-pool instantiation; reconcile-on-restart via outbox redelivery | Authored workflow with a loop + branch runs headless         |
+| M7  | HITL + recovery                 | HITL queue; Cascade recovery (cancel / re-run / force-proceed / edit); Reframing; runtime requests; one-shot retry-tier override                                                                                                                         | Unmet minimum skips, pauses for a recovery decision, resumes |
+| M8  | Router                          | Model role resolution; strict top-candidate mapping; dynamic dispatch (filter: epoch / serve-load / memory-fit / cap; score: residency → headroom → pressure → load); hub-triggered loads; Queued + reason; hard pins; tags display-only                 | Step lands on the right Node/Engine by role                  |
+| M9  | Promotion + handoff             | Promotion (acquire → swap → demote); handoff channels (direct default, storage fallback, Node-outbox last resort); hub→storage replication; epoch bump                                                                                                   | Promotion between two machines with state handoff            |
+| M10 | Storage capability              | Registry + Source spec resolution; weight-cache LRU tiers (upload-on-use, native registry pull); eviction floor + in-use pins; Run artifacts + provenance run-tree (outbox-backed); human purge + disk-pressure prompt                                   | Weights flow toward the cluster; provenance lands on storage |
 
 ### Phase 4 — cockpit
 
-| ID | Milestone | Scope | Demo |
-|----|-----------|-------|------|
-| M11 | Cockpit shell + telemetry | UI stack decision; Tauri host scaffold (pure UI client over the wire); telemetry cards + sparklines; Node gauges with high-water ticks | Live telemetry in the cockpit |
-| M12 | Workflow editor | Free canvas per the prototype (drag / wire / inspector, wheel zoom + boxes that open up, named ports, orange loop edges); edge popover (hard/soft + minimum); production edge-routing algorithm | Author the M6 workflow in the UI |
-| M13 | Run viewer + HITL | Runs list (CompletedWithFailures visually distinct); live DAG viewer (state colors, cascade highlight, step panel); HITL queue + modal (exchange thread, in-place Reframe, recovery choices) | Watch a Run and resolve its HITL decision in the UI |
-| M14 | Operator surfaces | Lab config editor; Introduction / revocation UI; Promotion flow; alert set (join failures, stale-epoch, shed telemetry, attached-engine down, disk-pressure prompt) | Full v0.1 feature parity → cut v0.1.0 |
+| ID  | Milestone                 | Scope                                                                                                                                                                                           | Demo                                                |
+| --- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| M11 | Cockpit shell + telemetry | UI stack decision; Tauri host scaffold (pure UI client over the wire); telemetry cards + sparklines; Node gauges with high-water ticks                                                          | Live telemetry in the cockpit                       |
+| M12 | Workflow editor           | Free canvas per the prototype (drag / wire / inspector, wheel zoom + boxes that open up, named ports, orange loop edges); edge popover (hard/soft + minimum); production edge-routing algorithm | Author the M6 workflow in the UI                    |
+| M13 | Run viewer + HITL         | Runs list (CompletedWithFailures visually distinct); live DAG viewer (state colors, cascade highlight, step panel); HITL queue + modal (exchange thread, in-place Reframe, recovery choices)    | Watch a Run and resolve its HITL decision in the UI |
+| M14 | Operator surfaces         | Lab config editor; Introduction / revocation UI; Promotion flow; alert set (join failures, stale-epoch, shed telemetry, attached-engine down, disk-pressure prompt)                             | Full v0.1 feature parity → cut v0.1.0               |
 
 ## First engine profile
 

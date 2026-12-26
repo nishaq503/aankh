@@ -6,24 +6,24 @@ To ship **`aankh`** (Tauri v2 + Dioxus Desktop Hub) and **`aankhd`** (Headless W
 
 ## 1. Cross-Platform Target Matrix
 
-| Component | Linux | macOS | Windows |
-| :--- | :--- | :--- | :--- |
-| **`aankhd`** *(Worker Daemon)* | `x86_64-unknown-linux-gnu`<br>`aarch64-unknown-linux-gnu`<br>`x86_64-unknown-linux-musl` | `aarch64-apple-darwin` *(Apple Silicon)*<br>`x86_64-apple-darwin` *(Intel)* | `x86_64-pc-windows-msvc`<br>`aarch64-pc-windows-msvc` |
-| **`aankh-desktop`** *(Tauri v2 Hub)* | `.deb`, `.rpm`, `.AppImage`<br>(`x86_64` & `aarch64`) | `.dmg` (`universal-apple-darwin`<br>or `aarch64` + `x86_64`) | `.msi` & NSIS `.exe`<br>(`x86_64-pc-windows-msvc`) |
+| Component                            | Linux                                                                                    | macOS                                                                       | Windows                                               |
+| :----------------------------------- | :--------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------- | :---------------------------------------------------- |
+| **`aankhd`** _(Worker Daemon)_       | `x86_64-unknown-linux-gnu`<br>`aarch64-unknown-linux-gnu`<br>`x86_64-unknown-linux-musl` | `aarch64-apple-darwin` _(Apple Silicon)_<br>`x86_64-apple-darwin` _(Intel)_ | `x86_64-pc-windows-msvc`<br>`aarch64-pc-windows-msvc` |
+| **`aankh-desktop`** _(Tauri v2 Hub)_ | `.deb`, `.rpm`, `.AppImage`<br>(`x86_64` & `aarch64`)                                    | `.dmg` (`universal-apple-darwin`<br>or `aarch64` + `x86_64`)                | `.msi` & NSIS `.exe`<br>(`x86_64-pc-windows-msvc`)    |
 
 ---
 
 ## 2. Registry & Package Manager Channels
 
-| Channel | User Install Command | Packaging Mechanism |
-| :--- | :--- | :--- |
-| **GitHub Releases + Installers** | `curl -fsSL .../install.sh \| sh`<br>`irm .../install.ps1 \| iex` | `cargo-dist` auto-generates shell & PowerShell installers + SHA-256 checksums for `aankhd`; `tauri-action` builds native desktop installers for `aankh-desktop`. |
-| **Homebrew (macOS & Linux)** | `brew install <you>/tap/aankhd`<br>`brew install --cask <you>/tap/aankh` | Maintain a `homebrew-tap` repository. `cargo-dist` auto-updates the `aankhd` formula on every tag; add a Cask pointing to the macOS `.dmg` for `aankh`. |
-| **npm / npx (All OSes)** | `npx aankhd join ...`<br>`npm i -g aankhd` | Publish a lightweight `aankhd` wrapper package using `optionalDependencies` (`@aankh/cli-linux-x64`, `@aankh/cli-darwin-arm64`, `@aankh/cli-win32-x64`, etc.) that executes the precompiled Rust binary directly. |
-| **crates.io (Rust Devs)** | `cargo install aankhd`<br>`cargo binstall aankhd` | Publish `aankh-protocol` and `aankhd` to crates.io. Including `[package.metadata.binstall]` lets `cargo binstall` fetch precompiled GitHub Release archives instead of compiling from source. |
-| **Windows Package Managers** | `scoop install aankhd`<br>`winget install aankh` | `cargo-dist` updates a Scoop bucket manifest automatically; `vedantmgoyal9/winget-releaser` submits PRs to `winget-pkgs` on each release tag. |
-| **Container Registries** | `docker run -d ghcr.io/<you>/aankhd` | Multi-arch (`linux/amd64`, `linux/arm64`) images pushed to **GHCR** and **Docker Hub** for GPU worker nodes using Docker/Podman. |
-| **Arch Linux (AUR)** | `yay -S aankh-bin aankhd-bin` | Repackage precompiled Linux release binaries in `-bin` PKGBUILDs so Arch users avoid compiling WebKitGTK or Rust locally. |
+| Channel                          | User Install Command                                                     | Packaging Mechanism                                                                                                                                                                                               |
+| :------------------------------- | :----------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **GitHub Releases + Installers** | `curl -fsSL .../install.sh \| sh`<br>`irm .../install.ps1 \| iex`        | `cargo-dist` auto-generates shell & PowerShell installers + SHA-256 checksums for `aankhd`; `tauri-action` builds native desktop installers for `aankh-desktop`.                                                  |
+| **Homebrew (macOS & Linux)**     | `brew install <you>/tap/aankhd`<br>`brew install --cask <you>/tap/aankh` | Maintain a `homebrew-tap` repository. `cargo-dist` auto-updates the `aankhd` formula on every tag; add a Cask pointing to the macOS `.dmg` for `aankh`.                                                           |
+| **npm / npx (All OSes)**         | `npx aankhd join ...`<br>`npm i -g aankhd`                               | Publish a lightweight `aankhd` wrapper package using `optionalDependencies` (`@aankh/cli-linux-x64`, `@aankh/cli-darwin-arm64`, `@aankh/cli-win32-x64`, etc.) that executes the precompiled Rust binary directly. |
+| **crates.io (Rust Devs)**        | `cargo install aankhd`<br>`cargo binstall aankhd`                        | Publish `aankh-protocol` and `aankhd` to crates.io. Including `[package.metadata.binstall]` lets `cargo binstall` fetch precompiled GitHub Release archives instead of compiling from source.                     |
+| **Windows Package Managers**     | `scoop install aankhd`<br>`winget install aankh`                         | `cargo-dist` updates a Scoop bucket manifest automatically; `vedantmgoyal9/winget-releaser` submits PRs to `winget-pkgs` on each release tag.                                                                     |
+| **Container Registries**         | `docker run -d ghcr.io/<you>/aankhd`                                     | Multi-arch (`linux/amd64`, `linux/arm64`) images pushed to **GHCR** and **Docker Hub** for GPU worker nodes using Docker/Podman.                                                                                  |
+| **Arch Linux (AUR)**             | `yay -S aankh-bin aankhd-bin`                                            | Repackage precompiled Linux release binaries in `-bin` PKGBUILDs so Arch users avoid compiling WebKitGTK or Rust locally.                                                                                         |
 
 ---
 
@@ -97,7 +97,7 @@ const PLATFORMS = {
   "linux-arm64": "@aankh/cli-linux-arm64/bin/aankhd",
   "darwin-arm64": "@aankh/cli-darwin-arm64/bin/aankhd",
   "darwin-x64": "@aankh/cli-darwin-x64/bin/aankhd",
-  "win32-x64": "@aankh/cli-win32-x64/bin/aankhd.exe"
+  "win32-x64": "@aankh/cli-win32-x64/bin/aankhd.exe",
 };
 
 const key = `${process.platform}-${process.arch}`;
@@ -159,9 +159,9 @@ CMD ["run"]
    Run `cargo dist init` and select `github`, `homebrew`, `shell`, `powershell`, and `npm` installers. It generates `.github/workflows/release-daemon.yml` with Windows (`.zip` + `.ps1`), macOS, and Linux targets pre-wired.
 2. **Add Windows + Universal macOS to `release-desktop.yml`:**
    Expand the `tauri-action` matrix to include:
-   * `macos-15` (`--target universal-apple-darwin`) → `.dmg` + `.app.tar.gz`
-   * `ubuntu-latest` → `.deb`, `.rpm`, `.AppImage`
-   * `windows-latest` → `.msi` + NSIS `.exe`
+   - `macos-15` (`--target universal-apple-darwin`) → `.dmg` + `.app.tar.gz`
+   - `ubuntu-latest` → `.deb`, `.rpm`, `.AppImage`
+   - `windows-latest` → `.msi` + NSIS `.exe`
 3. **Publish Order on Tag Push:**
    1. Compile all platform binaries (`Linux x64/arm64`, `macOS arm64/x64`, `Windows x64/arm64`).
    2. Upload archives + checksums to GitHub Releases.

@@ -37,7 +37,7 @@ bundled `llama-server` binary as a child process per loaded model and talks to i
   `OLLAMA_KEEP_ALIVE`; per-request `keep_alive` override, `0` means unload immediately —
   `server/routes.go` handles `keep_alive: 0` explicitly). The scheduler caps concurrent loaded models
   (`OLLAMA_MAX_LOADED_MODELS`, defaulting to a per-GPU heuristic) and evicts LRU runners to make room;
-  on load failure it may evict *all* models once and retry, explicitly to prevent infinite retry
+  on load failure it may evict _all_ models once and retry, explicitly to prevent infinite retry
   loops. Manifests can declare preferred engine "runners" (variants), and the scheduler selects among
   them per model.
   (https://github.com/ollama/ollama/blob/main/server/sched.go,
@@ -95,7 +95,7 @@ Key contract details visible in that supervisor:
   (4 lines) so the user sees a cause, not "connection refused". Exit status is rendered per-platform
   (NTSTATUS hex on Windows, signal name on Unix).
 - **Load/unload lifecycle**: load is polled to completion; `/models/unload` returns once shutdown is
-  *initiated*, so the supervisor polls until actually unloaded (bounded wait). Load progress is
+  _initiated_, so the supervisor polls until actually unloaded (bounded wait). Load progress is
   consumed from an SSE stream (`/models/sse`): ordered `status_change` events (`loading`, `loaded`,
   `unloaded` with exit code) plus a `progress` payload with `current` stage, `stages` list, and
   `value` fraction. SSE ordering makes a post-`loading` `unloaded` transition definitively this
@@ -123,7 +123,7 @@ to a worker node's backend in distributed mode).
   and inference, provide top-level `run.sh`, publish to a registry/gallery. Templates exist for
   Python, Go, C++. (https://localai.io/docs/models/backends)
 - **Crash isolation**: backends are separate processes by construction; a hung or stuck backend is
-  detected by a *busy watchdog* (terminate models processing too long) and an *idle watchdog*
+  detected by a _busy watchdog_ (terminate models processing too long) and an _idle watchdog_
   (unload models unused for a TTL). Graceful shutdown waits up to 30 s for in-flight requests and
   returns a "model is still busy" error; `LOCALAI_FORCE_BACKEND_SHUTDOWN` escalates to process
   termination, skipping the backend `Free()` RPC.
@@ -142,7 +142,7 @@ to a worker node's backend in distributed mode).
   "proves that the build starts and listens. It loads no model."
   (https://localai.io/docs/models/backends)
 
-## 4. LM Studio: the engine host *is* the control plane's HTTP API
+## 4. LM Studio: the engine host _is_ the control plane's HTTP API
 
 LM Studio inverts the relationship: the desktop app hosts engines internally and exposes a local
 server (`lms server start`, or the headless `llmster` service on Linux) that external apps use.
@@ -170,11 +170,11 @@ Relevant contract surface:
 
 vLLM and SGLang are not sidecar-managed by a desktop app; they are deployed as standalone
 OpenAI-compatible servers (Docker/K8s/bare metal) that higher-level orchestrators treat as services.
-Their contribution to the contract question is the *readiness and abort vocabulary* an orchestrator
+Their contribution to the contract question is the _readiness and abort vocabulary_ an orchestrator
 needs:
 
 - **Two-tier health**: vLLM separates `/health` (liveness: API server + engine processes alive) from
-  `/health_generate` (readiness: every engine rank can run the model *right now*; 503 with a JSON
+  `/health_generate` (readiness: every engine rank can run the model _right now_; 503 with a JSON
   reason: `engine_dead`, `sleeping`, `probe_timeout`, `probe_failed`). The docs state the policy: use
   `/health_generate` for readiness and `/health` for liveness "so that a sleeping or temporarily slow
   server is taken out of rotation instead of restarted".
@@ -209,10 +209,10 @@ contract elements:
    would serve it (LM Studio, jan handshake `models`).
 4. **Load/unload as explicit operations.** Load takes a config and returns an instance/session id
    plus resolved config (LM Studio `echo_load_config`); unload is asynchronous with a bounded wait
-   (jan: `/models/unload` returns when shutdown is *initiated*, then poll; LocalAI: 30 s graceful
+   (jan: `/models/unload` returns when shutdown is _initiated_, then poll; LocalAI: 30 s graceful
    window then "still busy" or force). Keep-alive/TTL/auto-evict policy belongs to the control plane
    or the adapter config, consistently expressed (Ollama `keep_alive`, LM Studio `ttl`).
-5. **Streaming inference + progress events.** Token streaming (SSE or stream RPC) plus *load*
+5. **Streaming inference + progress events.** Token streaming (SSE or stream RPC) plus _load_
    progress as ordered events (jan's `/models/sse` `status_change` + `progress{current,stages,value}`)
    so a long model load is observable and its failure attributable to this attempt.
 6. **Cancellation.** Per-request cancel by id (vLLM `/abort_requests`, `/cancel`), with documented
@@ -240,12 +240,12 @@ contract elements:
 
 What the precedents actually chose:
 
-| System | Spawn channel | Data plane |
-|---|---|---|
-| Ollama | argv + env | loopback HTTP (`llama-server`) |
-| jan worker sidecar | argv + env (token) | stdout JSON handshake, then loopback HTTP |
-| LocalAI backends | OCI image + `run.sh` | gRPC over localhost |
-| vLLM / SGLang / LM Studio | server process | HTTP (OpenAI-compatible + native) |
+| System                    | Spawn channel        | Data plane                                |
+| ------------------------- | -------------------- | ----------------------------------------- |
+| Ollama                    | argv + env           | loopback HTTP (`llama-server`)            |
+| jan worker sidecar        | argv + env (token)   | stdout JSON handshake, then loopback HTTP |
+| LocalAI backends          | OCI image + `run.sh` | gRPC over localhost                       |
+| vLLM / SGLang / LM Studio | server process       | HTTP (OpenAI-compatible + native)         |
 
 **No precedent uses pure stdio-JSON for the inference data plane.** stdio is used only for the
 handshake/lifecycle signal (jan's single JSON line) and log capture. The reasons visible in the

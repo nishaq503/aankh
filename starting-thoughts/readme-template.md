@@ -35,14 +35,14 @@ Run the **aankh desktop app** (built with **Tauri v2 + Dioxus**) on your primary
 
 ## Features
 
-* **Tauri v2 + Dioxus Desktop Cockpit:** Low-overhead native desktop app with system tray persistence—closing the window keeps the control plane, worker tunnels, and Slack bridge active in the background.
-* **Unified Node & Inference Telemetry:** Real-time visibility into GPU VRAM, macOS unified memory pressure, active inference slots, KV-cache utilization, and token throughput (`tok/s`).
-* **Lightweight Node Daemon (`aankhd`):** Single static binary for Linux (`x86_64`/`aarch64`) and macOS (`aarch64`) that streams hardware telemetry and executes routed inference or sandboxed tool tasks over LAN or Tailscale.
-* **Single-Human Slack Workspace Bridge (Socket Mode):**
-  * Spin up new orchestrator runs via `/aankh` or `@aankh` mentions in `#aankh-control`.
-  * Stream sub-agent progress and artifacts into isolated per-run Slack threads.
-  * Resolve **blocking agent decisions** (approvals, clarifications, escalations) from mobile or desktop via interactive Block Kit cards and thread replies.
-* **Hardware-Aware Routing:** Automatically dispatches heavy orchestrator models to high-VRAM/unified-memory nodes and fast worker sub-agents to open GPU slots.
+- **Tauri v2 + Dioxus Desktop Cockpit:** Low-overhead native desktop app with system tray persistence—closing the window keeps the control plane, worker tunnels, and Slack bridge active in the background.
+- **Unified Node & Inference Telemetry:** Real-time visibility into GPU VRAM, macOS unified memory pressure, active inference slots, KV-cache utilization, and token throughput (`tok/s`).
+- **Lightweight Node Daemon (`aankhd`):** Single static binary for Linux (`x86_64`/`aarch64`) and macOS (`aarch64`) that streams hardware telemetry and executes routed inference or sandboxed tool tasks over LAN or Tailscale.
+- **Single-Human Slack Workspace Bridge (Socket Mode):**
+  - Spin up new orchestrator runs via `/aankh` or `@aankh` mentions in `#aankh-control`.
+  - Stream sub-agent progress and artifacts into isolated per-run Slack threads.
+  - Resolve **blocking agent decisions** (approvals, clarifications, escalations) from mobile or desktop via interactive Block Kit cards and thread replies.
+- **Hardware-Aware Routing:** Automatically dispatches heavy orchestrator models to high-VRAM/unified-memory nodes and fast worker sub-agents to open GPU slots.
 
 ## Architecture
 
@@ -65,22 +65,22 @@ Run the **aankh desktop app** (built with **Tauri v2 + Dioxus**) on your primary
 
 ### Workspace Crates
 
-| Crate | Target | Role |
-| :--- | :--- | :--- |
-| `aankh-protocol` | Native + WASM | Shared wire messages (`WireMsg`), telemetry DTOs, and HITL decision payloads |
-| `aankh-core` | Native | Control-plane engine, SQLite persistence (`sqlx`), DAG scheduler, and model router |
-| `aankh-slack` | Native | Outbound Slack Socket Mode WebSocket client, Block Kit cards, and thread mapper |
-| `aankh-ui` | `wasm32` | Dioxus 0.7 frontend rendered inside the Tauri webview |
-| `aankh-desktop` | Native | Tauri v2 desktop host, system tray lifecycle, native notifications, and IPC bridge |
-| `aankhd` | Native | Headless worker daemon deployed on compute nodes |
+| Crate            | Target        | Role                                                                               |
+| :--------------- | :------------ | :--------------------------------------------------------------------------------- |
+| `aankh-protocol` | Native + WASM | Shared wire messages (`WireMsg`), telemetry DTOs, and HITL decision payloads       |
+| `aankh-core`     | Native        | Control-plane engine, SQLite persistence (`sqlx`), DAG scheduler, and model router |
+| `aankh-slack`    | Native        | Outbound Slack Socket Mode WebSocket client, Block Kit cards, and thread mapper    |
+| `aankh-ui`       | `wasm32`      | Dioxus 0.7 frontend rendered inside the Tauri webview                              |
+| `aankh-desktop`  | Native        | Tauri v2 desktop host, system tray lifecycle, native notifications, and IPC bridge |
+| `aankhd`         | Native        | Headless worker daemon deployed on compute nodes                                   |
 
 ## Development
 
 ### Prerequisites
 
-* Rust toolchain (Edition 2024) + `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`)
-* [Dioxus CLI](https://dioxuslabs.com) (`cargo install dioxus-cli`)
-* [Tauri CLI v2](https://tauri.app) (`cargo install tauri-cli --version "^2.0"`)
+- Rust toolchain (Edition 2024) + `wasm32-unknown-unknown` target (`rustup target add wasm32-unknown-unknown`)
+- [Dioxus CLI](https://dioxuslabs.com) (`cargo install dioxus-cli`)
+- [Tauri CLI v2](https://tauri.app) (`cargo install tauri-cli --version "^2.0"`)
 
 ### Running Locally
 
