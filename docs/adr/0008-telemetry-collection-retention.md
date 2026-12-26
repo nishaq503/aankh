@@ -10,3 +10,4 @@ The seven engines expose wildly uneven telemetry — aggregate metric endpoints 
 - High-water marks survive restarts and history truncation without keeping history.
 - Smarter rollup algorithms, aankhd's own `/metrics` endpoint, and per-step telemetry attribution in the Run view are deferred to `docs/future-works.md`.
 - The normalized record is the input the external profiling loop (v0.1) and future in-app alerting will consume.
+- M11 amendment: rollups and high-water marks are keyed per node (`(node_id, bucket, scope, metric)`), and viewer connections (`Hello.viewer`) receive telemetry fanout and connection status without roster events, so the cockpit reads cluster health straight from the hub it attaches to.

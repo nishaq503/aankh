@@ -4,7 +4,7 @@ The v0.1 charting decisions — aankh-core as a service on every machine, exactl
 
 ## Considered Options
 
-- **Embedded hub (starting-thoughts):** core inside the Tauri process, thin aankhd on nodes. Rejected: promotion would swap which *process* hosts the hub — two hosts for one control plane, GUI deps on the hub path, and state handoff between different process models.
+- **Embedded hub (starting-thoughts):** core inside the Tauri process, thin aankhd on nodes. Rejected: promotion would swap which _process_ hosts the hub — two hosts for one control plane, GUI deps on the hub path, and state handoff between different process models.
 - **Full subsystems everywhere:** every aankhd runs scheduler/router idle. Rejected: wasted resources and split-brain risk.
 - **Merge aankh-core into the binary crate:** rejected: loses the library boundary the Slack fast-follow and integration tests need.
 
@@ -15,3 +15,4 @@ The v0.1 charting decisions — aankh-core as a service on every machine, exactl
 - Service packaging covers a single binary on every machine, hub machines included.
 - The tray-persistence rule shrinks: the daemon owns Runs; closing the desktop window is harmless.
 - Headless isolation is enforced by crate boundaries plus CI: aankhd and aankh-core never take GUI dependencies.
+- M11 amendment: the UI relay topology is resolved — the cockpit connects **directly** to the hub as an admitted viewer peer (its own identity, telemetry fanout only), not through a local aankhd; relaying cockpit traffic through the local daemon stays a later option if fanout outgrows the hub.
