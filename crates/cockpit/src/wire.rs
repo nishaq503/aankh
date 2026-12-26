@@ -19,6 +19,7 @@ use aankh_protocol::Hello;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::SeqState;
+use aankh_protocol::WorkflowSubmit;
 use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::cockpit::CockpitNodeStatus;
 use aankh_protocol::cockpit::CockpitSnapshot;
@@ -37,15 +38,28 @@ pub enum WireEvent {
     Telemetry(CockpitTelemetry),
     NodeStatus(CockpitNodeStatus),
     Lost { reason: String },
+    WorkflowStored { name: String },
+    WorkflowRejected { name: String, reason: String },
 }
 
-pub async fn run(url: String, key: NodeKey, events: mpsc::UnboundedSender<WireEvent>, mut shutdown: watch::Receiver<bool>) {
+#[derive(Debug, Clone)]
+pub enum WireCommand {
+    SubmitWorkflow { name: String, definition: String },
+}
+
+pub async fn run(
+    url: String,
+    key: NodeKey,
+    events: mpsc::UnboundedSender<WireEvent>,
+    mut commands: mpsc::UnboundedReceiver<WireCommand>,
+    mut shutdown: watch::Receiver<bool>,
+) {
     let mut backoff = RECONNECT_MIN;
     loop {
         if *shutdown.borrow() {
             break;
         }
-        let outcome = session(&url, &key, &events, &mut shutdown).await;
+        let outcome = session(&url, &key, &events, &mut commands, &mut shutdown).await;
         let reason = match outcome {
             Ok(()) if !*shutdown.borrow() => Some("hub closed the link".to_owned()),
             Ok(()) => None,
@@ -65,7 +79,13 @@ pub async fn run(url: String, key: NodeKey, events: mpsc::UnboundedSender<WireEv
     }
 }
 
-async fn session(url: &str, key: &NodeKey, events: &mpsc::UnboundedSender<WireEvent>, shutdown: &mut watch::Receiver<bool>) -> Result<()> {
+async fn session(
+    url: &str,
+    key: &NodeKey,
+    events: &mpsc::UnboundedSender<WireEvent>,
+    commands: &mut mpsc::UnboundedReceiver<WireCommand>,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<()> {
     let (mut ws, _response) = connect_async::<&str>(url).await.with_context(|| format!("connect to hub {url}"))?;
     let mut seq = SeqState::default();
     let node_id = key.node_id();
@@ -120,11 +140,33 @@ async fn session(url: &str, key: &NodeKey, events: &mpsc::UnboundedSender<WireEv
                     Message::Refused(refused) => {
                         anyhow::bail!("hub refused the viewer session: {:?}", refused.code);
                     }
+                    Message::WorkflowStored(stored) => {
+                        let _ = events.send(WireEvent::WorkflowStored { name: stored.name });
+                    }
+                    Message::WorkflowRejected(rejected) => {
+                        let _ = events.send(WireEvent::WorkflowRejected {
+                            name: rejected.name,
+                            reason: rejected.reason,
+                        });
+                    }
                     _ => {}
                 }
             }
             _ = refresh.tick() => {
                 send_frame(&mut ws, &mut seq, epoch, &node_id, Message::CockpitRequest).await?;
+            }
+            command = commands.recv() => {
+                let Some(WireCommand::SubmitWorkflow { name, definition }) = command else {
+                    return Ok(());
+                };
+                send_frame(
+                    &mut ws,
+                    &mut seq,
+                    epoch,
+                    &node_id,
+                    Message::WorkflowSubmit(WorkflowSubmit { name, definition }),
+                )
+                .await?;
             }
             _ = shutdown.changed() => return Ok(()),
         }
@@ -167,6 +209,8 @@ mod tests {
     use aankh_protocol::Challenge;
     use aankh_protocol::RosterEntry;
     use aankh_protocol::Welcome;
+    use aankh_protocol::WorkflowRejected;
+    use aankh_protocol::WorkflowStored;
     use aankh_protocol::cockpit::CockpitNode;
     use anyhow::ensure;
     use tokio::net::TcpListener;
@@ -230,36 +274,48 @@ mod tests {
         let mut sent = false;
         loop {
             let Ok(envelope) = recv_envelope(&mut ws).await else { break };
-            if !sent && matches!(envelope.payload, Message::CockpitRequest) {
-                sent = true;
-                let snapshot = CockpitSnapshot {
-                    nodes: vec![CockpitNode {
-                        entry: roster_entry(),
-                        connected: true,
-                        latest: None,
-                    }],
-                    high_water: vec![],
-                    series: vec![],
-                };
-                send_envelope(&mut ws, HUB_EPOCH, Message::CockpitSnapshot(snapshot)).await?;
-                send_envelope(
-                    &mut ws,
-                    HUB_EPOCH,
-                    Message::CockpitTelemetry(CockpitTelemetry {
-                        node_id: NODE_ID.to_owned(),
-                        samples: vec![],
-                    }),
-                )
-                .await?;
-                send_envelope(
-                    &mut ws,
-                    HUB_EPOCH,
-                    Message::CockpitNodeStatus(CockpitNodeStatus {
-                        node_id: NODE_ID.to_owned(),
-                        connected: true,
-                    }),
-                )
-                .await?;
+            match envelope.payload {
+                Message::CockpitRequest if !sent => {
+                    sent = true;
+                    let snapshot = CockpitSnapshot {
+                        nodes: vec![CockpitNode {
+                            entry: roster_entry(),
+                            connected: true,
+                            latest: None,
+                        }],
+                        high_water: vec![],
+                        series: vec![],
+                    };
+                    send_envelope(&mut ws, HUB_EPOCH, Message::CockpitSnapshot(snapshot)).await?;
+                    send_envelope(
+                        &mut ws,
+                        HUB_EPOCH,
+                        Message::CockpitTelemetry(CockpitTelemetry {
+                            node_id: NODE_ID.to_owned(),
+                            samples: vec![],
+                        }),
+                    )
+                    .await?;
+                    send_envelope(
+                        &mut ws,
+                        HUB_EPOCH,
+                        Message::CockpitNodeStatus(CockpitNodeStatus {
+                            node_id: NODE_ID.to_owned(),
+                            connected: true,
+                        }),
+                    )
+                    .await?;
+                }
+                Message::WorkflowSubmit(submit) => {
+                    let decision = serde_json::from_str::<aankh_core::workflow::Workflow>(&submit.definition)
+                        .map_err(|error| error.to_string())
+                        .and_then(|workflow| workflow.validate().map_err(|error| error.to_string()).map(|_| ()));
+                    match decision {
+                        Ok(()) => send_envelope(&mut ws, HUB_EPOCH, Message::WorkflowStored(WorkflowStored { name: submit.name })).await?,
+                        Err(reason) => send_envelope(&mut ws, HUB_EPOCH, Message::WorkflowRejected(WorkflowRejected { name: submit.name, reason })).await?,
+                    }
+                }
+                _ => {}
             }
         }
         Ok(())
@@ -271,10 +327,11 @@ mod tests {
         let port = listener.local_addr().context("local addr")?.port();
         let key = NodeKey::generate();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel::<WireEvent>();
+        let (_commands_tx, commands_rx) = mpsc::unbounded_channel::<WireCommand>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (viewer_tx, viewer_rx) = oneshot::channel::<bool>();
         let hub = tokio::spawn(fake_hub(listener, viewer_tx));
-        let client = tokio::spawn(run(format!("ws://127.0.0.1:{port}/ws"), key, events_tx, shutdown_rx));
+        let client = tokio::spawn(run(format!("ws://127.0.0.1:{port}/ws"), key, events_tx, commands_rx, shutdown_rx));
         let connected = timeout(Duration::from_secs(10), events_rx.recv()).await.context("connected timeout")?;
         match connected {
             Some(WireEvent::Connected { epoch, nodes }) => {
@@ -297,6 +354,57 @@ mod tests {
         match status {
             Some(WireEvent::NodeStatus(status)) => ensure!(status.connected, "node marked disconnected"),
             other => anyhow::bail!("expected node status, got {other:?}"),
+        }
+        let viewer = timeout(Duration::from_secs(10), viewer_rx).await.context("viewer flag timeout")?;
+        ensure!(viewer.context("viewer channel")?, "viewer flag must be set");
+        shutdown_tx.send(true).context("shutdown send")?;
+        client.await.context("client join")?;
+        hub.await.context("hub join")??;
+        Ok(())
+    }
+
+    async fn next_event(events: &mut mpsc::UnboundedReceiver<WireEvent>) -> Result<WireEvent> {
+        let event = timeout(Duration::from_secs(10), events.recv()).await.context("event timeout")?;
+        event.context("event channel closed")
+    }
+
+    #[tokio::test]
+    async fn viewer_submits_workflows_and_receives_decisions() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.context("bind")?;
+        let port = listener.local_addr().context("local addr")?.port();
+        let key = NodeKey::generate();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<WireEvent>();
+        let (commands_tx, commands_rx) = mpsc::unbounded_channel::<WireCommand>();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (viewer_tx, viewer_rx) = oneshot::channel::<bool>();
+        let hub = tokio::spawn(fake_hub(listener, viewer_tx));
+        let client = tokio::spawn(run(format!("ws://127.0.0.1:{port}/ws"), key, events_tx, commands_rx, shutdown_rx));
+        ensure!(matches!(next_event(&mut events_rx).await?, WireEvent::Connected { .. }));
+        let definition = serde_json::to_string(&crate::editor::demo_doc().to_workflow()).context("encode demo")?;
+        commands_tx
+            .send(WireCommand::SubmitWorkflow {
+                name: "m6".to_owned(),
+                definition,
+            })
+            .context("submit send")?;
+        loop {
+            if let WireEvent::WorkflowStored { name } = next_event(&mut events_rx).await? {
+                ensure!(name == "m6", "stored under {name}");
+                break;
+            }
+        }
+        commands_tx
+            .send(WireCommand::SubmitWorkflow {
+                name: "broken".to_owned(),
+                definition: "{\"step\":[]}".to_owned(),
+            })
+            .context("submit send")?;
+        loop {
+            if let WireEvent::WorkflowRejected { name, reason } = next_event(&mut events_rx).await? {
+                ensure!(name == "broken", "rejected under {name}");
+                ensure!(reason.contains("no steps"), "unexpected reason: {reason}");
+                break;
+            }
         }
         let viewer = timeout(Duration::from_secs(10), viewer_rx).await.context("viewer flag timeout")?;
         ensure!(viewer.context("viewer channel")?, "viewer flag must be set");

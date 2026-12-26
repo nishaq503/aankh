@@ -13,6 +13,7 @@
   --accent-primary: #047857; /* Forest Emerald */
   --accent-primary-hover: #065f46;
   --accent-primary-subtle: rgba(4, 120, 87, 0.12);
+  --accent-primary-contrast: #ffffff;
 
   --accent-secondary: #d97706; /* Burnt Amber */
   --accent-secondary-hover: #b45309;
@@ -53,6 +54,7 @@
     --accent-secondary: #f59e0b; /* Amber Gold */
     --accent-secondary-hover: #fbbf24;
     --accent-secondary-subtle: rgba(245, 158, 11, 0.15);
+    --accent-primary-contrast: #04110c;
 
     /* Semantic Telemetry Status */
     --status-online: #10b981;
@@ -75,6 +77,7 @@
   --accent-primary: #10b981;
   --accent-primary-hover: #34d399;
   --accent-primary-subtle: rgba(16, 185, 129, 0.15);
+  --accent-primary-contrast: #04110c;
   --accent-secondary: #f59e0b;
   --accent-secondary-hover: #fbbf24;
   --accent-secondary-subtle: rgba(245, 158, 11, 0.15);

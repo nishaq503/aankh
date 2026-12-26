@@ -313,3 +313,60 @@ fn hitl_cli_round_trip() -> Result<()> {
     ensure!(recovery.role.as_deref() == Some("r"), "role was not recorded: {:?}", recovery.role);
     Ok(())
 }
+
+fn workflow_output(args: &[&str], data_dir: &std::path::Path) -> Result<String> {
+    let output = Command::new(AANKHD_BIN)
+        .args(args)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .output()
+        .context("run workflow command")?;
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    if !output.status.success() {
+        anyhow::bail!("workflow {args:?} failed ({}): {text}", output.status);
+    }
+    Ok(text)
+}
+
+#[test]
+fn workflow_start_and_list_round_trip() -> Result<()> {
+    let root = scratch_dir("workflow")?;
+    let data_dir = root.join("var/lib/aankh");
+    std::fs::create_dir_all(&data_dir).context("create data dir")?;
+    let state = HubState::open(&db_path(&data_dir)).context("open hub state")?;
+    let definition = serde_json::json!({
+        "step": [
+            { "id": "build", "kind": "inference", "prompt": "Build it." },
+            { "id": "ship", "kind": "inference", "prompt": "Ship it." }
+        ],
+        "edge": [{ "from": "build", "to": "ship" }]
+    });
+    let text = definition.to_string();
+    state.save_workflow_def("demo-flow", &text).context("save definition")?;
+    let listed = workflow_output(&["workflow", "list"], &data_dir)?;
+    ensure!(listed.contains("demo-flow"), "list missing definition: {listed}");
+    let started = workflow_output(&["workflow", "start", "--saved", "demo-flow"], &data_dir)?;
+    ensure!(started.contains("workflow submitted"), "start --saved failed: {started}");
+    let run_id = state.latest_run_id().context("read latest run")?.context("no run recorded")?;
+    let run = state.load_run(&run_id).context("load run")?.context("run vanished")?;
+    ensure!(run.steps.len() == 2, "run steps: {}", run.steps.len());
+    let path = root.join("flow.json");
+    std::fs::write(&path, &text).context("write definition file")?;
+    let path_text = path.to_str().context("path is not valid UTF-8")?;
+    let started = workflow_output(&["workflow", "start", path_text], &data_dir)?;
+    ensure!(started.contains("workflow submitted"), "start from file failed: {started}");
+    let status = Command::new(AANKHD_BIN)
+        .args(["workflow", "start", "--saved", "ghost", "--data-dir"])
+        .arg(&data_dir)
+        .status()
+        .context("run ghost start")?;
+    ensure!(!status.success(), "unknown saved name must fail");
+    let status = Command::new(AANKHD_BIN)
+        .args(["workflow", "start", "--data-dir"])
+        .arg(&data_dir)
+        .status()
+        .context("run sourceless start")?;
+    ensure!(!status.success(), "start without a source must fail");
+    Ok(())
+}

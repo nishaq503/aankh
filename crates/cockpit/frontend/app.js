@@ -57,12 +57,28 @@ function nodeHtml(n) {
 }
 
 let viewNodes = new Map();
+let nodesRendered = false;
+let activeTab = "nodes";
+
+function showTab(name) {
+  activeTab = name;
+  $("tab-nodes").classList.toggle("tab-active", name === "nodes");
+  $("tab-workflows").classList.toggle("tab-active", name === "workflows");
+  const workflows = name === "workflows";
+  $("workflows").classList.toggle("hidden", !workflows);
+  $("nodes").classList.toggle("hidden", workflows || !nodesRendered);
+  $("empty").classList.toggle("hidden", workflows || nodesRendered);
+  if (workflows) editorRefresh();
+}
 
 function renderView(view) {
   viewNodes = new Map(view.nodes.map((n) => [n.node_id, n]));
-  $("empty").classList.add("hidden");
-  $("nodes").classList.remove("hidden");
+  nodesRendered = true;
   $("nodes").innerHTML = view.nodes.map(nodeHtml).join("");
+  if (activeTab === "nodes") {
+    $("empty").classList.add("hidden");
+    $("nodes").classList.remove("hidden");
+  }
 }
 
 function patchLive(live) {
@@ -111,6 +127,8 @@ function setStatus(text) { $("status-text").textContent = text; }
 
 async function init() {
   $("connect-btn").addEventListener("click", connect);
+  $("tab-nodes").addEventListener("click", () => showTab("nodes"));
+  $("tab-workflows").addEventListener("click", () => showTab("workflows"));
   try {
     const id = await tauri.core.invoke("identity");
     $("cockpit-key").textContent = id.public_key.slice(0, 16) + "…";

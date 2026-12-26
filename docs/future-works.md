@@ -68,6 +68,12 @@ Deferred work gathered from v0.1 planning. An item lands here when a v0.1 decisi
 - **Hub URL not persisted.** The hub URL is typed into the window each launch; persistence (config file or tray menu) is deferred. Origin: M11 implementation, [issue #30](https://github.com/nishaq503/aankh/issues/30), 2026-12-26.
 - **Workflow lint coverage.** actionlint/zizmor still gate only ci.yml; release-desktop.yml sits outside the workflow-lint gate until that is extended. Origin: M11 implementation, [issue #30](https://github.com/nishaq503/aankh/issues/30), 2026-12-26.
 
+## M12 workflow editor
+
+- **Saved workflows cannot be re-opened in the editor.** The hub stores authored definitions and `aankhd workflow list --saved` names them, but the cockpit editor always starts a fresh document; a load-into-editor flow rides the M13/M14 run-view wiring. Origin: M12 implementation, [issue #31](https://github.com/nishaq503/aankh/issues/31), 2026-12-26.
+- **Declared-but-unwired ports do not persist.** The Workflow model keeps ports on edges (`EdgeDef.port`), not steps, so a named port the editor declares but no edge uses is dropped when the definition is submitted; step-level port declarations ride a model change only if a surface ever needs them. Origin: M12 implementation, [issue #31](https://github.com/nishaq503/aankh/issues/31), 2026-12-26.
+- **Editor drafts live in memory only.** An authored workflow that is not saved is lost when the cockpit closes; local draft persistence is deferred alongside the hub-URL persistence fast-follow. Origin: M12 implementation, [issue #31](https://github.com/nishaq503/aankh/issues/31), 2026-12-26.
+
 ## Adding items
 
 Append a bullet under the section that fits, keep the origin note, and leave the question unresolved until charting can state it sharply. An item leaves this document only when it becomes a v0.2 ticket or is ruled out of scope.

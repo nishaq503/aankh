@@ -28,6 +28,7 @@ use crate::wire::random_nonce_hex;
 use crate::wire::recv_envelope;
 use crate::wire::send_envelope;
 use crate::wire::verify_signature;
+use crate::workflow::Workflow;
 use aankh_protocol::cockpit::CockpitNode;
 use aankh_protocol::cockpit::CockpitNodeStatus;
 use aankh_protocol::cockpit::CockpitSnapshot;
@@ -54,6 +55,8 @@ use aankh_protocol::SeqState;
 use aankh_protocol::StepResult;
 use aankh_protocol::WeightFetchResult;
 use aankh_protocol::Welcome;
+use aankh_protocol::WorkflowRejected;
+use aankh_protocol::WorkflowStored;
 use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::hello_sign_bytes;
 use aankh_protocol::version_major;
@@ -475,7 +478,35 @@ where
             }
             true
         }
-        Message::Admit(_) | Message::Revoke(_) | Message::CockpitRequest => {
+        Message::WorkflowSubmit(submit) if admin || viewer => {
+            match store_workflow_definition(&submit.name, &submit.definition, &ctx.hub_state) {
+                Ok(()) => {
+                    let name = submit.name.trim().to_owned();
+                    info!(name = %name, "workflow definition stored");
+                    let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, Message::WorkflowStored(WorkflowStored { name }));
+                    if send_envelope(ws, &envelope).await.is_err() {
+                        return false;
+                    }
+                }
+                Err(reason) => {
+                    warn!(name = %submit.name, %reason, "workflow definition rejected");
+                    let envelope = envelope_for(
+                        ctx.identity.epoch,
+                        &ctx.identity.node_id,
+                        seq,
+                        Message::WorkflowRejected(WorkflowRejected {
+                            name: submit.name.trim().to_owned(),
+                            reason,
+                        }),
+                    );
+                    if send_envelope(ws, &envelope).await.is_err() {
+                        return false;
+                    }
+                }
+            }
+            true
+        }
+        Message::Admit(_) | Message::Revoke(_) | Message::CockpitRequest | Message::WorkflowSubmit(_) => {
             refuse_frame(ws, &ctx.identity, seq, RefusalCode::NotAuthorized).await;
             false
         }
@@ -575,6 +606,17 @@ where
             true
         }
     }
+}
+
+fn store_workflow_definition(name: &str, definition: &str, state: &HubState) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("workflow name is empty".to_owned());
+    }
+    let workflow = serde_json::from_str::<Workflow>(definition).map_err(|error| format!("definition is not a valid workflow: {error}"))?;
+    workflow.validate().map_err(|error| error.to_string())?;
+    let canonical = serde_json::to_string(&workflow).map_err(|error| error.to_string())?;
+    state.save_workflow_def(name, &canonical).map_err(|error| error.to_string())
 }
 
 const COCKPIT_WINDOW_MS: u64 = 60 * 60 * 1_000;

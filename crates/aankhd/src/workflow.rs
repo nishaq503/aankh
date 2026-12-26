@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 use clap::Args;
 use clap::Subcommand;
 use tracing::info;
@@ -22,15 +23,25 @@ pub struct WorkflowOptions {
 
 #[derive(Debug, Subcommand)]
 pub enum WorkflowCommand {
-    #[command(about = "Validate and submit a workflow definition (JSON) for execution on the hub")]
+    #[command(about = "Validate and submit a workflow definition (JSON file, or --saved NAME) for execution on the hub")]
     Start(StartOptions),
+    #[command(about = "List workflow definitions saved on the hub")]
+    List(ListOptions),
     #[command(about = "Show a run's state, steps and loop budgets; defaults to the latest run")]
     Status(StatusOptions),
 }
 
 #[derive(Debug, Args)]
 pub struct StartOptions {
-    pub definition: PathBuf,
+    pub definition: Option<PathBuf>,
+    #[arg(long)]
+    pub saved: Option<String>,
+    #[arg(long, default_value = "/var/lib/aankh")]
+    pub data_dir: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct ListOptions {
     #[arg(long, default_value = "/var/lib/aankh")]
     pub data_dir: PathBuf,
 }
@@ -45,23 +56,49 @@ pub struct StatusOptions {
 pub fn cmd(options: &WorkflowOptions) -> Result<()> {
     match &options.workflow {
         WorkflowCommand::Start(opts) => start(opts),
+        WorkflowCommand::List(opts) => list(opts),
         WorkflowCommand::Status(opts) => status(opts),
     }
 }
 
 fn start(opts: &StartOptions) -> Result<()> {
-    let text = std::fs::read_to_string(&opts.definition).with_context(|| format!("read {}", opts.definition.display()))?;
-    let workflow: Workflow = serde_json::from_str(&text).with_context(|| format!("parse workflow definition {}", opts.definition.display()))?;
+    let state = open(&opts.data_dir)?;
+    let (source, text) = match (&opts.definition, &opts.saved) {
+        (Some(path), None) => (
+            path.display().to_string(),
+            std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?,
+        ),
+        (None, Some(name)) => (
+            format!("saved definition {name}"),
+            state
+                .load_workflow_def(name)
+                .context("load saved workflow definition")?
+                .with_context(|| format!("no saved workflow named {name}"))?,
+        ),
+        _ => bail!("provide exactly one of a definition file or --saved NAME"),
+    };
+    let workflow: Workflow = serde_json::from_str(&text).with_context(|| format!("parse workflow definition {source}"))?;
     let classified = workflow.validate().context("validate workflow definition")?;
     let run_id = aankh_core::run::new_run_id();
     let definition = serde_json::to_string(&workflow).context("serialize workflow definition")?;
     let records: Vec<StepRecord> = classified.steps.iter().map(|step| StepRecord::new(&step.id, StepOrigin::Authored)).collect();
     let budgets = aankh_core::run::initial_budgets(&classified);
-    let state = open(&opts.data_dir)?;
     state.insert_run(&run_id, &definition, RunState::Queued).context("insert run")?;
     state.insert_steps(&run_id, &records).context("insert run steps")?;
     state.save_budgets(&run_id, &budgets).context("save loop budgets")?;
-    info!(run_id = %run_id, steps = records.len(), "workflow submitted; the hub engine picks it up on its next tick");
+    info!(run_id = %run_id, steps = records.len(), source = %source, "workflow submitted; the hub engine picks it up on its next tick");
+    Ok(())
+}
+
+fn list(opts: &ListOptions) -> Result<()> {
+    let state = open(&opts.data_dir)?;
+    let defs = state.list_workflow_defs().context("list workflow definitions")?;
+    if defs.is_empty() {
+        info!("no workflow definitions saved yet");
+    }
+    for (name, updated_ms) in defs {
+        info!(name = %name, updated_ms, "workflow definition");
+    }
     Ok(())
 }
 

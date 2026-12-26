@@ -503,6 +503,7 @@ async fn storage_arbitration_guards_epochs() -> Result<()> {
         high_water: Vec::new(),
         rollups: Vec::new(),
         telemetry_durable: Vec::new(),
+        workflow_defs: Vec::new(),
     };
     let bootstrap_json = serde_json::to_string(&bootstrap).context("serialize bootstrap snapshot")?;
 

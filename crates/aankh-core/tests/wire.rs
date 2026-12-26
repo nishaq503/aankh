@@ -49,6 +49,7 @@ use aankh_protocol::SeqState;
 use aankh_protocol::TelemetryBatch;
 use aankh_protocol::TelemetrySample;
 use aankh_protocol::Welcome;
+use aankh_protocol::WorkflowSubmit;
 use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::cockpit::CockpitTelemetry;
 use aankh_protocol::hello_sign_bytes;
@@ -823,5 +824,106 @@ async fn admitted_viewer_gets_cockpit_snapshot_status_and_telemetry() -> Result<
         .iter()
         .find(|mark| mark.node_id == rig_id && mark.scope == "os" && mark.metric == "cpu_pct");
     ensure!(peak.is_some_and(|mark| (mark.value - 20.0).abs() < 1e-9), "high-water: {snapshot:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn viewer_workflow_submit_is_stored_and_validated() -> Result<()> {
+    let root = scratch_dir("workflow-submit")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let cockpit_key = NodeKey::generate();
+    let cockpit_id = cockpit_key.node_id();
+    for (key, name) in [(&hub_key, "hub-rig"), (&cockpit_key, "cockpit")] {
+        roster.admit(&entry(key, name)).with_context(|| format!("admit {name}"))?;
+    }
+    let port = free_port()?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind hub listener")?;
+    let identity = hub::HubIdentity {
+        node_id: hub_key.node_id(),
+        epoch: hub::INITIAL_EPOCH,
+    };
+    let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let hub_state_wire = Arc::clone(&hub_state);
+    tokio::spawn(async move {
+        let _dispatch_tx = dispatch_tx;
+        let _shutdown_tx = shutdown_tx;
+        let _ = hub::serve_with_listener(listener, roster, identity, hub_state_wire, dispatch_rx, event_tx, shutdown_rx).await;
+    });
+    let hub_address = format!("ws://127.0.0.1:{port}");
+    let (mut ws, _response) = connect_async::<&str>(&hub_address).await.context("viewer connect")?;
+    let mut seq = SeqState::default();
+    let mut hello = Hello {
+        protocol_version: PROTOCOL_VERSION,
+        node_id: cockpit_id.clone(),
+        public_key: cockpit_key.public_hex(),
+        name: Some("cockpit".to_owned()),
+        tags: vec![],
+        viewer: true,
+        signature: String::new(),
+    };
+    let signature = cockpit_key.sign(&hello_sign_bytes(&hello));
+    hello.signature = aankh_protocol::hex::encode(&signature.to_bytes());
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::Hello(hello)).await?;
+    let Message::Challenge(challenge) = recv_frame(&mut ws).await? else {
+        anyhow::bail!("viewer handshake: expected a challenge");
+    };
+    let challenge_signature = cockpit_key.sign(&challenge_sign_bytes(&cockpit_id, &challenge.nonce));
+    let auth = Auth {
+        signature: aankh_protocol::hex::encode(&challenge_signature.to_bytes()),
+    };
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::Auth(auth)).await?;
+    let Message::Welcome(_) = recv_frame(&mut ws).await? else {
+        anyhow::bail!("viewer handshake: expected a welcome");
+    };
+
+    let definition = serde_json::json!({
+        "step": [
+            { "id": "build", "kind": "inference", "prompt": "Build it." },
+            { "id": "ship", "kind": "inference", "prompt": "Ship it." }
+        ],
+        "edge": [{ "from": "build", "to": "ship" }]
+    });
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &cockpit_id,
+        Message::WorkflowSubmit(WorkflowSubmit {
+            name: "demo-flow".to_owned(),
+            definition: definition.to_string(),
+        }),
+    )
+    .await?;
+    let stored = loop {
+        if let Message::WorkflowStored(stored) = recv_frame(&mut ws).await? {
+            break stored;
+        }
+    };
+    ensure!(stored.name == "demo-flow", "stored under {}", stored.name);
+    let persisted = hub_state.load_workflow_def("demo-flow")?.context("definition missing from storage")?;
+    let reparsed: serde_json::Value = serde_json::from_str(&persisted).context("stored definition is not json")?;
+    ensure!(reparsed["step"].as_array().is_some_and(|steps| steps.len() == 2), "stored steps: {persisted}");
+
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &cockpit_id,
+        Message::WorkflowSubmit(WorkflowSubmit {
+            name: "broken".to_owned(),
+            definition: "{\"step\":[]}".to_owned(),
+        }),
+    )
+    .await?;
+    let rejected = loop {
+        if let Message::WorkflowRejected(rejected) = recv_frame(&mut ws).await? {
+            break rejected;
+        }
+    };
+    ensure!(rejected.name == "broken", "rejected under {}", rejected.name);
+    ensure!(rejected.reason.contains("no steps"), "reason: {}", rejected.reason);
+    ensure!(hub_state.load_workflow_def("broken")?.is_none(), "rejected definition must not be stored");
     Ok(())
 }

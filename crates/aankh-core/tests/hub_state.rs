@@ -302,6 +302,7 @@ async fn snapshot_restore_round_trips_hub_state() -> Result<()> {
         )
         .context("set role mapping")?;
     source.add_role_migration("ghost", "orchestrator").context("add role migration")?;
+    source.save_workflow_def("flow-a", "{\"step\":[]}").context("save workflow def")?;
     source.insert_run("run-1", "{\"steps\":[]}", RunState::Running).context("insert run")?;
     let mut step = StepRecord::new("step-1", StepOrigin::Authored);
     step.state = StepState::Completed;
@@ -329,6 +330,7 @@ async fn snapshot_restore_round_trips_hub_state() -> Result<()> {
     ensure!(!snapshot.exchanges.is_empty(), "snapshot exchanges empty");
     ensure!(!snapshot.rollups.is_empty(), "snapshot rollups empty");
     ensure!(!snapshot.telemetry_durable.is_empty(), "snapshot durable watermarks empty");
+    ensure!(!snapshot.workflow_defs.is_empty(), "snapshot workflow defs empty");
     target.restore(&snapshot).context("restore target")?;
     let restored = target.snapshot().context("snapshot target")?;
     ensure!(restored == snapshot, "snapshot round trip mismatch");
@@ -355,5 +357,37 @@ fn telemetry_rollups_stay_per_node() -> Result<()> {
     let peak_b = marks.iter().find(|mark| mark.node_id == "node-b" && mark.metric == "cpu_pct");
     ensure!(peak_a.map(|mark| mark.value) == Some(10.0), "node-a high-water: {marks:?}");
     ensure!(peak_b.map(|mark| mark.value) == Some(90.0), "node-b high-water: {marks:?}");
+    Ok(())
+}
+
+#[test]
+fn workflow_definitions_round_trip_and_persist() -> Result<()> {
+    let root = scratch_dir("workflow-defs")?;
+    let hub_state = open_hub_state(&root)?;
+    ensure!(hub_state.list_workflow_defs()?.is_empty(), "fresh definition list not empty");
+    ensure!(hub_state.load_workflow_def("ghost")?.is_none(), "unknown definition loaded");
+    hub_state.save_workflow_def("alpha", "{\"step\":[1]}").context("save alpha")?;
+    hub_state.save_workflow_def("beta", "{\"step\":[2]}").context("save beta")?;
+    ensure!(
+        hub_state.load_workflow_def("alpha")?.as_deref() == Some("{\"step\":[1]}"),
+        "definition round-trip drifted"
+    );
+    hub_state.save_workflow_def("alpha", "{\"step\":[3]}").context("upsert alpha")?;
+    ensure!(
+        hub_state.load_workflow_def("alpha")?.as_deref() == Some("{\"step\":[3]}"),
+        "upsert did not replace"
+    );
+    let listed = hub_state.list_workflow_defs().context("list definitions")?;
+    ensure!(listed.len() == 2, "definition count drifted: {listed:?}");
+    ensure!(
+        listed.first().is_some_and(|row| row.0 == "alpha") && listed.get(1).is_some_and(|row| row.0 == "beta"),
+        "definitions not ordered by name: {listed:?}"
+    );
+    drop(hub_state);
+    let reopened = open_hub_state(&root).context("reopen hub state")?;
+    ensure!(
+        reopened.load_workflow_def("alpha")?.as_deref() == Some("{\"step\":[3]}"),
+        "definitions did not persist across reopen"
+    );
     Ok(())
 }
