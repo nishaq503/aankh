@@ -2,6 +2,7 @@ mod admin;
 mod install;
 mod lab;
 mod run;
+mod workflow;
 
 use anyhow::Context;
 
@@ -31,6 +32,8 @@ pub enum Command {
     Roster(admin::RosterOptions),
     #[command(about = "Author the hub lab config: tier set and role mappings (run on the hub machine)")]
     Lab(lab::LabOptions),
+    #[command(about = "Submit and inspect workflows on the hub (run on the hub machine)")]
+    Workflow(workflow::WorkflowOptions),
 }
 
 #[derive(Debug, Subcommand)]
@@ -50,6 +53,7 @@ fn main() -> anyhow::Result<()> {
         Command::Revoke(args) => runtime()?.block_on(admin::revoke(&args)),
         Command::Roster(args) => admin::roster(&args),
         Command::Lab(args) => lab::cmd(&args),
+        Command::Workflow(args) => workflow::cmd(&args),
         Command::Service {
             service: ServiceCommand::Install(args),
         } => install::cmd(&args),

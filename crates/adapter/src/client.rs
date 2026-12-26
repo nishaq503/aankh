@@ -7,8 +7,10 @@ use crate::contract::HealthRecord;
 use crate::contract::ModelInfo;
 use crate::contract::OperationAccepted;
 
+const CHAT_TIMEOUT_SECS: u64 = 300;
 pub struct AdapterClient {
     http: reqwest::Client,
+    chat_http: reqwest::Client,
     base: String,
     token: String,
 }
@@ -20,8 +22,14 @@ impl AdapterClient {
             .timeout(std::time::Duration::from_secs(2))
             .build()
             .context("build loopback adapter client")?;
+        let chat_http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(CHAT_TIMEOUT_SECS))
+            .build()
+            .context("build loopback adapter chat client")?;
         Ok(Self {
             http,
+            chat_http,
             base: format!("http://127.0.0.1:{port}"),
             token: token.to_owned(),
         })
@@ -54,6 +62,34 @@ impl AdapterClient {
 
     pub async fn unload_model(&self, model: &str) -> Result<OperationAccepted> {
         self.post_json("/models/unload", &serde_json::json!({ "model": model })).await
+    }
+
+    pub async fn chat(&self, model: Option<&str>, prompt: &str) -> Result<String> {
+        let mut body = serde_json::json!({
+            "messages": [{ "role": "user", "content": prompt }],
+            "stream": false,
+        });
+        if let Some(model) = model {
+            body["model"] = serde_json::json!(model);
+        }
+        let url = format!("{}/v1/chat/completions", self.base);
+        let response = self
+            .chat_http
+            .post(&url)
+            .bearer_auth(&self.token)
+            .json(&body)
+            .send()
+            .await
+            .context("adapter POST /v1/chat/completions")?;
+        let value: serde_json::Value = decode(response, "/v1/chat/completions").await?;
+        let content = value
+            .get("choices")
+            .and_then(|choices| choices.get(0))
+            .and_then(|choice| choice.get("message"))
+            .and_then(|message| message.get("content"))
+            .and_then(serde_json::Value::as_str)
+            .context("chat completion missing choices[0].message.content")?;
+        Ok(content.to_owned())
     }
 
     pub async fn abort(&self, request_id: &str) -> Result<serde_json::Value> {

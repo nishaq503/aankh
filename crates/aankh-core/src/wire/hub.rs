@@ -41,6 +41,7 @@ use aankh_protocol::Refused;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::RosterUpdate;
 use aankh_protocol::SeqState;
+use aankh_protocol::StepResult;
 use aankh_protocol::Welcome;
 use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::hello_sign_bytes;
@@ -61,6 +62,13 @@ enum Outgoing {
     Shutdown(Message),
 }
 
+#[derive(Debug, Clone)]
+pub enum HubEvent {
+    StepResult(StepResult),
+    NodeConnected(String),
+    NodeDisconnected(String),
+}
+
 struct ConnHandle {
     conn_id: usize,
     node_id: String,
@@ -79,6 +87,7 @@ struct ConnContext {
     hub_state: Arc<HubState>,
     handles: Handles,
     changed: Arc<Notify>,
+    event_tx: mpsc::UnboundedSender<HubEvent>,
 }
 
 struct BroadcastState {
@@ -86,33 +95,56 @@ struct BroadcastState {
     sent: Vec<RosterEntry>,
 }
 
-pub async fn serve(bind_addr: &str, roster: Arc<RosterStore>, identity: HubIdentity, hub_state: Arc<HubState>) -> Result<()> {
+struct RosterBroadcast {
+    handles: Handles,
+    changed: Arc<Notify>,
+    state: BroadcastState,
+}
+
+pub async fn serve(
+    bind_addr: &str,
+    roster: Arc<RosterStore>,
+    identity: HubIdentity,
+    hub_state: Arc<HubState>,
+    dispatch_rx: mpsc::UnboundedReceiver<(String, Message)>,
+    event_tx: mpsc::UnboundedSender<HubEvent>,
+) -> Result<()> {
     let listener = TcpListener::bind(bind_addr).await.with_context(|| format!("bind hub wire {bind_addr}"))?;
     let addr = listener.local_addr().context("hub wire local address")?;
     info!(addr = %addr, "hub wire server listening");
-    serve_with_listener(listener, roster, identity, hub_state).await
+    serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx).await
 }
 
-pub async fn serve_with_listener(listener: TcpListener, roster: Arc<RosterStore>, identity: HubIdentity, hub_state: Arc<HubState>) -> Result<()> {
-    let handles: Handles = Arc::new(Mutex::new(Vec::new()));
-    let changed = Arc::new(Notify::new());
-    let state = BroadcastState {
-        version: roster.version().context("read initial roster version")?,
-        sent: roster.entries().context("read initial roster")?,
+pub async fn serve_with_listener(
+    listener: TcpListener,
+    roster: Arc<RosterStore>,
+    identity: HubIdentity,
+    hub_state: Arc<HubState>,
+    dispatch_rx: mpsc::UnboundedReceiver<(String, Message)>,
+    event_tx: mpsc::UnboundedSender<HubEvent>,
+) -> Result<()> {
+    let broadcast = RosterBroadcast {
+        handles: Arc::new(Mutex::new(Vec::new())),
+        changed: Arc::new(Notify::new()),
+        state: BroadcastState {
+            version: roster.version().context("read initial roster version")?,
+            sent: roster.entries().context("read initial roster")?,
+        },
     };
-    serve_loop(listener, roster, handles, changed, state, identity, hub_state).await;
+    serve_loop(listener, roster, broadcast, identity, hub_state, dispatch_rx, event_tx).await;
     Ok(())
 }
 
 async fn serve_loop(
     listener: TcpListener,
     roster: Arc<RosterStore>,
-    handles: Handles,
-    changed: Arc<Notify>,
-    mut state: BroadcastState,
+    broadcast: RosterBroadcast,
     identity: HubIdentity,
     hub_state: Arc<HubState>,
+    mut dispatch_rx: mpsc::UnboundedReceiver<(String, Message)>,
+    event_tx: mpsc::UnboundedSender<HubEvent>,
 ) {
+    let RosterBroadcast { handles, changed, mut state } = broadcast;
     let mut tick = tokio::time::interval(ROSTER_POLL);
     let mut next_conn_id = 0usize;
     loop {
@@ -128,10 +160,26 @@ async fn serve_loop(
                             hub_state: Arc::clone(&hub_state),
                             handles: Arc::clone(&handles),
                             changed: Arc::clone(&changed),
+                            event_tx: event_tx.clone(),
                         };
                         tokio::spawn(handle_connection(stream, peer, ctx, next_conn_id, tx, rx));
                     }
                     Err(err) => error!(%err, "hub wire accept failed"),
+                }
+            }
+            dispatched = dispatch_rx.recv() => {
+                if let Some((node_id, message)) = dispatched {
+                    let target = lock(&handles).iter().find(|handle| handle.node_id == node_id).map(|handle| handle.tx.clone());
+                    if let Some(tx) = target {
+                        if tx.send(Outgoing::Frame(message)).is_err() {
+                            warn!(node_id = %node_id, "dispatch target connection gone");
+                        }
+                    } else {
+                        warn!(node_id = %node_id, "dispatch target not connected");
+                    }
+                } else {
+                    error!("engine dispatch channel closed; stopping the hub wire server");
+                    break;
                 }
             }
             _ = tick.tick() => broadcast_if_changed(&roster, &handles, &mut state),
@@ -229,6 +277,7 @@ where
         node_id: node_id.clone(),
         tx,
     });
+    let _ = ctx.event_tx.send(HubEvent::NodeConnected(node_id.clone()));
     let channel = Channel {
         ws,
         peer,
@@ -299,6 +348,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
             }
         }
         lock(&ctx.handles).retain(|handle| handle.conn_id != conn_id);
+        let still_connected = lock(&ctx.handles).iter().any(|handle| handle.node_id == node_id);
+        if !still_connected {
+            let _ = ctx.event_tx.send(HubEvent::NodeDisconnected(node_id));
+        }
     }
 }
 
@@ -371,7 +424,15 @@ where
             }
             match ctx.hub_state.record_telemetry_batch(node_id, &parsed) {
                 Ok(up_to) => {
-                    let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, Message::Ack(Ack { up_to }));
+                    let envelope = envelope_for(
+                        ctx.identity.epoch,
+                        &ctx.identity.node_id,
+                        seq,
+                        Message::Ack(Ack {
+                            up_to,
+                            kind: "telemetry".to_owned(),
+                        }),
+                    );
                     if send_envelope(ws, &envelope).await.is_err() {
                         return false;
                     }
@@ -381,6 +442,21 @@ where
                 }
             }
             true
+        }
+        Message::StepResult(result) => {
+            if ctx.event_tx.send(HubEvent::StepResult(result.clone())).is_err() {
+                warn!(run_id = %result.run_id, step_id = %result.step_id, "engine event channel closed; step result dropped");
+            }
+            let envelope = envelope_for(
+                ctx.identity.epoch,
+                &ctx.identity.node_id,
+                seq,
+                Message::Ack(Ack {
+                    up_to: result.outbox_id,
+                    kind: "step".to_owned(),
+                }),
+            );
+            send_envelope(ws, &envelope).await.is_ok()
         }
         other => {
             debug!(?other, %peer, "ignoring node frame");

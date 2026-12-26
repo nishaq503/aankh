@@ -17,7 +17,11 @@ use aankh_core::hub_state::HubState;
 use aankh_core::identity::NodeKey;
 use aankh_core::outbox::Outbox;
 use aankh_core::roster::RosterStore;
+use aankh_core::run::RunEngine;
+use aankh_core::run::RunEngineConfig;
 use aankh_core::secrets;
+use aankh_core::step_runner;
+use aankh_core::supervisor::EngineView;
 use aankh_core::supervisor::Supervisor;
 use aankh_core::telemetry;
 use aankh_core::telemetry::Store;
@@ -65,6 +69,8 @@ pub async fn cmd(args: &Options) -> Result<()> {
 
     let mut hub_state: Option<Arc<HubState>> = None;
 
+    let engine_views: Arc<std::sync::Mutex<Vec<EngineView>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+
     let mut wire_tasks = Vec::new();
     if let Some(bind) = config.hub.bind.as_deref() {
         let self_entry = RosterEntry {
@@ -86,9 +92,17 @@ pub async fn cmd(args: &Options) -> Result<()> {
         };
         let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("bind hub wire {bind}"))?;
         info!(bind = %bind, "hub wire capability enabled");
+        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let engine_config = RunEngineConfig {
+            node_step_cap: config.hub.step_cap.unwrap_or(2),
+            ..RunEngineConfig::default()
+        };
+        let engine = Arc::new(RunEngine::new(Arc::clone(&opened), engine_config, dispatch_tx).context("build run engine")?);
+        wire_tasks.push(tokio::spawn(engine.run(event_rx)));
         let hub_for_wire = Arc::clone(&opened);
         wire_tasks.push(tokio::spawn(async move {
-            if let Err(error) = wire::hub::serve_with_listener(listener, roster, identity, hub_for_wire).await {
+            if let Err(error) = wire::hub::serve_with_listener(listener, roster, identity, hub_for_wire, dispatch_rx, event_tx).await {
                 tracing::error!(%error, "hub wire server stopped");
             }
         }));
@@ -104,7 +118,8 @@ pub async fn cmd(args: &Options) -> Result<()> {
         };
         let (outgoing_tx, outgoing_rx) = mpsc::channel(OUTBOX_QUEUE);
         info!(hub = %hub_address, "node backbone enabled");
-        wire_tasks.push(tokio::spawn(wire::node::run(client, state, Arc::clone(&outbox), outgoing_rx)));
+        let runner = step_runner::engine_runner(Arc::clone(&engine_views));
+        wire_tasks.push(tokio::spawn(wire::node::run(client, state, Arc::clone(&outbox), outgoing_rx, runner)));
         let group_commit = Duration::from_millis(config.node.outbox.group_commit_ms.max(1));
         let push_interval = Duration::from_secs(config.node.telemetry_interval_secs.max(1));
         wire_tasks.push(tokio::spawn(telemetry::push_loop(
@@ -122,7 +137,7 @@ pub async fn cmd(args: &Options) -> Result<()> {
 
     let telemetry_outbox = config.node.hub.is_some().then_some(outbox.as_ref());
     tokio::select! {
-        () = run_loop(&mut supervisor, &store, telemetry_outbox, hub_state.as_deref(), &mut tick, &mut maintain) => {}
+        () = run_loop(&mut supervisor, &store, telemetry_outbox, hub_state.as_deref(), &engine_views, &mut tick, &mut maintain) => {}
         () = wait_for_shutdown() => {}
     }
     for task in wire_tasks {
@@ -137,12 +152,16 @@ async fn run_loop(
     store: &Store,
     outbox: Option<&Outbox>,
     hub_state: Option<&HubState>,
+    engine_views: &std::sync::Mutex<Vec<EngineView>>,
     tick: &mut Interval,
     maintain: &mut Interval,
 ) {
     loop {
         tokio::select! {
-            _ = tick.tick() => supervisor.tick(store, outbox).await,
+            _ = tick.tick() => {
+                supervisor.tick(store, outbox).await;
+                *engine_views.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = supervisor.engine_views();
+            }
             _ = maintain.tick() => {
                 if let Err(error) = store.maintain(now_ms()) {
                     tracing::error!(%error, "telemetry maintenance failed");

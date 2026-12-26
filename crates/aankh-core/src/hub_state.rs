@@ -12,6 +12,12 @@ use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
 
+use crate::run::LoadedRun;
+use crate::run::RunRecord;
+use crate::run::RunState;
+use crate::run::StepOrigin;
+use crate::run::StepRecord;
+use crate::run::StepState;
 use crate::telemetry::HighWaterMark;
 use crate::telemetry::RollupRow;
 use crate::telemetry::SamplePayload;
@@ -41,6 +47,33 @@ CREATE TABLE IF NOT EXISTS lab_role_mappings (
     model TEXT NOT NULL,
     footprint_bytes INTEGER,
     PRIMARY KEY (role, position)
+);
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    definition_json TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS run_steps (
+    run_id TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    pool_id TEXT,
+    state TEXT NOT NULL,
+    attempts INTEGER NOT NULL,
+    iterations INTEGER NOT NULL,
+    node_id TEXT,
+    port TEXT,
+    output TEXT,
+    injected TEXT,
+    PRIMARY KEY (run_id, step_id)
+);
+CREATE TABLE IF NOT EXISTS run_loop_budgets (
+    run_id TEXT NOT NULL,
+    edge_index INTEGER NOT NULL,
+    remaining INTEGER NOT NULL,
+    PRIMARY KEY (run_id, edge_index)
 );
 ";
 
@@ -242,6 +275,152 @@ impl HubState {
         }
         Ok(mappings)
     }
+
+    pub fn insert_run(&self, run_id: &str, definition_json: &str, state: RunState) -> Result<()> {
+        let conn = lock(&self.conn);
+        let now = i64::try_from(now_ms()).context("now out of i64 range")?;
+        conn.execute(
+            "INSERT INTO runs (run_id, definition_json, state, created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?4)",
+            params![run_id, definition_json, state.as_str(), now],
+        )
+        .with_context(|| format!("insert run {run_id}"))?;
+        Ok(())
+    }
+
+    pub fn insert_steps(&self, run_id: &str, records: &[StepRecord]) -> Result<()> {
+        let conn = lock(&self.conn);
+        for record in records {
+            write_step(&conn, run_id, record)?;
+        }
+        Ok(())
+    }
+
+    pub fn insert_step(&self, run_id: &str, record: &StepRecord) -> Result<()> {
+        let conn = lock(&self.conn);
+        write_step(&conn, run_id, record)
+    }
+
+    pub fn upsert_step(&self, run_id: &str, record: &StepRecord) -> Result<()> {
+        let conn = lock(&self.conn);
+        write_step(&conn, run_id, record)
+    }
+
+    pub fn update_run_state(&self, run_id: &str, state: RunState) -> Result<()> {
+        let conn = lock(&self.conn);
+        let now = i64::try_from(now_ms()).context("now out of i64 range")?;
+        conn.execute(
+            "UPDATE runs SET state = ?2, updated_ms = ?3 WHERE run_id = ?1",
+            params![run_id, state.as_str(), now],
+        )
+        .with_context(|| format!("update run state for {run_id}"))?;
+        Ok(())
+    }
+
+    pub fn open_runs(&self) -> Result<Vec<LoadedRun>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare("SELECT run_id, definition_json, state, created_ms, updated_ms FROM runs WHERE state IN ('queued', 'running', 'paused', 'awaiting_decision') ORDER BY created_ms")
+            .context("prepare open run scan")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .context("scan open runs")?;
+        let mut runs = Vec::new();
+        for row in rows {
+            let (run_id, definition, state_text, created_ms, updated_ms) = row.context("read open run row")?;
+            let state = RunState::parse(&state_text).with_context(|| format!("unknown run state {state_text} for {run_id}"))?;
+            let record = RunRecord {
+                run_id,
+                definition,
+                state,
+                created_ms: u64::try_from(created_ms).context("created_ms out of u64 range")?,
+                updated_ms: u64::try_from(updated_ms).context("updated_ms out of u64 range")?,
+            };
+            let steps = read_steps(&conn, &record.run_id)?;
+            let budgets = read_budgets(&conn, &record.run_id)?;
+            runs.push(LoadedRun { record, steps, budgets });
+        }
+        Ok(runs)
+    }
+
+    pub fn load_run(&self, run_id: &str) -> Result<Option<LoadedRun>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare("SELECT run_id, definition_json, state, created_ms, updated_ms FROM runs WHERE run_id = ?1")
+            .with_context(|| format!("prepare run load for {run_id}"))?;
+        let mut rows = stmt
+            .query_map(params![run_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .with_context(|| format!("load run {run_id}"))?;
+        let Some(row) = rows.next() else { return Ok(None) };
+        let (stored_id, definition, state_text, created_ms, updated_ms) = row.with_context(|| format!("read run row {run_id}"))?;
+        let state = RunState::parse(&state_text).with_context(|| format!("unknown run state {state_text} for {stored_id}"))?;
+        let record = RunRecord {
+            run_id: stored_id,
+            definition,
+            state,
+            created_ms: u64::try_from(created_ms).context("created_ms out of u64 range")?,
+            updated_ms: u64::try_from(updated_ms).context("updated_ms out of u64 range")?,
+        };
+        let steps = read_steps(&conn, &record.run_id)?;
+        let budgets = read_budgets(&conn, &record.run_id)?;
+        Ok(Some(LoadedRun { record, steps, budgets }))
+    }
+
+    pub fn queued_run_ids(&self) -> Result<Vec<String>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare("SELECT run_id FROM runs WHERE state = 'queued' ORDER BY created_ms")
+            .context("prepare queued run scan")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0)).context("scan queued runs")?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row.context("read queued run id")?);
+        }
+        Ok(ids)
+    }
+
+    pub fn latest_run_id(&self) -> Result<Option<String>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare("SELECT run_id FROM runs ORDER BY created_ms DESC, rowid DESC LIMIT 1")
+            .context("prepare latest run scan")?;
+        let mut rows = stmt.query_map([], |row| row.get::<_, String>(0)).context("scan latest run")?;
+        match rows.next() {
+            Some(row) => Ok(Some(row.context("read latest run id")?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_budgets(&self, run_id: &str, budgets: &[(usize, u32)]) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute("DELETE FROM run_loop_budgets WHERE run_id = ?1", params![run_id])
+            .with_context(|| format!("clear budgets for {run_id}"))?;
+        for (edge_index, remaining) in budgets {
+            let edge_index = i64::try_from(*edge_index).context("edge index out of i64 range")?;
+            let remaining = i64::from(*remaining);
+            conn.execute(
+                "INSERT INTO run_loop_budgets (run_id, edge_index, remaining) VALUES (?1, ?2, ?3)",
+                params![run_id, edge_index, remaining],
+            )
+            .with_context(|| format!("write budget for {run_id}"))?;
+        }
+        Ok(())
+    }
 }
 
 fn read_mapping(conn: &Connection, role: &str) -> Result<Vec<RoleMappingEntry>> {
@@ -262,4 +441,100 @@ fn read_mapping(conn: &Connection, role: &str) -> Result<Vec<RoleMappingEntry>> 
         entries.push(entry.with_context(|| format!("read mapping entry for {role}"))?);
     }
     Ok(entries)
+}
+
+fn write_step(conn: &Connection, run_id: &str, record: &StepRecord) -> Result<()> {
+    let attempts = i64::from(record.attempts);
+    let iterations = i64::from(record.iterations);
+    conn.execute(
+        "INSERT INTO run_steps (run_id, step_id, origin, pool_id, state, attempts, iterations, node_id, port, output, injected)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+         ON CONFLICT(run_id, step_id) DO UPDATE SET
+            origin = excluded.origin,
+            pool_id = excluded.pool_id,
+            state = excluded.state,
+            attempts = excluded.attempts,
+            iterations = excluded.iterations,
+            node_id = excluded.node_id,
+            port = excluded.port,
+            output = excluded.output,
+            injected = excluded.injected",
+        params![
+            run_id,
+            record.step_id,
+            record.origin.as_str(),
+            record.pool_id,
+            record.state.as_str(),
+            attempts,
+            iterations,
+            record.node_id,
+            record.port,
+            record.output,
+            record.injected,
+        ],
+    )
+    .with_context(|| format!("write step {} of run {run_id}", record.step_id))?;
+    Ok(())
+}
+
+fn read_steps(conn: &Connection, run_id: &str) -> Result<Vec<StepRecord>> {
+    let mut stmt = conn
+        .prepare("SELECT step_id, origin, pool_id, state, attempts, iterations, node_id, port, output, injected FROM run_steps WHERE run_id = ?1")
+        .with_context(|| format!("prepare step scan for {run_id}"))?;
+    let rows = stmt
+        .query_map(params![run_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, Option<String>>(6)?,
+                row.get::<_, Option<String>>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<String>>(9)?,
+            ))
+        })
+        .with_context(|| format!("scan steps for {run_id}"))?;
+    let mut records = Vec::new();
+    for row in rows {
+        let (step_id, origin_text, pool_id, state_text, attempts, iterations, node_id, port, output, injected) =
+            row.with_context(|| format!("read step row for {run_id}"))?;
+        let origin = StepOrigin::parse(&origin_text).with_context(|| format!("unknown step origin {origin_text} for {step_id}"))?;
+        let state = StepState::parse(&state_text).with_context(|| format!("unknown step state {state_text} for {step_id}"))?;
+        let attempts = u32::try_from(attempts).with_context(|| format!("attempts out of u32 range for {step_id}"))?;
+        let iterations = u32::try_from(iterations).with_context(|| format!("iterations out of u32 range for {step_id}"))?;
+        records.push(StepRecord {
+            step_id,
+            origin,
+            pool_id,
+            state,
+            attempts,
+            iterations,
+            node_id,
+            port,
+            output,
+            injected,
+        });
+    }
+    Ok(records)
+}
+
+fn read_budgets(conn: &Connection, run_id: &str) -> Result<Vec<(usize, u32)>> {
+    let mut stmt = conn
+        .prepare("SELECT edge_index, remaining FROM run_loop_budgets WHERE run_id = ?1 ORDER BY edge_index")
+        .with_context(|| format!("prepare budget scan for {run_id}"))?;
+    let rows = stmt
+        .query_map(params![run_id], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))
+        .with_context(|| format!("scan budgets for {run_id}"))?;
+    let mut budgets = Vec::new();
+    for row in rows {
+        let (edge_index, remaining) = row.with_context(|| format!("read budget row for {run_id}"))?;
+        budgets.push((
+            usize::try_from(edge_index).with_context(|| format!("edge index out of usize range for {run_id}"))?,
+            u32::try_from(remaining).with_context(|| format!("budget out of u32 range for {run_id}"))?,
+        ));
+    }
+    Ok(budgets)
 }

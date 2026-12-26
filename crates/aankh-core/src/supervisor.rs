@@ -90,6 +90,14 @@ fn random_token() -> String {
     token
 }
 
+#[derive(Debug, Clone)]
+pub struct EngineView {
+    pub name: String,
+    pub port: Option<u16>,
+    pub token: Option<String>,
+    pub ready: bool,
+}
+
 struct EngineSlot {
     config: EngineConfig,
     spec: EngineSpec,
@@ -99,6 +107,9 @@ struct EngineSlot {
     restarts_left: usize,
     down_alerted: bool,
     engine_pid: Option<u32>,
+    port: Option<u16>,
+    token: Option<String>,
+    ready: bool,
 }
 
 pub struct Supervisor {
@@ -124,6 +135,9 @@ impl Supervisor {
                     restarts_left: MAX_ADAPTER_RESTARTS,
                     down_alerted: false,
                     engine_pid: None,
+                    port: None,
+                    token: None,
+                    ready: false,
                 }
             })
             .collect();
@@ -133,6 +147,18 @@ impl Supervisor {
             probes: Probes::new(),
             stopped: false,
         }
+    }
+
+    pub fn engine_views(&self) -> Vec<EngineView> {
+        self.slots
+            .iter()
+            .map(|slot| EngineView {
+                name: slot.config.name.clone(),
+                port: slot.port,
+                token: slot.token.clone(),
+                ready: slot.ready,
+            })
+            .collect()
     }
 
     pub async fn tick(&mut self, store: &Store, outbox: Option<&Outbox>) {
@@ -170,6 +196,9 @@ impl Supervisor {
             let Some(mut child) = slot.child.take() else {
                 slot.client = None;
                 slot.engine_pid = None;
+                slot.port = None;
+                slot.token = None;
+                slot.ready = false;
                 continue;
             };
             if let Some(pid) = child.id()
@@ -194,6 +223,9 @@ impl Supervisor {
             slot.client = None;
             slot.started_at = None;
             slot.engine_pid = None;
+            slot.port = None;
+            slot.token = None;
+            slot.ready = false;
         }
     }
 }
@@ -227,6 +259,9 @@ async fn poll_slot(adapter_bin: &Path, slot: &mut EngineSlot, records: &mut Vec<
                 let code = status.code();
                 slot.child = None;
                 slot.client = None;
+                slot.port = None;
+                slot.token = None;
+                slot.ready = false;
                 match restart_decision(code, slot.restarts_left) {
                     RestartDecision::Reboot => {
                         slot.restarts_left -= 1;
@@ -267,6 +302,7 @@ async fn poll_slot(adapter_bin: &Path, slot: &mut EngineSlot, records: &mut Vec<
     };
     match metrics {
         Ok(record) => {
+            slot.ready = record.health.readiness == Readiness::Ready;
             if record.health.readiness == Readiness::Down {
                 alert_down(slot, &format!("engine down: {}", record.health.reason.as_deref().unwrap_or("unknown")));
             } else if slot.down_alerted {
@@ -276,6 +312,7 @@ async fn poll_slot(adapter_bin: &Path, slot: &mut EngineSlot, records: &mut Vec<
             records.push(record);
         }
         Err(error) => {
+            slot.ready = false;
             tracing::warn!(engine = %slot.config.name, %error, "adapter metrics poll failed");
         }
     }
@@ -318,6 +355,9 @@ async fn start_adapter(adapter_bin: &Path, slot: &mut EngineSlot) -> Result<()> 
     slot.engine_pid = handshake.engine_pid;
     slot.client = Some(client);
     slot.started_at = Some(Instant::now());
+    slot.port = Some(handshake.port);
+    slot.token = Some(token.clone());
+    slot.ready = false;
     tracing::info!(
         engine = %slot.config.name,
         mode = ?slot.spec.mode,

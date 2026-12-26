@@ -8,14 +8,21 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Result;
 use rand_core::RngCore;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
+use tokio::sync::broadcast;
 use tokio::sync::mpsc;
+use tokio_tungstenite::WebSocketStream;
 use tracing::error;
 use tracing::info;
 
 use crate::identity::NodeKey;
 use crate::outbox::DEST_HUB;
+use crate::outbox::KIND_STEP;
 use crate::outbox::KIND_TELEMETRY;
 use crate::outbox::Outbox;
+use crate::run::StepRequest;
+use crate::run::StepRunner;
 use crate::wire::envelope_for;
 use crate::wire::next_frame;
 use crate::wire::recv_envelope;
@@ -29,6 +36,8 @@ use aankh_protocol::RefusalCode;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::RosterUpdate;
 use aankh_protocol::SeqState;
+use aankh_protocol::StepDispatch;
+use aankh_protocol::StepResult;
 use aankh_protocol::TelemetryBatch;
 use aankh_protocol::Welcome;
 use aankh_protocol::challenge_sign_bytes;
@@ -93,10 +102,55 @@ fn backoff_delay(attempt: u32) -> Duration {
     base + Duration::from_millis(u64::from(jitter_ms))
 }
 
-pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Outbox>, mut outgoing: mpsc::Receiver<TelemetryBatch>) {
+const STEP_RESULT_CHANNEL: usize = 256;
+const MAX_STEP_REDIVERIES: usize = 64;
+
+pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Outbox>, mut outgoing: mpsc::Receiver<TelemetryBatch>, runner: StepRunner) {
+    let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<StepDispatch>();
+    let (result_tx, _result_rx) = broadcast::channel::<StepResult>(STEP_RESULT_CHANNEL);
+    {
+        let exec_outbox = Arc::clone(&outbox);
+        let exec_result_tx = result_tx.clone();
+        tokio::spawn(async move {
+            while let Some(dispatch) = dispatch_rx.recv().await {
+                let result_tx = exec_result_tx.clone();
+                let exec_outbox = Arc::clone(&exec_outbox);
+                let runner = Arc::clone(&runner);
+                tokio::spawn(async move {
+                    let request = StepRequest {
+                        prompt: dispatch.prompt,
+                        context: dispatch.context,
+                        model: dispatch.model,
+                    };
+                    let execution = runner(request).await;
+                    let mut result = StepResult {
+                        run_id: dispatch.run_id,
+                        step_id: dispatch.step_id,
+                        attempt: dispatch.attempt,
+                        output: execution.output,
+                        port: execution.port,
+                        error: execution.error,
+                        outbox_id: 0,
+                    };
+                    match serde_json::to_string(&result) {
+                        Ok(text) => match exec_outbox.push(DEST_HUB, KIND_STEP, text).and_then(|id| exec_outbox.commit().map(|_| id)) {
+                            Ok(id) => {
+                                result.outbox_id = id;
+                                if let Err(error) = result_tx.send(result) {
+                                    tracing::debug!(%error, "no live session for the step result; pending redelivery covers it");
+                                }
+                            }
+                            Err(error) => error!(%error, "step result not queued"),
+                        },
+                        Err(error) => error!(%error, "step result not serializable"),
+                    }
+                });
+            }
+        });
+    }
     let mut attempt: u32 = 0;
     loop {
-        match session(&config, &state, &outbox, &mut outgoing).await {
+        match session(&config, &state, &outbox, &mut outgoing, &dispatch_tx, result_tx.subscribe()).await {
             Ok(SessionOutcome::Established | SessionOutcome::StaleAuthority) => attempt = 0,
             Ok(SessionOutcome::Refused(code)) => {
                 state.note_refusal(code);
@@ -120,7 +174,14 @@ enum SessionOutcome {
     Refused(RefusalCode),
 }
 
-async fn session(config: &NodeClientConfig, state: &NodeState, outbox: &Outbox, outgoing: &mut mpsc::Receiver<TelemetryBatch>) -> Result<SessionOutcome> {
+async fn session(
+    config: &NodeClientConfig,
+    state: &NodeState,
+    outbox: &Outbox,
+    outgoing: &mut mpsc::Receiver<TelemetryBatch>,
+    dispatch_tx: &mpsc::UnboundedSender<StepDispatch>,
+    mut result_rx: broadcast::Receiver<StepResult>,
+) -> Result<SessionOutcome> {
     let (mut ws, _response) = tokio_tungstenite::connect_async::<&str>(&config.hub_address).await.context("dial hub")?;
     let node_id = config.node_key.node_id();
     let mut seq = SeqState::default();
@@ -157,6 +218,7 @@ async fn session(config: &NodeClientConfig, state: &NodeState, outbox: &Outbox, 
     let entries = roster.len();
     *lock(&state.roster) = roster;
     info!(hub = %config.hub_address, entries, epoch = welcome_epoch, "hub backbone established");
+    drain_step_results(&mut ws, welcome_epoch, &node_id, &mut seq, outbox).await?;
     loop {
         tokio::select! {
             incoming = recv_envelope(&mut ws) => {
@@ -177,8 +239,18 @@ async fn session(config: &NodeClientConfig, state: &NodeState, outbox: &Outbox, 
                         info!(added = update.added.len(), revoked = update.revoked.len(), "roster update applied");
                     }
                     Message::Ack(ack) => {
-                        let removed = outbox.acknowledge(DEST_HUB, KIND_TELEMETRY, ack.up_to)?;
-                        tracing::debug!(removed, up_to = ack.up_to, "telemetry acked by the hub");
+                        let kind = match ack.kind.as_str() {
+                            "step" => KIND_STEP,
+                            _ => KIND_TELEMETRY,
+                        };
+                        let removed = outbox.acknowledge(DEST_HUB, kind, ack.up_to)?;
+                        tracing::debug!(removed, up_to = ack.up_to, kind = %ack.kind, "hub acked outbox rows");
+                    }
+                    Message::StepDispatch(dispatch) => {
+                        if dispatch_tx.send(dispatch).is_err() {
+                            error!("step dispatch executor gone; ending the session");
+                            return Ok(SessionOutcome::Established);
+                        }
                     }
                     Message::Refused(refused) => return Ok(SessionOutcome::Refused(refused.code)),
                     other => tracing::debug!(?other, "ignoring hub frame"),
@@ -193,8 +265,41 @@ async fn session(config: &NodeClientConfig, state: &NodeState, outbox: &Outbox, 
                     None => return Ok(SessionOutcome::Established),
                 }
             }
+            result = result_rx.recv() => {
+                match result {
+                    Ok(result) => {
+                        let envelope = envelope_for(state.epoch(), &node_id, &mut seq, Message::StepResult(result));
+                        send_envelope(&mut ws, &envelope).await?;
+                    },
+                    Err(broadcast::error::RecvError::Lagged(count)) => {
+                        tracing::debug!(count, "step result stream lagged; pending rows redeliver on the next session");
+                    },
+                    Err(broadcast::error::RecvError::Closed) => return Ok(SessionOutcome::Established),
+                }
+            }
         }
     }
+}
+
+async fn drain_step_results<S>(ws: &mut WebSocketStream<S>, epoch: u64, node_id: &str, seq: &mut SeqState, outbox: &Outbox) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let pending = outbox.pending(DEST_HUB, KIND_STEP, MAX_STEP_REDIVERIES)?;
+    for (id, payload) in pending {
+        let mut result: StepResult = match serde_json::from_str(&payload) {
+            Ok(result) => result,
+            Err(error) => {
+                error!(%error, id, "pending step result unparseable; dropping the row");
+                outbox.acknowledge(DEST_HUB, KIND_STEP, id)?;
+                continue;
+            }
+        };
+        result.outbox_id = id;
+        let envelope = envelope_for(epoch, node_id, seq, Message::StepResult(result));
+        send_envelope(ws, &envelope).await?;
+    }
+    Ok(())
 }
 
 fn apply_update(state: &NodeState, update: &RosterUpdate) {
