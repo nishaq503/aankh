@@ -1,0 +1,22 @@
+# Wire transport and per-Node key identity
+
+The hub↔daemon wire is WebSocket carrying JSON (serde) on every aankhd channel — hub-facing, storage-facing, peer, and handoff — with aankh-protocol staying wasm32-safe for the fast-follow web cockpit; gRPC was rejected for its codegen step, HTTP/2 weight, and WASM-hostile path. Connectivity is outbound-only: a persistent Node→Hub backbone plus on-demand peer channels — any Node may dial any roster member for weight push/pull, provenance flush, or hub↔hub handoff, closing the channel when done — with the tailnet supplying the routable addresses peer dials need. Identity is per-Node: aankhd generates an ed25519 **Node key** at install and the private key never leaves the machine; a new Node joins by **Introduction** — the human admits it at the Hub's cockpit (public key + name + tags) — the Hub pushes the key to every Node, replicates it to storage, and the new Node receives the full **Roster**. Every channel authenticates the peer by key, a nonce + signature challenge-response against the roster, replacing the flat lab-wide cluster token a trusted-LAN threat model once allowed: traveling machines (the hub laptop, the phone bridge) made every machine a master key for the lab. TLS stays out of v0.1 — plaintext WS on the trusted LAN plus Tailscale's WireGuard encryption off-site; wss is the documented upgrade path.
+
+## Consequences
+
+- Plaintext WebSocket on the LAN is an accepted risk: any host on the LAN can sniff or man-in-the-middle a connection. Accepted for machines the owner controls, on LAN/Tailscale; wss is the upgrade path if the threat model changes.
+- Compromising one machine compromises only that Node: keys are safe to distribute, tokens are not. Revocation is a human removal at the Hub whose withdrawal propagates like an introduction.
+- Join carries no lab token; the hello frame carries node_id + a key signature; the Node registry (hub state, replicated to storage) pairs node_id with public keys. node_id remains the persistent machine-id hash. The Epoch machinery is unchanged — hub authority is orthogonal to identity.
+- The schema evolves additively behind a hello-frame version gate: a major-version mismatch refuses the connection; unknown fields are ignored. JSON frames are debuggable with standard tools at homelab rates; binary framing (postcard) remains a later opt-in if telemetry bandwidth demands it.
+- The install surface takes `--storage <addr>` and generates or imports the Node key; there is no `--token` (the packaging ADR's earlier flag and the README's `auth_token_env = "AANKH_CLUSTER_TOKEN"` are retired).
+- The cockpit gains the admission surface: add a Node (public key + name + tags), revoke, and join-confirmation failures. The new Node confirms a handshake with every roster member during join; a failure surfaces to the human at the Hub with fix options — retry, proceed degraded (join completes, the failed peer marked unreachable, alert persists), or abort. An un-admitted key gets discovery-only access (hub address via storage) and nothing else.
+- Build scope for the sequencing ticket ([#14](https://github.com/nishaq503/aankh/issues/14)) grows: keygen, roster distribution, the peer-channel layer, and the admission UI.
+
+## Considered Options
+
+- **gRPC**: a codegen step, HTTP/2 weight, and a WASM-hostile path to the web cockpit.
+- **TLS in v0.1**: plaintext on the trusted LAN plus tailnet WireGuard off-site; wss behind roster verification is the upgrade path.
+- **Flat lab-wide cluster token** (the first-written ADR 0003): one secret to manage under a trusted-LAN model — a single human running machines they own — but every machine holds the lab's master key, and the storage decisions multiplied what it reaches. Dropped when traveling machines entered the threat model ([#16](https://github.com/nishaq503/aankh/issues/16)).
+- **Hub-distributed per-Node bearer tokens**: an ssh-style introduction would have to copy every Node's secret to every peer, so leaking any one machine leaks the lab. Keys are safe to distribute; tokens are not.
+- **Persistent full mesh** (open connections between every pair): contradicts opening a channel only when needed and costs a connection per peer pair; on-demand dials over the tailnet need no persistent state.
+- **A separate storage credential** scoping weights, provenance, and hub-state backups: redundant under uniform roster verification; storage already holds the registry replica as arbiter of the current-Hub record.
