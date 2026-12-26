@@ -372,3 +372,274 @@ async fn a_shed_chunk_aborts_the_upload_and_drains_its_rows() -> Result<()> {
     storage.task.abort();
     Ok(())
 }
+
+async fn start_registry(body: Vec<u8>) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("bind registry")?;
+    let port = listener.local_addr().context("registry address")?.port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _peer)) = listener.accept().await else {
+                break;
+            };
+            let body = body.clone();
+            tokio::spawn(async move {
+                let mut scratch = [0u8; 8192];
+                let _ = stream.read(&mut scratch).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+    Ok(format!("http://127.0.0.1:{port}"))
+}
+
+#[tokio::test]
+async fn run_provenance_flushes_to_the_storage_run_tree() -> Result<()> {
+    use aankh_core::outbox::KIND_PROVENANCE;
+    use aankh_protocol::ProvenanceEvent;
+    let root = scratch_dir("provenance")?;
+    let storage = start_storage(&root, "provenance").await?;
+    let key = NodeKey::generate();
+    storage.store.set_roster(&[entry(&key, "up")])?;
+    let data_dir = root.join("storage-provenance");
+    let outbox = Outbox::open(
+        Path::new(":memory:"),
+        OutboxConfig {
+            ram_bytes: 1 << 20,
+            disk_bytes: 1 << 20,
+        },
+    )?;
+    let events = vec![
+        ProvenanceEvent {
+            at_ms: 1,
+            kind: "step.dispatched".to_owned(),
+            detail: "build dispatched to rig".to_owned(),
+        },
+        ProvenanceEvent {
+            at_ms: 2,
+            kind: "step.completed".to_owned(),
+            detail: "build completed".to_owned(),
+        },
+    ];
+    let messages: Vec<Message> = vec![
+        Message::RunProvenance(RunProvenance {
+            run_id: "run-42".to_owned(),
+            events,
+        }),
+        Message::RunTranscript(RunTranscript {
+            run_id: "run-42".to_owned(),
+            step_id: "build".to_owned(),
+            attempt: 1,
+            content: "transcript body".to_owned(),
+        }),
+        Message::RunArtifact(RunArtifact {
+            run_id: "run-42".to_owned(),
+            path: "out/report.txt".to_owned(),
+            bytes: aankh_protocol::hex::encode(b"artifact bytes"),
+        }),
+    ];
+    for message in messages {
+        let text = serde_json::to_string(&message).context("serialize provenance")?;
+        outbox.push(DEST_STORAGE, KIND_PROVENANCE, text).context("queue provenance")?;
+        outbox.commit().context("commit provenance")?;
+    }
+    let delivered = wire::storage::push_once(&storage.address, &key, &outbox).await.context("flush provenance")?;
+    ensure!(delivered, "the outbox must carry provenance to storage");
+    ensure!(
+        outbox.pending(DEST_STORAGE, KIND_PROVENANCE, 8).context("inspect outbox")?.is_empty(),
+        "flushed provenance rows must be acknowledged"
+    );
+    let runs = storage.store.list_runs().context("list run trees")?;
+    ensure!(runs.len() == 1, "exactly one run tree must land: {runs:?}");
+    ensure!(
+        runs[0].run_id == weights::safe_key("run-42") && runs[0].files == 3,
+        "the run tree must hold the full record: {:?}",
+        runs[0]
+    );
+    let run_dir = data_dir.join("runs").join(weights::safe_key("run-42"));
+    let events_text = std::fs::read_to_string(run_dir.join("events.jsonl")).context("read events")?;
+    ensure!(
+        events_text.contains("step.dispatched") && events_text.contains("build completed"),
+        "events.jsonl must carry the flushed events: {events_text}"
+    );
+    let transcript = std::fs::read_to_string(run_dir.join("transcripts").join("build-a1.txt")).context("read transcript")?;
+    ensure!(transcript == "transcript body", "the transcript must land verbatim: {transcript}");
+    let artifact = std::fs::read(run_dir.join("files").join("out").join("report.txt")).context("read artifact")?;
+    ensure!(artifact == b"artifact bytes", "the artifact must land verbatim: {artifact:?}");
+    storage.task.abort();
+    let reopened = wire::storage::StorageStore::open(&wire::storage::db_path(&data_dir)).context("reopen storage")?;
+    let runs = reopened.list_runs().context("list run trees after restart")?;
+    ensure!(runs.len() == 1 && runs[0].files == 3, "the run record must survive a storage restart: {runs:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn human_decided_purge_reclaims_storage_and_spares_in_use_pins() -> Result<()> {
+    use aankh_protocol::ProvenanceEvent;
+    let root = scratch_dir("purge")?;
+    let storage = start_storage(&root, "purge").await?;
+    let data_dir = root.join("storage-purge");
+    let key = NodeKey::generate();
+    storage.store.set_roster(&[entry(&key, "up")])?;
+    let outbox = Outbox::open(
+        Path::new(":memory:"),
+        OutboxConfig {
+            ram_bytes: 1 << 20,
+            disk_bytes: 1 << 20,
+        },
+    )?;
+    weights::queue_weight_upload(&outbox, "in-use-model", b"pinned weight bytes", 64).context("queue pinned weight")?;
+    weights::queue_weight_upload(&outbox, "idle-model", b"idle weight bytes", 64).context("queue idle weight")?;
+    let delivered = wire::storage::push_once(&storage.address, &key, &outbox).await.context("upload weights")?;
+    ensure!(delivered, "weights must reach the storage cache tier");
+    let mut client = raw_client(&storage.address, &key).await?;
+    request(
+        &mut client,
+        Message::WeightUse(WeightUse {
+            model: "in-use-model".to_owned(),
+            in_use: true,
+        }),
+    )
+    .await?;
+    let Message::Stored(stored) = respond(&mut client).await? else {
+        anyhow::bail!("the pin must be acknowledged");
+    };
+    ensure!(stored.kind == "weight_use", "pin ack kind: {}", stored.kind);
+    let rows = storage.store.weight_list().context("read weight registry")?;
+    ensure!(
+        rows.iter().any(|row| row.model == "in-use-model" && row.in_use),
+        "the in-use pin must be recorded: {rows:?}"
+    );
+    storage.store.set_pressure_threshold(1u64 << 62).context("set pressure threshold")?;
+    ensure!(
+        storage.store.under_pressure().context("read pressure")?,
+        "a nearly full disk must prompt the operator"
+    );
+    storage.store.set_eviction_floor(1u64 << 62).context("set eviction floor")?;
+    let evicted = storage.store.evict_weights_with(0).context("evict under pressure")?;
+    ensure!(
+        evicted == vec!["idle-model".to_owned()],
+        "eviction must spare the in-use pin above the floor: {evicted:?}"
+    );
+    request(
+        &mut client,
+        Message::RunProvenance(RunProvenance {
+            run_id: "run-9".to_owned(),
+            events: vec![ProvenanceEvent {
+                at_ms: 1,
+                kind: "run.started".to_owned(),
+                detail: "operator run".to_owned(),
+            }],
+        }),
+    )
+    .await?;
+    let Message::Stored(_) = respond(&mut client).await? else {
+        anyhow::bail!("provenance must be acknowledged");
+    };
+    ensure!(
+        storage.store.purge_run("run-9").context("purge run tree")?,
+        "purge must report the reclaimed run tree"
+    );
+    ensure!(
+        storage.store.list_runs().context("list run trees")?.is_empty(),
+        "the purged run tree must be gone"
+    );
+    ensure!(
+        !storage.store.purge_run("ghost-run").context("purge unknown run")?,
+        "purging an unknown run must report nothing"
+    );
+    ensure!(
+        storage.store.purge_weight("in-use-model").context("purge weight")?,
+        "an operator purge must override the in-use pin"
+    );
+    let rows = storage.store.weight_list().context("read weight registry")?;
+    ensure!(rows.iter().all(|row| row.model != "in-use-model"), "the purged weight must be gone: {rows:?}");
+    ensure!(
+        !storage.store.purge_weight("in-use-model").context("purge weight again")?,
+        "a second purge must report nothing"
+    );
+    storage.task.abort();
+    let reopened = wire::storage::StorageStore::open(&wire::storage::db_path(&data_dir)).context("reopen storage")?;
+    ensure!(reopened.list_runs().context("list runs")?.is_empty(), "the purged run tree must not resurrect");
+    let weights = reopened.weight_list().context("list weights")?;
+    ensure!(
+        weights.iter().all(|row| row.model != "in-use-model"),
+        "the purged weight must not resurrect: {weights:?}"
+    );
+    let weights_dir = data_dir.join("weights");
+    ensure!(!weights_dir.join("in-use-model").exists(), "the purged weight file must be reclaimed");
+    ensure!(!weights_dir.join("idle-model").exists(), "the evicted weight file must be reclaimed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn registry_pull_uploads_the_weight_to_the_storage_cache_tier() -> Result<()> {
+    use aankh_core::weights::WeightCache;
+    use aankh_protocol::SourceSpec;
+    let root = scratch_dir("tiering")?;
+    let storage = start_storage(&root, "tiering").await?;
+    let key = NodeKey::generate();
+    storage.store.set_roster(&[entry(&key, "up")])?;
+    let weight = b"tiered weight payload".to_vec();
+    let registry = start_registry(weight.clone()).await?;
+    let cache = WeightCache::open(&root.join("node-cache"), 0).context("open node cache")?;
+    let outbox = Outbox::open(
+        Path::new(":memory:"),
+        OutboxConfig {
+            ram_bytes: 1 << 20,
+            disk_bytes: 1 << 20,
+        },
+    )?;
+    let spec = SourceSpec {
+        registry,
+        repo: "org/tier-model".to_owned(),
+        tag: None,
+        quant: None,
+    };
+    let path = weights::ensure_weight(&cache, Some(&outbox), Some(&storage.address), &key, Some(&spec), "tier-model")
+        .await
+        .context("ensure weight")?;
+    ensure!(path == cache.path_for("tier-model"), "the pulled weight must land in the node cache");
+    ensure!(
+        cache.get("tier-model").context("read node cache")?.as_deref() == Some(weight.as_slice()),
+        "the node cache must hold the pulled bytes"
+    );
+    ensure!(
+        !outbox.pending(DEST_STORAGE, KIND_WEIGHTS, 64).context("inspect outbox")?.is_empty(),
+        "the upload-on-use row must be queued"
+    );
+    let delivered = wire::storage::push_once(&storage.address, &key, &outbox).await.context("push upload")?;
+    ensure!(delivered, "the weight upload must reach storage");
+    let rows = storage.store.weight_list().context("read weight registry")?;
+    ensure!(
+        rows.iter().any(|row| row.model == "tier-model" && row.size_bytes == weight.len() as u64),
+        "the storage cache tier must hold the weight: {rows:?}"
+    );
+    weights::ensure_weight(&cache, Some(&outbox), Some(&storage.address), &key, Some(&spec), "tier-model")
+        .await
+        .context("ensure weight again")?;
+    ensure!(
+        outbox.pending(DEST_STORAGE, KIND_WEIGHTS, 64).context("inspect outbox")?.is_empty(),
+        "a node cache hit must not re-upload"
+    );
+    let mut client = raw_client(&storage.address, &key).await?;
+    request(
+        &mut client,
+        Message::WeightUse(WeightUse {
+            model: "tier-model".to_owned(),
+            in_use: true,
+        }),
+    )
+    .await?;
+    let Message::Stored(_) = respond(&mut client).await? else {
+        anyhow::bail!("the pin must be acknowledged");
+    };
+    storage.store.set_eviction_floor(1u64 << 62).context("set eviction floor")?;
+    let evicted = storage.store.evict_weights_with(0).context("evict under pressure")?;
+    ensure!(evicted.is_empty(), "the in-use weight must not be evicted: {evicted:?}");
+    storage.task.abort();
+    Ok(())
+}

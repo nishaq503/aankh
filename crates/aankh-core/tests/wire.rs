@@ -29,6 +29,7 @@ use aankh_core::run::StepFuture;
 use aankh_core::run::StepRequest;
 use aankh_core::run::StepRunner;
 use aankh_core::telemetry;
+use aankh_core::wire;
 use aankh_core::wire::admin;
 use aankh_core::wire::hub;
 use aankh_core::wire::node;
@@ -40,10 +41,12 @@ use aankh_protocol::Auth;
 use aankh_protocol::Challenge;
 use aankh_protocol::Envelope;
 use aankh_protocol::Hello;
+use aankh_protocol::HubRecord;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::RefusalCode;
 use aankh_protocol::Revoke;
+use aankh_protocol::RosterAck;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::RosterOutcome;
 use aankh_protocol::RosterUpdate;
@@ -59,6 +62,7 @@ use aankh_protocol::cockpit::LabMapping;
 use aankh_protocol::cockpit::LabMappingEntry;
 use aankh_protocol::cockpit::LabMigration;
 use aankh_protocol::cockpit::LabUpdate;
+use aankh_protocol::cockpit::RunsSnapshot;
 use aankh_protocol::hello_sign_bytes;
 use adapter::contract::now_ms;
 
@@ -1159,5 +1163,485 @@ async fn storage_pressure_surfaces_in_the_cockpit_snapshot() -> Result<()> {
         storage.under_pressure && storage.free_bytes == 1024 && storage.threshold_bytes == 4096,
         "storage: {storage:?}"
     );
+    Ok(())
+}
+
+async fn recv_roster_ack<S>(ws: &mut WebSocketStream<S>) -> Result<RosterAck>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        match recv_frame(ws).await? {
+            Message::RosterAck(ack) => return Ok(ack),
+            Message::CockpitNodeStatus(_) | Message::RosterUpdate(_) | Message::CockpitTelemetry(_) => {}
+            other => anyhow::bail!("unexpected frame {other:?}"),
+        }
+    }
+}
+
+async fn recv_journey_runs<S>(ws: &mut WebSocketStream<S>, settled: impl Fn(&RunsSnapshot) -> bool) -> Result<RunsSnapshot>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        match recv_frame(ws).await? {
+            Message::RunsSnapshot(snapshot) if settled(&snapshot) => return Ok(snapshot),
+            Message::RunsSnapshot(_) | Message::CockpitNodeStatus(_) | Message::RosterUpdate(_) | Message::CockpitTelemetry(_) => {}
+            other => anyhow::bail!("unexpected viewer frame {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn join_failure_surfaces_with_retry_and_degraded_continuation() -> Result<()> {
+    let root = scratch_dir("join-failure")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let rig1_key = NodeKey::generate();
+    let rig1_id = rig1_key.node_id();
+    let rig2_key = NodeKey::generate();
+    let rig2_id = rig2_key.node_id();
+    let cockpit_key = NodeKey::generate();
+    let cockpit_id = cockpit_key.node_id();
+    for (key, name) in [(&hub_key, "hub-rig"), (&rig1_key, "rig-1"), (&cockpit_key, "cockpit")] {
+        roster.admit(&entry(key, name)).with_context(|| format!("admit {name}"))?;
+    }
+    let hub_address = start_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
+
+    let outbox1 = test_outbox()?;
+    let (tx1, rx1) = mpsc::channel(8);
+    let state1 = spawn_node(&hub_address, rig1_key.clone(), "rig-1", Arc::clone(&outbox1), rx1);
+    let established = wait_until(|| state1.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
+    ensure!(established, "rig-1 never welcomed: {:?}", state1.last_refusal());
+
+    let (mut ws, mut seq) = connect_peer(&hub_address, &cockpit_key, true).await?;
+
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &cockpit_id,
+        Message::Admit(Admit {
+            public_key: "zz".repeat(32),
+            name: Some("broken".to_owned()),
+            tags: vec![],
+        }),
+    )
+    .await?;
+    let ack = recv_roster_ack(&mut ws).await?;
+    ensure!(
+        ack.outcome == RosterOutcome::Refused(RefusalCode::Malformed),
+        "a malformed introduction must be refused explicitly: {:?}",
+        ack.outcome
+    );
+
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::CockpitRequest).await?;
+    let snapshot = loop {
+        match recv_frame(&mut ws).await? {
+            Message::CockpitSnapshot(snapshot) => break snapshot,
+            Message::CockpitNodeStatus(_) | Message::RosterUpdate(_) | Message::CockpitTelemetry(_) => {}
+            other => anyhow::bail!("unexpected frame {other:?}"),
+        }
+    };
+    ensure!(
+        snapshot.nodes.iter().any(|node| node.entry.node_id == rig1_id && node.connected),
+        "the partial cluster must keep serving after a refused introduction: {snapshot:?}"
+    );
+
+    let before = hub_state.sample_count().context("count samples")?;
+    outbox1.push(DEST_HUB, KIND_TELEMETRY, sample_payload(9_000, 40.0)).context("queue telemetry")?;
+    outbox1.commit().context("commit telemetry")?;
+    tx1.send(batch_from(&outbox1)?).await?;
+    let continued = wait_until(|| hub_state.sample_count().is_ok_and(|count| count > before), TEST_TIMEOUT).await;
+    ensure!(continued, "telemetry must keep flowing after the refused introduction");
+
+    let outbox2 = test_outbox()?;
+    let (_tx2, rx2) = mpsc::channel(8);
+    let state2 = spawn_node(&hub_address, rig2_key.clone(), "rig-2", outbox2, rx2);
+    let discovery_only = wait_until(|| state2.last_refusal() == Some(RefusalCode::NotAdmitted), TEST_TIMEOUT).await;
+    ensure!(discovery_only, "an unadmitted node must be refused: {:?}", state2.last_refusal());
+    ensure!(
+        state2.roster().is_empty() && state2.epoch() == 0,
+        "an unadmitted node stays discovery-only: {:?}",
+        state2.roster()
+    );
+
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &cockpit_id,
+        Message::Admit(Admit {
+            public_key: rig2_key.public_hex(),
+            name: Some("rig-2".to_owned()),
+            tags: vec!["gpu".to_owned()],
+        }),
+    )
+    .await?;
+    let ack = recv_roster_ack(&mut ws).await?;
+    ensure!(
+        ack.outcome == RosterOutcome::Admitted(rig2_id.clone()),
+        "the retry must admit rig-2: {:?}",
+        ack.outcome
+    );
+
+    let joined = wait_until(|| state2.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
+    ensure!(joined, "rig-2 never joined after the retry: {:?}", state2.last_refusal());
+    ensure!(
+        state2.roster().iter().any(|entry| entry.node_id == rig1_id),
+        "rig-2 must receive the full roster: {:?}",
+        state2.roster()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn boot_degrades_until_storage_and_hub_appear() -> Result<()> {
+    let root = scratch_dir("boot")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let node_key = NodeKey::generate();
+    roster.admit(&entry(&hub_key, "hub-rig")).context("admit hub")?;
+    roster.admit(&entry(&node_key, "boot-rig")).context("admit node")?;
+    let hub_address = start_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
+
+    let storage_port = free_port().context("free storage port")?;
+    let storage_address = format!("ws://127.0.0.1:{storage_port}");
+    let attempts: Arc<tokio::sync::Mutex<Vec<std::time::Instant>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let (counting_stop_tx, mut counting_stop_rx) = tokio::sync::watch::channel(false);
+    let counting = TcpListener::bind(("127.0.0.1", storage_port)).await.context("bind counting listener")?;
+    let counting_task = {
+        let attempts = Arc::clone(&attempts);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    accepted = counting.accept() => {
+                        let Ok((stream, _peer)) = accepted else {
+                            break;
+                        };
+                        attempts.lock().await.push(std::time::Instant::now());
+                        drop(stream);
+                    }
+                    _ = counting_stop_rx.changed() => break,
+                }
+            }
+        })
+    };
+
+    let outbox = test_outbox()?;
+    for seq in 1..=3u64 {
+        outbox
+            .push(DEST_HUB, KIND_TELEMETRY, sample_payload(seq, 10.0))
+            .with_context(|| format!("queue telemetry {seq}"))?;
+    }
+    outbox.commit().context("commit telemetry")?;
+    let (tx, rx) = mpsc::channel(8);
+    let telemetry_task = tokio::spawn(telemetry::push_loop(
+        Arc::clone(&outbox),
+        tx,
+        Duration::from_millis(50),
+        Duration::from_millis(100),
+    ));
+
+    let state = Arc::new(node::NodeState::default());
+    let config = node::NodeClientConfig {
+        hub_address: String::new(),
+        storage_address: Some(storage_address),
+        node_key: node_key.clone(),
+        name: Some("boot-rig".to_owned()),
+        tags: vec!["test".to_owned()],
+        weights: None,
+        pressure: None,
+    };
+    let runner: StepRunner = Arc::new(|_request: StepRequest| -> StepFuture { Box::pin(async { StepExecution::success("unused") }) });
+    tokio::spawn(node::run(config, Arc::clone(&state), Arc::clone(&outbox), rx, runner));
+
+    let mut timestamps = Vec::new();
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    while timestamps.len() < 3 && tokio::time::Instant::now() < deadline {
+        timestamps = attempts.lock().await.clone();
+        if timestamps.len() < 3 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    ensure!(timestamps.len() >= 3, "the node must keep retrying discovery while storage is down");
+    let first_gap = timestamps[1].duration_since(timestamps[0]).as_secs_f64();
+    let second_gap = timestamps[2].duration_since(timestamps[1]).as_secs_f64();
+    ensure!((0.9..=2.0).contains(&first_gap), "the first backoff must grow, got {first_gap:.2}s");
+    ensure!((1.9..=4.5).contains(&second_gap), "the second backoff must double, got {second_gap:.2}s");
+    ensure!(
+        state.epoch() == 0 && state.last_refusal().is_none(),
+        "the node must stay unconnected while storage is down: {:?}",
+        state.last_refusal()
+    );
+    let buffered = outbox.pending(DEST_HUB, KIND_TELEMETRY, 16).context("inspect outbox")?;
+    ensure!(buffered.len() == 3, "telemetry must buffer through the outage, got {}", buffered.len());
+
+    counting_stop_tx.send(true).context("stop counting listener")?;
+    counting_task.await.context("join counting listener")?;
+    let storage_dir = root.join("boot-storage");
+    std::fs::create_dir_all(&storage_dir).context("create storage dir")?;
+    let store = Arc::new(wire::storage::StorageStore::open(&wire::storage::db_path(&storage_dir)).context("open storage")?);
+    store
+        .set_roster(&[entry(&hub_key, "hub-rig"), entry(&node_key, "boot-rig")])
+        .context("seed storage roster")?;
+    store
+        .set_hub_record(&HubRecord {
+            node_id: hub_key.node_id(),
+            address: hub_address.clone(),
+            epoch: hub::INITIAL_EPOCH,
+        })
+        .context("seed hub record")?;
+    let storage_listener = TcpListener::bind(("127.0.0.1", storage_port)).await.context("bind storage")?;
+    tokio::spawn(async move {
+        let _ = wire::storage::serve(storage_listener, store).await;
+    });
+
+    let joined = wait_until(|| state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
+    ensure!(joined, "the node must join once storage and the hub are up: {:?}", state.last_refusal());
+    ensure!(
+        state.roster().iter().any(|entry| entry.node_id == hub_key.node_id()),
+        "the node must register with the full roster: {:?}",
+        state.roster()
+    );
+    let delivered = wait_until(|| hub_state.sample_count().is_ok_and(|count| count >= 3), TEST_TIMEOUT).await;
+    ensure!(
+        delivered,
+        "buffered telemetry must arrive after joining, got {}",
+        hub_state.sample_count().unwrap_or(0)
+    );
+    let drained = wait_until(|| outbox.pending(DEST_HUB, KIND_TELEMETRY, 16).is_ok_and(|rows| rows.is_empty()), TEST_TIMEOUT).await;
+    ensure!(drained, "delivered telemetry rows must be acknowledged");
+    telemetry_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_journey_from_admission_to_completed_run() -> Result<()> {
+    use aankh_core::run::RunEngine;
+    use aankh_core::run::RunEngineConfig;
+    use aankh_core::run::RunState;
+    use aankh_core::run::StepOrigin;
+    use aankh_core::run::StepRecord;
+    use aankh_core::run::initial_budgets;
+    use aankh_core::run::new_run_id;
+    use aankh_core::workflow::Workflow;
+    use aankh_protocol::cockpit::HitlResolve;
+    use aankh_protocol::telemetry::EngineRecord;
+    use aankh_protocol::telemetry::HealthRecord;
+
+    let root = scratch_dir("journey")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let cockpit_key = NodeKey::generate();
+    let cockpit_id = cockpit_key.node_id();
+    let rig_key = NodeKey::generate();
+    let rig_id = rig_key.node_id();
+    roster.admit(&entry(&hub_key, "hub-rig")).context("admit hub")?;
+    roster.admit(&entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
+
+    let port = free_port().context("free hub port")?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind hub")?;
+    let identity = hub::HubIdentity {
+        node_id: hub_key.node_id(),
+        epoch: hub::INITIAL_EPOCH,
+    };
+    let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let config = RunEngineConfig {
+        tick: Duration::from_millis(20),
+        retry_delay: Duration::from_millis(10),
+        orphan_grace: Duration::from_secs(2),
+        node_step_cap: 2,
+    };
+    let engine = Arc::new(RunEngine::new(Arc::clone(&hub_state), config, dispatch_tx).context("build engine")?);
+    tokio::spawn(Arc::clone(&engine).run(event_rx));
+    let hub_state_wire = Arc::clone(&hub_state);
+    let hub_roster = Arc::clone(&roster);
+    tokio::spawn(async move {
+        let _shutdown_tx = shutdown_tx;
+        let _ = hub::serve_with_listener(listener, hub_roster, identity, hub_state_wire, dispatch_rx, event_tx, shutdown_rx).await;
+    });
+    let hub_address = format!("ws://127.0.0.1:{port}");
+
+    let (mut ws, mut seq) = connect_peer(&hub_address, &cockpit_key, true).await?;
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &cockpit_id,
+        Message::Admit(Admit {
+            public_key: rig_key.public_hex(),
+            name: Some("rig-b".to_owned()),
+            tags: vec!["gpu".to_owned()],
+        }),
+    )
+    .await?;
+    let ack = recv_roster_ack(&mut ws).await?;
+    ensure!(ack.outcome == RosterOutcome::Admitted(rig_id.clone()), "admission ack: {:?}", ack.outcome);
+
+    let outbox = test_outbox()?;
+    let (tx, rx) = mpsc::channel(8);
+    let state = spawn_node(&hub_address, rig_key.clone(), "rig-b", Arc::clone(&outbox), rx);
+    let joined = wait_until(|| state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
+    ensure!(joined, "rig never welcomed: {:?}", state.last_refusal());
+    let os = OsSnapshot {
+        taken_at_ms: now_ms(),
+        cpu_pct: Some(10.0),
+        mem_total_bytes: Some(64 * 1024 * 1024 * 1024),
+        mem_used_bytes: Some(8 * 1024 * 1024 * 1024),
+        swap_total_bytes: None,
+        swap_used_bytes: None,
+        gpus: vec![],
+    };
+    let engine_record = EngineRecord {
+        engine: "fake-engine".to_owned(),
+        profile: "basalt".to_owned(),
+        captured_at_ms: now_ms(),
+        health: HealthRecord::ready(),
+        requests_running: Some(0),
+        requests_waiting: None,
+        kv: None,
+        decode_tok_per_sec: None,
+        prompt_tok_per_sec: None,
+        models: vec![],
+    };
+    outbox
+        .push(
+            DEST_HUB,
+            KIND_TELEMETRY,
+            serde_json::to_string(&SamplePayload {
+                taken_at_ms: now_ms(),
+                os,
+                engines: vec![engine_record],
+            })
+            .context("serialize telemetry")?,
+        )
+        .context("queue telemetry")?;
+    outbox.commit().context("commit telemetry")?;
+    tx.send(batch_from(&outbox)?).await?;
+    let telemetry = wait_until(|| hub_state.sample_count().is_ok_and(|count| count >= 1), TEST_TIMEOUT).await;
+    ensure!(telemetry, "rig telemetry never reached the hub");
+
+    let definition = serde_json::json!({
+        "step": [
+            { "id": "build", "kind": "inference", "prompt": "Build it." },
+            { "id": "gate", "kind": "hitl", "prompt": "ship it?" }
+        ],
+        "edge": [{ "from": "build", "to": "gate" }]
+    });
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &cockpit_id,
+        Message::WorkflowSubmit(WorkflowSubmit {
+            name: "journey-flow".to_owned(),
+            definition: definition.to_string(),
+        }),
+    )
+    .await?;
+    let stored = loop {
+        match recv_frame(&mut ws).await? {
+            Message::WorkflowStored(stored) => break stored,
+            Message::WorkflowRejected(rejected) => anyhow::bail!("workflow rejected: {}", rejected.reason),
+            Message::CockpitNodeStatus(_) | Message::RosterUpdate(_) | Message::CockpitTelemetry(_) | Message::RunsSnapshot(_) => {}
+            other => anyhow::bail!("unexpected frame {other:?}"),
+        }
+    };
+    ensure!(stored.name == "journey-flow", "stored under {}", stored.name);
+
+    let text = hub_state
+        .load_workflow_def("journey-flow")
+        .context("read stored definition")?
+        .context("stored definition missing")?;
+    let workflow: Workflow = serde_json::from_str(&text).context("parse stored definition")?;
+    let classified = workflow.validate().context("validate stored definition")?;
+    let run_id = new_run_id();
+    let records: Vec<StepRecord> = classified.steps.iter().map(|step| StepRecord::new(&step.id, StepOrigin::Authored)).collect();
+    let budgets = initial_budgets(&classified);
+    hub_state.insert_run(&run_id, &text, RunState::Queued).context("insert run")?;
+    hub_state.insert_steps(&run_id, &records).context("insert steps")?;
+    hub_state.save_budgets(&run_id, &budgets).context("save budgets")?;
+
+    let decision_id = {
+        let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+        loop {
+            let decisions = hub_state.open_decisions(&run_id).context("open decisions")?;
+            if let Some(decision) = decisions.first() {
+                break decision.decision_id.clone();
+            }
+            ensure!(tokio::time::Instant::now() < deadline, "no open decision for run {run_id}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::RunsRequest).await?;
+    let run_id_for_predicate = run_id.clone();
+    let snapshot = recv_journey_runs(&mut ws, move |snapshot| {
+        snapshot
+            .runs
+            .iter()
+            .any(|run| run.run_id == run_id_for_predicate && run.state == "awaiting_decision")
+    })
+    .await?;
+    let run = snapshot.runs.iter().find(|run| run.run_id == run_id).context("run missing")?;
+    let build = run.steps.iter().find(|step| step.step_id == "build").context("build step missing")?;
+    ensure!(
+        build.state == "completed" && build.output.as_deref() == Some("unused"),
+        "build step must have run on the rig: {build:?}"
+    );
+    let decision = snapshot
+        .decisions
+        .iter()
+        .find(|decision| decision.decision_id == decision_id)
+        .context("decision missing")?;
+    ensure!(
+        decision.kind == "gate" && decision.state == "open" && decision.prompt == "ship it?",
+        "decision must block on the gate: {decision:?}"
+    );
+
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &cockpit_id,
+        Message::HitlResolve(HitlResolve {
+            decision_id: decision_id.clone(),
+            choice: "approve".to_owned(),
+            note: Some("ship it".to_owned()),
+            model: None,
+            role: None,
+            definition: None,
+        }),
+    )
+    .await?;
+    let resolved = loop {
+        match recv_frame(&mut ws).await? {
+            Message::HitlResolved(resolved) => break resolved,
+            Message::RunsSnapshot(_) | Message::CockpitNodeStatus(_) | Message::RosterUpdate(_) | Message::CockpitTelemetry(_) => {}
+            other => anyhow::bail!("unexpected frame {other:?}"),
+        }
+    };
+    ensure!(resolved.decision_id == decision_id, "resolve ack: {resolved:?}");
+    let completed = wait_until(
+        || {
+            hub_state
+                .load_run(&run_id)
+                .is_ok_and(|loaded| loaded.is_some_and(|loaded| loaded.record.state == RunState::Completed))
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+    ensure!(completed, "the run never completed after the wire resolve");
+
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::RunsRequest).await?;
+    let run_id_for_predicate = run_id.clone();
+    let snapshot = recv_journey_runs(&mut ws, move |snapshot| {
+        snapshot.runs.iter().any(|run| run.run_id == run_id_for_predicate && run.state == "completed")
+    })
+    .await?;
+    let run = snapshot.runs.iter().find(|run| run.run_id == run_id).context("run missing")?;
+    ensure!(run.state == "completed", "final run state: {run:?}");
+    let build = run.steps.iter().find(|step| step.step_id == "build").context("build step missing")?;
+    ensure!(build.state == "completed" && build.attempts == 1, "build step ended {build:?}");
     Ok(())
 }

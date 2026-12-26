@@ -15,6 +15,7 @@ use aankh_core::identity::NodeKey;
 use aankh_core::run::DecisionKind;
 use aankh_core::run::DecisionState;
 use aankh_core::run::Resolution;
+use aankh_protocol::RosterEntry;
 
 const AANKHD_BIN: &str = env!("CARGO_BIN_EXE_aankhd");
 const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -368,5 +369,208 @@ fn workflow_start_and_list_round_trip() -> Result<()> {
         .status()
         .context("run sourceless start")?;
     ensure!(!status.success(), "start without a source must fail");
+    Ok(())
+}
+
+fn roster_entry(key: &NodeKey, name: &str) -> RosterEntry {
+    RosterEntry {
+        node_id: key.node_id(),
+        public_key: key.public_hex(),
+        name: Some(name.to_owned()),
+        tags: vec![],
+    }
+}
+
+struct DaemonGuard(Option<std::process::Child>);
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.as_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn promote_cli_moves_the_hub_capability() -> Result<()> {
+    use std::sync::Arc;
+
+    use aankh_core::promotion::HubClaim;
+    use aankh_core::promotion::load_claim;
+    use aankh_core::promotion::save_claim;
+    use aankh_core::roster::RosterStore;
+    use aankh_core::wire::storage;
+    use aankh_protocol::HubRecord;
+    use tokio::net::TcpListener;
+
+    let root = scratch_dir("promote")?;
+    let storage_dir = root.join("storage");
+    std::fs::create_dir_all(&storage_dir).context("create storage dir")?;
+    let store = Arc::new(storage::StorageStore::open(&storage::db_path(&storage_dir)).context("open storage")?);
+    let old_key = NodeKey::generate();
+    let candidate_key = NodeKey::generate();
+    let old_port = free_port().context("free port for the old hub")?;
+    let candidate_port = free_port().context("free port for the candidate")?;
+    let (storage_port, storage_task) = {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("bind storage")?;
+        let port = listener.local_addr().context("storage port")?.port();
+        let store_task = {
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                let _ = storage::serve(listener, store).await;
+            })
+        };
+        (port, store_task)
+    };
+    let storage_address = format!("ws://127.0.0.1:{storage_port}");
+    store
+        .set_roster(&[roster_entry(&old_key, "old-hub"), roster_entry(&candidate_key, "candidate")])
+        .context("seed roster")?;
+    store
+        .set_hub_record(&HubRecord {
+            node_id: old_key.node_id(),
+            address: format!("ws://127.0.0.1:{old_port}"),
+            epoch: 1,
+        })
+        .context("seed hub record")?;
+
+    let old_data = root.join("old/var/lib/aankh");
+    std::fs::create_dir_all(&old_data).context("create old data dir")?;
+    let old_key_path = root.join("old/node-key");
+    old_key.save(&old_key_path).context("save old key")?;
+    {
+        let roster = RosterStore::open(&aankh_core::roster::db_path(&old_data)).context("open old roster")?;
+        roster.admit(&roster_entry(&old_key, "old-hub")).context("admit old hub")?;
+        roster.admit(&roster_entry(&candidate_key, "candidate")).context("admit candidate")?;
+    }
+    {
+        let hub_state = HubState::open(&db_path(&old_data)).context("open old hub state")?;
+        hub_state
+            .record_admission(&roster_entry(&old_key, "old-hub"))
+            .context("record old hub admission")?;
+        hub_state
+            .record_admission(&roster_entry(&candidate_key, "candidate"))
+            .context("record candidate admission")?;
+    }
+    save_claim(
+        &old_data,
+        &HubClaim {
+            node_id: old_key.node_id(),
+            address: format!("ws://127.0.0.1:{old_port}"),
+            epoch: 1,
+        },
+    )
+    .context("save old claim")?;
+    let old_config = root.join("old/aankh.toml");
+    std::fs::write(
+        &old_config,
+        format!("[node]\nstorage = \"{storage_address}\"\nname = \"old-hub\"\n\n[hub]\nbind = \"127.0.0.1:{old_port}\"\n"),
+    )
+    .context("write old config")?;
+    let old_daemon = DaemonGuard(Some(
+        Command::new(AANKHD_BIN)
+            .args([
+                "run",
+                "--config",
+                old_config.to_str().context("old config path")?,
+                "--key-file",
+                old_key_path.to_str().context("old key path")?,
+                "--data-dir",
+                old_data.to_str().context("old data path")?,
+                "--env-file",
+                root.join("old/aankh.env").to_str().context("old env path")?,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawn old hub daemon")?,
+    ));
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    while Instant::now() < deadline && TcpStream::connect(("127.0.0.1", old_port)).is_err() {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    ensure!(TcpStream::connect(("127.0.0.1", old_port)).is_ok(), "the old hub never started listening");
+
+    let candidate_data = root.join("candidate/var/lib/aankh");
+    std::fs::create_dir_all(&candidate_data).context("create candidate data dir")?;
+    let candidate_key_path = root.join("candidate/node-key");
+    candidate_key.save(&candidate_key_path).context("save candidate key")?;
+    let candidate_config = root.join("candidate/aankh.toml");
+    std::fs::write(
+        &candidate_config,
+        format!("[node]\nstorage = \"{storage_address}\"\nname = \"candidate\"\n\n[hub]\nbind = \"127.0.0.1:{candidate_port}\"\n"),
+    )
+    .context("write candidate config")?;
+    let output = Command::new(AANKHD_BIN)
+        .args([
+            "promote",
+            "--old-hub",
+            &format!("ws://127.0.0.1:{old_port}"),
+            "--storage",
+            &storage_address,
+            "--config",
+            candidate_config.to_str().context("candidate config path")?,
+            "--key-file",
+            candidate_key_path.to_str().context("candidate key path")?,
+            "--data-dir",
+            candidate_data.to_str().context("candidate data path")?,
+        ])
+        .output()
+        .context("run promote")?;
+    let mut detail = String::from_utf8_lossy(&output.stdout).into_owned();
+    detail.push_str(&String::from_utf8_lossy(&output.stderr));
+    ensure!(output.status.success(), "promote must succeed: {detail}");
+
+    let claim = load_claim(&candidate_data)
+        .context("read candidate claim")?
+        .context("the candidate never claimed the hub capability")?;
+    ensure!(
+        claim.node_id == candidate_key.node_id(),
+        "the claim must belong to the candidate: {}",
+        claim.node_id
+    );
+    ensure!(claim.epoch == 2, "the direct handoff must bump the epoch: {}", claim.epoch);
+    ensure!(
+        claim.address == format!("ws://127.0.0.1:{candidate_port}"),
+        "the claim must carry the wire address derived from the hub bind: {}",
+        claim.address
+    );
+    let candidate_roster = RosterStore::open(&aankh_core::roster::db_path(&candidate_data)).context("open candidate roster")?;
+    ensure!(
+        candidate_roster
+            .entries()
+            .context("read candidate roster")?
+            .iter()
+            .any(|entry| entry.node_id == old_key.node_id()),
+        "the handoff snapshot must restore the acquired roster"
+    );
+    let record = store.hub_record().context("read hub record")?.context("the hub record vanished")?;
+    ensure!(
+        record.node_id == candidate_key.node_id() && record.epoch == 2 && record.address == claim.address,
+        "the current-hub record must point at the candidate: {record:?}"
+    );
+
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    let mut demoted = false;
+    while Instant::now() < deadline && !demoted {
+        demoted = load_claim(&old_data).context("read old claim")?.is_none();
+        if !demoted {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    ensure!(demoted, "the old hub was never demoted");
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    let mut stopped = false;
+    while Instant::now() < deadline && !stopped {
+        stopped = TcpStream::connect(("127.0.0.1", old_port)).is_err();
+        if !stopped {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    ensure!(stopped, "the old hub wire must stop serving after demotion");
+
+    drop(old_daemon);
+    storage_task.abort();
     Ok(())
 }

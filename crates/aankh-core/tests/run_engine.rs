@@ -557,3 +557,94 @@ async fn restart_reconciles_and_redelivered_result_lands_once() -> Result<()> {
     ensure!(lone.state == StepState::Completed && lone.attempts == 1, "lone ended {lone:?}");
     Ok(())
 }
+
+fn seed_node_telemetry(hub_state: &HubState, node_id: &str, seq: u64, mem_used_bytes: u64, engines: Vec<EngineRecord>) -> Result<()> {
+    let os = OsSnapshot {
+        taken_at_ms: seq,
+        cpu_pct: Some(10.0),
+        mem_total_bytes: Some(64 * 1024 * 1024 * 1024),
+        mem_used_bytes: Some(mem_used_bytes),
+        swap_total_bytes: None,
+        swap_used_bytes: None,
+        gpus: vec![],
+    };
+    hub_state
+        .record_telemetry_batch(node_id, &[(seq, SamplePayload { taken_at_ms: seq, os, engines })])
+        .with_context(|| format!("seed telemetry for {node_id}"))?;
+    Ok(())
+}
+
+async fn dispatch_on(harness: &mut Harness, expected_node: &str) -> Result<StepDispatch> {
+    loop {
+        let received = tokio::time::timeout(DISPATCH_TIMEOUT, harness.dispatch_rx.recv())
+            .await
+            .with_context(|| format!("dispatch wait elapsed for {expected_node}"))?;
+        let Some((node_id, message)) = received else {
+            anyhow::bail!("the dispatch channel closed");
+        };
+        ensure!(node_id == expected_node, "dispatch routed to {node_id}, expected {expected_node}");
+        if let Message::StepDispatch(dispatch) = message {
+            return Ok(dispatch);
+        }
+    }
+}
+
+#[tokio::test]
+async fn retry_migrates_to_another_eligible_node() -> Result<()> {
+    use aankh_protocol::telemetry::Liveness;
+    use aankh_protocol::telemetry::Readiness;
+    const PRIMARY: &str = NODE;
+    const BACKUP: &str = "backup-node";
+    let mut harness = Harness::new("retry-migrate")?;
+    seed_node_telemetry(
+        &harness.hub_state,
+        BACKUP,
+        1,
+        60 * 1024 * 1024 * 1024,
+        vec![fake_engine("backup-engine", HealthRecord::ready(), vec![])],
+    )?;
+    let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
+    connect(&event_tx)?;
+    event_tx
+        .send(HubEvent::NodeConnected(BACKUP.to_owned()))
+        .with_context(|| format!("connect {BACKUP}"))?;
+    let mut fragile = step_def("fragile", "fragile");
+    fragile.max_attempts = Some(3);
+    let workflow = Workflow {
+        steps: vec![fragile],
+        edges: vec![],
+    };
+    let run_id = engine.submit(&workflow).context("submit workflow")?;
+    let first = dispatch_on(&mut harness, PRIMARY).await?;
+    ensure!(first.attempt == 1, "first attempt was {}", first.attempt);
+    send(&event_tx, crash(&first, "engine exploded"))?;
+    seed_node_telemetry(
+        &harness.hub_state,
+        PRIMARY,
+        2,
+        8 * 1024 * 1024 * 1024,
+        vec![fake_engine(
+            "primary-engine",
+            HealthRecord {
+                liveness: Liveness::Down,
+                readiness: Readiness::Down,
+                reason: Some("crashed".to_owned()),
+                detail: None,
+            },
+            vec![],
+        )],
+    )?;
+    let second = dispatch_on(&mut harness, BACKUP).await?;
+    ensure!(second.attempt == 2, "second attempt was {}", second.attempt);
+    send(&event_tx, ok(&second, "recovered on the backup"))?;
+    harness.wait_run_state(&run_id, RunState::Completed).await?;
+    let record = harness.step(&run_id, "fragile")?.context("fragile step missing")?;
+    ensure!(record.state == StepState::Completed, "fragile ended {:?}, want Completed", record.state);
+    ensure!(record.attempts == 2, "fragile attempts {}, want 2", record.attempts);
+    ensure!(
+        record.output.as_deref() == Some("recovered on the backup"),
+        "the retry must have run on the backup node: {:?}",
+        record.output
+    );
+    Ok(())
+}
