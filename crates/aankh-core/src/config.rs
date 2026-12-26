@@ -49,6 +49,8 @@ pub struct Hub {
 pub struct Node {
     pub storage: String,
     #[serde(default)]
+    pub hub: Option<String>,
+    #[serde(default)]
     pub name: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
@@ -239,6 +241,7 @@ bind = "0.0.0.0:8420"
 
 [node]
 storage = "ws://storage.internal:8420"
+hub = "ws://hub.internal:8420"
 name = "rig-1"
 tags = ["gpu", "cuda"]
 telemetry_interval_secs = 10
@@ -258,6 +261,7 @@ data_dir = "/var/lib/aankh/storage"
         let Ok(config) = loaded else { return };
         assert_eq!(config.hub.bind.as_deref(), Some("0.0.0.0:8420"));
         assert_eq!(config.node.storage, "ws://storage.internal:8420");
+        assert_eq!(config.node.hub.as_deref(), Some("ws://hub.internal:8420"));
         assert_eq!(config.node.name.as_deref(), Some("rig-1"));
         assert_eq!(config.node.tags, ["gpu", "cuda"]);
         assert_eq!(config.node.telemetry_interval_secs, 10);
@@ -277,6 +281,7 @@ data_dir = "/var/lib/aankh/storage"
         let Ok(config) = loaded else { return };
         assert_eq!(config.hub.bind, None);
         assert_eq!(config.node.name, None);
+        assert_eq!(config.node.hub, None);
         assert_eq!(config.node.tags, Vec::<String>::new());
         assert_eq!(config.node.telemetry_interval_secs, DEFAULT_TELEMETRY_INTERVAL_SECS);
         assert_eq!(config.node.outbox.ram_bytes, DEFAULT_OUTBOX_RAM_BYTES);

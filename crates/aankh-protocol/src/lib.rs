@@ -1,1 +1,387 @@
+use serde::Deserialize;
+use serde::Serialize;
 
+pub const PROTOCOL_VERSION: u32 = 1 << 16;
+
+pub fn version_major(version: u32) -> u32 {
+    version >> 16
+}
+
+pub fn is_stale_epoch(envelope_epoch: u64, known_epoch: u64) -> bool {
+    known_epoch > 0 && envelope_epoch < known_epoch
+}
+
+#[derive(Debug, Default)]
+pub struct SeqState {
+    next_send: u64,
+    high_water: u64,
+}
+
+impl SeqState {
+    pub fn next_seq(&mut self) -> u64 {
+        self.next_send += 1;
+        self.next_send
+    }
+
+    pub fn ack(&self) -> Option<u64> {
+        (self.high_water > 0).then_some(self.high_water)
+    }
+
+    pub fn observe(&mut self, seq: u64) -> bool {
+        if seq <= self.high_water {
+            return false;
+        }
+        self.high_water = seq;
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Envelope {
+    pub epoch: u64,
+    pub node_id: String,
+    pub seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack: Option<u64>,
+    pub payload: Message,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Message {
+    Hello(Hello),
+    Challenge(Challenge),
+    Auth(Auth),
+    Welcome(Welcome),
+    RosterUpdate(RosterUpdate),
+    Admit(Admit),
+    Revoke(Revoke),
+    Refused(Refused),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol_version: u32,
+    pub node_id: String,
+    pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Challenge {
+    pub nonce: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Auth {
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Welcome {
+    pub roster: Vec<RosterEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterUpdate {
+    pub added: Vec<RosterEntry>,
+    pub revoked: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterEntry {
+    pub node_id: String,
+    pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Admit {
+    pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Revoke {
+    pub node_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Refused {
+    pub code: RefusalCode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalCode {
+    VersionMismatch,
+    Malformed,
+    NotAdmitted,
+    KeyMismatch,
+    BadSignature,
+    AuthFailed,
+    NotAuthorized,
+    UnknownNode,
+    BadAdmission,
+    Revoked,
+    ProtocolViolation,
+}
+
+impl std::fmt::Display for RefusalCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let description = match self {
+            Self::VersionMismatch => "version mismatch",
+            Self::Malformed => "malformed key or signature",
+            Self::NotAdmitted => "node not admitted",
+            Self::KeyMismatch => "key does not pair with node_id",
+            Self::BadSignature => "hello signature invalid",
+            Self::AuthFailed => "challenge response invalid",
+            Self::NotAuthorized => "not authorized for admin operations",
+            Self::UnknownNode => "node_id not in roster",
+            Self::BadAdmission => "admission could not be stored",
+            Self::Revoked => "node revoked",
+            Self::ProtocolViolation => "protocol violation",
+        };
+        f.write_str(description)
+    }
+}
+
+const HELLO_DOMAIN: &[u8] = b"aankh/hello/v1";
+const CHALLENGE_DOMAIN: &[u8] = b"aankh/challenge/v1";
+
+fn push_prefixed(out: &mut Vec<u8>, part: &[u8]) {
+    let len = u32::try_from(part.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(part);
+}
+
+pub fn hello_sign_bytes(hello: &Hello) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_prefixed(&mut out, HELLO_DOMAIN);
+    out.extend_from_slice(&hello.protocol_version.to_be_bytes());
+    push_prefixed(&mut out, hello.node_id.as_bytes());
+    push_prefixed(&mut out, hello.public_key.as_bytes());
+    match &hello.name {
+        Some(name) => {
+            out.push(1);
+            push_prefixed(&mut out, name.as_bytes());
+        }
+        None => out.push(0),
+    }
+    for tag in &hello.tags {
+        push_prefixed(&mut out, tag.as_bytes());
+    }
+    out
+}
+
+pub fn challenge_sign_bytes(node_id: &str, nonce: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    push_prefixed(&mut out, CHALLENGE_DOMAIN);
+    push_prefixed(&mut out, node_id.as_bytes());
+    push_prefixed(&mut out, nonce.as_bytes());
+    out
+}
+
+pub mod hex {
+    use thiserror::Error;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Error)]
+    pub enum HexError {
+        #[error("hex string has odd length {0}")]
+        OddLength(usize),
+        #[error("invalid hex character {char:?} at index {index}")]
+        InvalidChar { char: char, index: usize },
+    }
+
+    pub fn encode(bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    pub fn decode(text: &str) -> Result<Vec<u8>, HexError> {
+        if !text.len().is_multiple_of(2) {
+            return Err(HexError::OddLength(text.len()));
+        }
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() / 2);
+        for (index, pair) in bytes.chunks(2).enumerate() {
+            let high = hex_value(pair[0], index * 2)?;
+            let low = hex_value(pair[1], index * 2 + 1)?;
+            out.push((high << 4) | low);
+        }
+        Ok(out)
+    }
+
+    fn hex_value(byte: u8, index: usize) -> Result<u8, HexError> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            b'A'..=b'F' => Ok(byte - b'A' + 10),
+            _ => Err(HexError::InvalidChar { char: char::from(byte), index }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_hello() -> Hello {
+        Hello {
+            protocol_version: PROTOCOL_VERSION,
+            node_id: "node-1".to_owned(),
+            public_key: "ab".repeat(32),
+            name: Some("rig-1".to_owned()),
+            tags: vec!["gpu".to_owned(), "cuda".to_owned()],
+            signature: String::new(),
+        }
+    }
+
+    #[test]
+    fn envelope_roundtrips_and_ignores_unknown_fields() {
+        let envelope = Envelope {
+            epoch: 3,
+            node_id: "abc".to_owned(),
+            seq: 7,
+            ack: Some(2),
+            payload: Message::Challenge(Challenge { nonce: "ff".to_owned() }),
+        };
+        let json = serde_json::to_string(&envelope);
+        assert!(json.is_ok(), "{json:?}");
+        let json = json.unwrap_or_default();
+        let with_extra = json.replace("\"seq\":7", "\"seq\":7,\"future_field\":42");
+        let parsed: Result<Envelope, _> = serde_json::from_str(&with_extra);
+        assert!(parsed.is_ok(), "{parsed:?}");
+        let Ok(parsed) = parsed else { return };
+        assert_eq!(parsed, envelope);
+    }
+
+    #[test]
+    fn ack_is_omitted_when_none() {
+        let envelope = Envelope {
+            epoch: 1,
+            node_id: "n".to_owned(),
+            seq: 1,
+            ack: None,
+            payload: Message::Refused(Refused {
+                code: RefusalCode::NotAdmitted,
+            }),
+        };
+        let json = serde_json::to_string(&envelope);
+        assert!(json.is_ok(), "{json:?}");
+        assert!(!json.unwrap_or_default().contains("ack"));
+    }
+
+    #[test]
+    fn refusal_codes_serialize_snake_case() {
+        let json = serde_json::to_string(&RefusalCode::VersionMismatch);
+        assert_eq!(json.ok().as_deref(), Some("\"version_mismatch\""));
+        assert_eq!(RefusalCode::ProtocolViolation.to_string(), "protocol violation");
+    }
+
+    #[test]
+    fn unknown_message_variant_is_rejected() {
+        let json = r#"{"epoch":1,"node_id":"n","seq":1,"payload":{"type":"telemetry_batch"}}"#;
+        let parsed: Result<Envelope, _> = serde_json::from_str(json);
+        assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn hello_sign_bytes_is_deterministic_and_binds_fields() {
+        let hello = sample_hello();
+        assert_eq!(hello_sign_bytes(&hello), hello_sign_bytes(&sample_hello()));
+        let mut renamed = sample_hello();
+        renamed.name = Some("other".to_owned());
+        assert_ne!(hello_sign_bytes(&hello), hello_sign_bytes(&renamed));
+        let mut reordered = sample_hello();
+        reordered.tags = vec!["cuda".to_owned(), "gpu".to_owned()];
+        assert_ne!(hello_sign_bytes(&hello), hello_sign_bytes(&reordered));
+        let mut signed = sample_hello();
+        signed.signature = "deadbeef".to_owned();
+        assert_eq!(hello_sign_bytes(&hello), hello_sign_bytes(&signed));
+    }
+
+    #[test]
+    fn challenge_sign_bytes_binds_node_and_nonce() {
+        assert_eq!(challenge_sign_bytes("n1", "nonce"), challenge_sign_bytes("n1", "nonce"));
+        assert_ne!(challenge_sign_bytes("n1", "nonce"), challenge_sign_bytes("n2", "nonce"));
+        assert_ne!(challenge_sign_bytes("n1", "nonce"), challenge_sign_bytes("n1", "other"));
+    }
+
+    #[test]
+    fn version_gate_reads_major_only() {
+        assert_eq!(version_major(PROTOCOL_VERSION), 1);
+        assert_eq!(version_major(1), 0);
+        assert_eq!(version_major((2 << 16) | 5), 2);
+    }
+
+    #[test]
+    fn stale_epoch_needs_a_known_epoch() {
+        assert!(!is_stale_epoch(0, 0));
+        assert!(is_stale_epoch(2, 5));
+        assert!(!is_stale_epoch(5, 5));
+        assert!(!is_stale_epoch(6, 5));
+    }
+
+    #[test]
+    fn seq_state_tracks_counter_and_duplicates() {
+        let mut seq = SeqState::default();
+        assert_eq!(seq.ack(), None);
+        assert!(seq.observe(1));
+        assert!(!seq.observe(1), "duplicate seq");
+        assert!(seq.observe(3));
+        assert!(!seq.observe(2), "old seq");
+        assert_eq!(seq.ack(), Some(3));
+        assert_eq!(seq.next_seq(), 1);
+        assert_eq!(seq.next_seq(), 2);
+    }
+
+    #[test]
+    fn message_variants_roundtrip_through_envelope() {
+        let envelopes = vec![
+            Envelope {
+                epoch: 1,
+                node_id: "n".to_owned(),
+                seq: 1,
+                ack: None,
+                payload: Message::Welcome(Welcome {
+                    roster: vec![RosterEntry {
+                        node_id: "hub".to_owned(),
+                        public_key: "cd".repeat(32),
+                        name: Some("hub-rig".to_owned()),
+                        tags: vec![],
+                    }],
+                }),
+            },
+            Envelope {
+                epoch: 2,
+                node_id: "n".to_owned(),
+                seq: 2,
+                ack: Some(1),
+                payload: Message::Revoke(Revoke { node_id: "x".to_owned() }),
+            },
+        ];
+        for envelope in envelopes {
+            let text = serde_json::to_string(&envelope);
+            assert!(text.is_ok(), "{text:?}");
+            let parsed: Result<Envelope, _> = serde_json::from_str(&text.unwrap_or_default());
+            assert!(parsed.is_ok(), "{parsed:?}");
+            let Ok(parsed) = parsed else { return };
+            assert_eq!(parsed, envelope);
+        }
+    }
+}

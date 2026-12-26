@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -12,9 +13,12 @@ use tracing::info;
 
 use aankh_core::config;
 use aankh_core::identity::NodeKey;
+use aankh_core::roster::RosterStore;
 use aankh_core::secrets;
 use aankh_core::supervisor::Supervisor;
 use aankh_core::telemetry::Store;
+use aankh_core::wire;
+use aankh_protocol::RosterEntry;
 
 #[derive(Debug, Args)]
 pub struct Options {
@@ -48,6 +52,44 @@ pub async fn cmd(args: &Options) -> Result<()> {
         "aankhd ready"
     );
 
+    let roster_path = aankh_core::roster::db_path(&args.data_dir);
+    let roster = Arc::new(RosterStore::open(&roster_path).with_context(|| format!("open roster db {}", roster_path.display()))?);
+
+    let mut wire_tasks = Vec::new();
+    if let Some(bind) = config.hub.bind.as_deref() {
+        let self_entry = RosterEntry {
+            node_id: node_key.node_id(),
+            public_key: node_key.public_hex(),
+            name: config.node.name.clone(),
+            tags: config.node.tags.clone(),
+        };
+        if roster.admit(&self_entry).context("self-admit the hub node")? {
+            info!("hub self-admitted to the roster");
+        }
+        let identity = wire::hub::HubIdentity {
+            node_id: node_key.node_id(),
+            epoch: wire::hub::INITIAL_EPOCH,
+        };
+        let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("bind hub wire {bind}"))?;
+        info!(bind = %bind, "hub wire capability enabled");
+        wire_tasks.push(tokio::spawn(async move {
+            if let Err(error) = wire::hub::serve_with_listener(listener, roster, identity).await {
+                tracing::error!(%error, "hub wire server stopped");
+            }
+        }));
+    }
+    if let Some(hub_address) = config.node.hub.as_deref() {
+        let state = Arc::new(wire::node::NodeState::default());
+        let client = wire::node::NodeClientConfig {
+            hub_address: hub_address.to_owned(),
+            node_key: node_key.clone(),
+            name: config.node.name.clone(),
+            tags: config.node.tags.clone(),
+        };
+        info!(hub = %hub_address, "node backbone enabled");
+        wire_tasks.push(tokio::spawn(wire::node::run(client, state)));
+    }
+
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut maintain = tokio::time::interval(Duration::from_secs(config.node.telemetry_interval_secs.max(1)));
@@ -56,6 +98,9 @@ pub async fn cmd(args: &Options) -> Result<()> {
     tokio::select! {
         () = run_loop(&mut supervisor, &store, &mut tick, &mut maintain) => {}
         () = wait_for_shutdown() => {}
+    }
+    for task in wire_tasks {
+        task.abort();
     }
     supervisor.shutdown().await;
     Ok(())

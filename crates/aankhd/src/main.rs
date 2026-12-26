@@ -1,3 +1,4 @@
+mod admin;
 mod install;
 mod run;
 
@@ -21,6 +22,12 @@ pub enum Command {
         #[command(subcommand)]
         service: ServiceCommand,
     },
+    #[command(about = "Admit a node's public key to the hub roster (run on the hub machine)")]
+    Admit(admin::AdmitOptions),
+    #[command(about = "Revoke a node from the hub roster (run on the hub machine)")]
+    Revoke(admin::RevokeOptions),
+    #[command(about = "List the hub roster")]
+    Roster(admin::RosterOptions),
 }
 
 #[derive(Debug, Subcommand)]
@@ -35,15 +42,16 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
         .init();
     match cli.command {
-        Command::Run(args) => {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .context("build tokio runtime")?;
-            runtime.block_on(run::cmd(&args))
-        }
+        Command::Run(args) => runtime()?.block_on(run::cmd(&args)),
+        Command::Admit(args) => runtime()?.block_on(admin::admit(&args)),
+        Command::Revoke(args) => runtime()?.block_on(admin::revoke(&args)),
+        Command::Roster(args) => admin::roster(&args),
         Command::Service {
             service: ServiceCommand::Install(args),
         } => install::cmd(&args),
     }
+}
+
+fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().context("build tokio runtime")
 }

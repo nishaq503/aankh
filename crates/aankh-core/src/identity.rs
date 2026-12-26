@@ -1,11 +1,16 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use ed25519_dalek::Signature;
+use ed25519_dalek::Signer;
 use ed25519_dalek::SigningKey;
 use rand_core::OsRng;
+use sha2::Digest;
+use sha2::Sha256;
 use thiserror::Error;
 
 pub const KEY_BYTES: usize = 32;
+pub const NODE_ID_BYTES: usize = 16;
 
 #[derive(Debug, Error)]
 pub enum IdentityError {
@@ -19,6 +24,7 @@ pub enum IdentityError {
 
 pub type Result<T, E = IdentityError> = std::result::Result<T, E>;
 
+#[derive(Clone)]
 pub struct NodeKey(SigningKey);
 
 impl std::fmt::Debug for NodeKey {
@@ -38,6 +44,14 @@ impl NodeKey {
 
     pub fn public_hex(&self) -> String {
         hex(&self.public_bytes())
+    }
+
+    pub fn node_id(&self) -> String {
+        derive_node_id(&self.public_bytes())
+    }
+
+    pub fn sign(&self, message: &[u8]) -> Signature {
+        self.0.sign(message)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -78,6 +92,11 @@ pub fn hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+pub fn derive_node_id(public_key: &[u8; KEY_BYTES]) -> String {
+    let digest = Sha256::digest(public_key);
+    hex(&digest[..NODE_ID_BYTES])
 }
 
 fn set_private(path: &Path) -> std::io::Result<()> {
@@ -167,5 +186,31 @@ mod tests {
         let hexed = key.public_hex();
         assert_eq!(hexed.len(), KEY_BYTES * 2);
         assert_eq!(hexed, hexed.to_lowercase());
+    }
+
+    #[test]
+    fn node_id_is_stable_and_key_bound() {
+        let key = NodeKey::generate();
+        let id = key.node_id();
+        assert_eq!(id, key.node_id());
+        assert_eq!(id.len(), NODE_ID_BYTES * 2);
+        assert!(id.chars().all(|character| character.is_ascii_hexdigit()));
+        let other = NodeKey::generate();
+        assert_ne!(id, other.node_id());
+        assert_eq!(id, derive_node_id(&key.public_bytes()));
+    }
+
+    #[test]
+    fn sign_verifies_against_public_key() {
+        use ed25519_dalek::VerifyingKey;
+        let key = NodeKey::generate();
+        let message = b"aankh challenge nonce";
+        let signature = key.sign(message);
+        let verifying = VerifyingKey::from_bytes(&key.public_bytes());
+        assert!(verifying.is_ok(), "{verifying:?}");
+        let Ok(verifying) = verifying else { return };
+        assert!(verifying.verify_strict(message, &signature).is_ok());
+        let tampered = b"aankh challenge NONCE";
+        assert!(verifying.verify_strict(tampered, &signature).is_err());
     }
 }

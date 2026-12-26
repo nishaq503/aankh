@@ -1,0 +1,172 @@
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::process::Command;
+use std::process::Stdio;
+use std::time::Duration;
+use std::time::Instant;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
+
+use aankh_core::identity::NodeKey;
+
+const AANKHD_BIN: &str = env!("CARGO_BIN_EXE_aankhd");
+const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn scratch_dir(name: &str) -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("aankhd-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    Ok(dir)
+}
+
+fn free_port() -> Result<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind probe port")?;
+    let port = listener.local_addr().context("probe address")?.port();
+    drop(listener);
+    Ok(port)
+}
+
+struct HubRig {
+    data_dir: PathBuf,
+    hub_key_path: PathBuf,
+    config_path: PathBuf,
+    port: u16,
+    daemon: std::process::Child,
+}
+
+impl HubRig {
+    fn start(name: &str) -> Result<Self> {
+        let root = scratch_dir(name)?;
+        let data_dir = root.join("var/lib/aankh");
+        std::fs::create_dir_all(&data_dir).context("create data dir")?;
+        let hub_key_path = root.join("node-key");
+        let hub_key = NodeKey::generate();
+        hub_key.save(&hub_key_path).context("save hub key")?;
+        let port = free_port()?;
+        let config_path = root.join("aankh.toml");
+        let config = format!("[node]\nstorage = \"ws://storage.internal:8420\"\nname = \"hub-rig\"\n\n[hub]\nbind = \"127.0.0.1:{port}\"\n");
+        std::fs::write(&config_path, config).context("write config")?;
+        let daemon = Command::new(AANKHD_BIN)
+            .args([
+                "run",
+                "--config",
+                config_path.to_str().context("config path is not valid UTF-8")?,
+                "--key-file",
+                hub_key_path.to_str().context("key path is not valid UTF-8")?,
+                "--data-dir",
+                data_dir.to_str().context("data dir is not valid UTF-8")?,
+                "--env-file",
+                root.join("aankh.env").to_str().context("env path is not valid UTF-8")?,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawn aankhd run")?;
+        let rig = Self {
+            data_dir,
+            hub_key_path,
+            config_path,
+            port,
+            daemon,
+        };
+        rig.wait_listening()?;
+        Ok(rig)
+    }
+
+    fn wait_listening(&self) -> Result<()> {
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        while Instant::now() < deadline {
+            if TcpStream::connect(("127.0.0.1", self.port)).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        anyhow::bail!("aankhd never listened on port {}", self.port)
+    }
+
+    fn hub_address(&self) -> String {
+        format!("ws://127.0.0.1:{}", self.port)
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(AANKHD_BIN);
+        command
+            .args(args)
+            .arg("--hub")
+            .arg(self.hub_address())
+            .arg("--key-file")
+            .arg(&self.hub_key_path)
+            .arg("--config")
+            .arg(&self.config_path);
+        command
+    }
+
+    fn roster_output(&self) -> Result<String> {
+        let output = Command::new(AANKHD_BIN)
+            .args(["roster", "--data-dir"])
+            .arg(&self.data_dir)
+            .output()
+            .context("run roster")?;
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        if !output.status.success() {
+            anyhow::bail!("roster failed ({}): {text}", output.status);
+        }
+        Ok(text)
+    }
+}
+
+impl Drop for HubRig {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+    }
+}
+
+#[test]
+fn admit_revoke_roster_roundtrip() -> Result<()> {
+    let rig = HubRig::start("roundtrip")?;
+    let newcomer = NodeKey::generate();
+    let newcomer_id = newcomer.node_id();
+
+    let status = rig
+        .command(&["admit", "--public-key", &newcomer.public_hex(), "--name", "rig-2", "--tags", "gpu,cuda"])
+        .status()
+        .context("run admit")?;
+    ensure!(status.success(), "admit failed: {status}");
+
+    let listing = rig.roster_output()?;
+    ensure!(listing.contains(&newcomer_id), "roster missing the admitted node: {listing}");
+
+    let status = rig.command(&["revoke", "--node-id", &newcomer_id]).status().context("run revoke")?;
+    ensure!(status.success(), "revoke failed: {status}");
+
+    let listing = rig.roster_output()?;
+    ensure!(!listing.contains(&newcomer_id), "roster still lists the revoked node: {listing}");
+    Ok(())
+}
+
+#[test]
+fn admit_against_a_dead_hub_fails() -> Result<()> {
+    let root = scratch_dir("dead-hub")?;
+    let hub_key_path = root.join("node-key");
+    NodeKey::generate().save(&hub_key_path).context("save key")?;
+    let port = free_port()?;
+    let outsider = NodeKey::generate();
+    let status = Command::new(AANKHD_BIN)
+        .args([
+            "admit",
+            "--public-key",
+            &outsider.public_hex(),
+            "--hub",
+            &format!("ws://127.0.0.1:{port}"),
+            "--key-file",
+        ])
+        .arg(&hub_key_path)
+        .status()
+        .context("run admit")?;
+    ensure!(!status.success(), "admit against a dead hub must fail");
+    Ok(())
+}
