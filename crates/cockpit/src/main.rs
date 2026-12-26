@@ -1,13 +1,16 @@
 use serde::Serialize;
 use tauri::Emitter;
+use tauri::Manager;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use aankh_core::identity::NodeKey;
+use aankh_protocol::cockpit::RunsSnapshot;
 use cockpit::editor;
 use cockpit::key;
+use cockpit::runs;
 use cockpit::view;
 use cockpit::wire;
 use cockpit::wire::WireCommand;
@@ -23,6 +26,9 @@ struct Connection {
 #[derive(Default)]
 struct Editor(Mutex<editor::EditorState>);
 
+#[derive(Default)]
+struct Runs(Mutex<Option<RunsSnapshot>>);
+
 #[derive(Serialize)]
 struct IdentityView {
     node_id: String,
@@ -36,6 +42,7 @@ fn main() {
     if let Err(error) = tauri::Builder::default()
         .manage(Connection::default())
         .manage(Editor::default())
+        .manage(Runs::default())
         .invoke_handler(tauri::generate_handler![
             connect_hub,
             disconnect_hub,
@@ -43,6 +50,11 @@ fn main() {
             editor_view,
             editor_apply,
             editor_save,
+            runs_refresh,
+            run_detail,
+            run_definition,
+            hitl_resolve,
+            hitl_reframe,
         ])
         .run(tauri::generate_context!())
     {
@@ -94,6 +106,7 @@ async fn stop_connection(state: &Connection) {
 }
 
 async fn forward_events(app: tauri::AppHandle, url: String, mut events: mpsc::UnboundedReceiver<WireEvent>) {
+    let runs = app.state::<Runs>();
     while let Some(event) = events.recv().await {
         let name = event_name(&event);
         let payload = match event {
@@ -113,6 +126,16 @@ async fn forward_events(app: tauri::AppHandle, url: String, mut events: mpsc::Un
             }),
             WireEvent::WorkflowStored { name } => serde_json::json!({ "name": name }),
             WireEvent::WorkflowRejected { name, reason } => serde_json::json!({ "name": name, "reason": reason }),
+            WireEvent::Runs(snapshot) => {
+                let view = runs::runs_view(&snapshot);
+                *runs.0.lock().await = Some(snapshot);
+                serde_json::to_value(view).unwrap_or_default()
+            }
+            WireEvent::HitlResolved { decision_id } => serde_json::json!({ "outcome": "resolved", "decision_id": decision_id }),
+            WireEvent::HitlReframed { decision_id } => serde_json::json!({ "outcome": "reframed", "decision_id": decision_id }),
+            WireEvent::HitlRejected { decision_id, reason } => {
+                serde_json::json!({ "outcome": "rejected", "decision_id": decision_id, "reason": reason })
+            }
         };
         let _ = app.emit(name, &payload);
     }
@@ -125,6 +148,8 @@ fn event_name(event: &WireEvent) -> &'static str {
         WireEvent::Telemetry(_) => "cockpit://live",
         WireEvent::NodeStatus(_) => "cockpit://node-status",
         WireEvent::WorkflowStored { .. } | WireEvent::WorkflowRejected { .. } => "cockpit://workflow",
+        WireEvent::Runs(_) => "cockpit://runs",
+        WireEvent::HitlResolved { .. } | WireEvent::HitlReframed { .. } | WireEvent::HitlRejected { .. } => "cockpit://hitl-outcome",
     }
 }
 
@@ -160,5 +185,69 @@ async fn editor_save(connection: tauri::State<'_, Connection>, editor: tauri::St
             name: name.to_owned(),
             definition,
         })
+        .map_err(|_| "hub link is closed".to_owned())
+}
+
+#[tauri::command]
+async fn runs_refresh(connection: tauri::State<'_, Connection>) -> Result<(), String> {
+    let commands = connection.commands.lock().await;
+    let sender = commands.as_ref().ok_or("not connected to a hub")?;
+    sender.send(wire::WireCommand::RequestRuns).map_err(|_| "hub link is closed".to_owned())
+}
+
+#[tauri::command]
+async fn run_detail(runs: tauri::State<'_, Runs>, run_id: String) -> Result<runs::RunDetailView, String> {
+    let cache = runs.0.lock().await;
+    let snapshot = cache.as_ref().ok_or("no runs snapshot yet")?;
+    let run = snapshot
+        .runs
+        .iter()
+        .find(|run| run.run_id == run_id)
+        .ok_or_else(|| format!("run {run_id} is not in the snapshot"))?;
+    Ok(runs::run_detail_view(run))
+}
+
+#[tauri::command]
+async fn run_definition(runs: tauri::State<'_, Runs>, run_id: String) -> Result<String, String> {
+    let cache = runs.0.lock().await;
+    let snapshot = cache.as_ref().ok_or("no runs snapshot yet")?;
+    let run = snapshot
+        .runs
+        .iter()
+        .find(|run| run.run_id == run_id)
+        .ok_or_else(|| format!("run {run_id} is not in the snapshot"))?;
+    Ok(run.definition.clone())
+}
+
+#[tauri::command]
+async fn hitl_resolve(
+    connection: tauri::State<'_, Connection>,
+    decision_id: String,
+    choice: String,
+    note: Option<String>,
+    model: Option<String>,
+    role: Option<String>,
+    definition: Option<String>,
+) -> Result<(), String> {
+    let commands = connection.commands.lock().await;
+    let sender = commands.as_ref().ok_or("not connected to a hub")?;
+    sender
+        .send(wire::WireCommand::ResolveHitl {
+            decision_id,
+            choice,
+            note,
+            model,
+            role,
+            definition,
+        })
+        .map_err(|_| "hub link is closed".to_owned())
+}
+
+#[tauri::command]
+async fn hitl_reframe(connection: tauri::State<'_, Connection>, decision_id: String, note: String) -> Result<(), String> {
+    let commands = connection.commands.lock().await;
+    let sender = commands.as_ref().ok_or("not connected to a hub")?;
+    sender
+        .send(wire::WireCommand::ReframeHitl { decision_id, note })
         .map_err(|_| "hub link is closed".to_owned())
 }

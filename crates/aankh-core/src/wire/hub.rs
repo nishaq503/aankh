@@ -20,21 +20,38 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+use crate::hub_state::DecisionResolution;
 use crate::hub_state::HubState;
 use crate::roster::RosterStore;
+use crate::run::DecisionState;
+use crate::run::ExchangeAuthor;
+use crate::run::Resolution;
+use crate::run::StepRecord;
+use crate::run::validate_resolution;
 use crate::wire::decode_hex_array;
 use crate::wire::envelope_for;
 use crate::wire::random_nonce_hex;
 use crate::wire::recv_envelope;
 use crate::wire::send_envelope;
 use crate::wire::verify_signature;
-use crate::workflow::Workflow;
+use crate::workflow::canonicalize;
 use aankh_protocol::cockpit::CockpitNode;
 use aankh_protocol::cockpit::CockpitNodeStatus;
 use aankh_protocol::cockpit::CockpitSnapshot;
 use aankh_protocol::cockpit::CockpitTelemetry;
+use aankh_protocol::cockpit::DecisionSnapshot;
+use aankh_protocol::cockpit::ExchangeSnapshot;
+use aankh_protocol::cockpit::HitlReframe;
+use aankh_protocol::cockpit::HitlReframed;
+use aankh_protocol::cockpit::HitlRejected;
+use aankh_protocol::cockpit::HitlResolve;
+use aankh_protocol::cockpit::HitlResolved;
+use aankh_protocol::cockpit::LoopBudget;
 use aankh_protocol::cockpit::MetricSeries;
+use aankh_protocol::cockpit::RunSnapshot;
+use aankh_protocol::cockpit::RunsSnapshot;
 use aankh_protocol::cockpit::SeriesPoint;
+use aankh_protocol::cockpit::StepSnapshot;
 use aankh_protocol::derive_node_id;
 use aankh_protocol::telemetry::SamplePayload;
 use adapter::contract::now_ms;
@@ -182,6 +199,7 @@ async fn serve_loop(listener: TcpListener, wire: HubWire) {
     } = wire;
     let RosterBroadcast { handles, changed, mut state } = broadcast;
     let mut tick = tokio::time::interval(ROSTER_POLL);
+    let mut runs_last: Option<RunsSnapshot> = None;
     let mut next_conn_id = 0usize;
     loop {
         tokio::select! {
@@ -219,7 +237,10 @@ async fn serve_loop(listener: TcpListener, wire: HubWire) {
                     break;
                 }
             }
-            _ = tick.tick() => broadcast_if_changed(&roster, &handles, &mut state),
+            _ = tick.tick() => {
+                broadcast_if_changed(&roster, &handles, &mut state);
+                broadcast_runs_if_changed(&hub_state, &handles, &mut runs_last);
+            }
             () = changed.notified() => broadcast_if_changed(&roster, &handles, &mut state),
             _ = shutdown.changed() => {
                 info!("hub demoted; stopping the hub wire server");
@@ -506,7 +527,49 @@ where
             }
             true
         }
-        Message::Admit(_) | Message::Revoke(_) | Message::CockpitRequest | Message::WorkflowSubmit(_) => {
+        Message::RunsRequest if admin || viewer => {
+            match runs_snapshot(&ctx.hub_state) {
+                Ok(snapshot) => {
+                    let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, Message::RunsSnapshot(snapshot));
+                    if send_envelope(ws, &envelope).await.is_err() {
+                        return false;
+                    }
+                }
+                Err(error) => {
+                    error!(%error, "runs snapshot build failed");
+                }
+            }
+            true
+        }
+        Message::HitlResolve(resolve) if admin || viewer => {
+            let outcome = match apply_hitl_resolve(&resolve, &ctx.hub_state) {
+                Ok(decision_id) => Message::HitlResolved(HitlResolved { decision_id }),
+                Err((decision_id, reason)) => {
+                    warn!(decision_id = %decision_id, %reason, "hitl resolve rejected");
+                    Message::HitlRejected(HitlRejected { decision_id, reason })
+                }
+            };
+            let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, outcome);
+            send_envelope(ws, &envelope).await.is_ok()
+        }
+        Message::HitlReframe(reframe) if admin || viewer => {
+            let outcome = match apply_hitl_reframe(&reframe, &ctx.hub_state) {
+                Ok(decision_id) => Message::HitlReframed(HitlReframed { decision_id }),
+                Err((decision_id, reason)) => {
+                    warn!(decision_id = %decision_id, %reason, "hitl reframe rejected");
+                    Message::HitlRejected(HitlRejected { decision_id, reason })
+                }
+            };
+            let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, outcome);
+            send_envelope(ws, &envelope).await.is_ok()
+        }
+        Message::Admit(_)
+        | Message::Revoke(_)
+        | Message::CockpitRequest
+        | Message::WorkflowSubmit(_)
+        | Message::RunsRequest
+        | Message::HitlResolve(_)
+        | Message::HitlReframe(_) => {
             refuse_frame(ws, &ctx.identity, seq, RefusalCode::NotAuthorized).await;
             false
         }
@@ -613,10 +676,161 @@ fn store_workflow_definition(name: &str, definition: &str, state: &HubState) -> 
     if name.is_empty() {
         return Err("workflow name is empty".to_owned());
     }
-    let workflow = serde_json::from_str::<Workflow>(definition).map_err(|error| format!("definition is not a valid workflow: {error}"))?;
-    workflow.validate().map_err(|error| error.to_string())?;
-    let canonical = serde_json::to_string(&workflow).map_err(|error| error.to_string())?;
+    let canonical = canonicalize(definition)?;
     state.save_workflow_def(name, &canonical).map_err(|error| error.to_string())
+}
+
+const RUNS_SNAPSHOT_LIMIT: usize = 50;
+
+fn runs_snapshot(state: &HubState) -> Result<RunsSnapshot> {
+    let runs = state
+        .recent_runs(RUNS_SNAPSHOT_LIMIT)?
+        .into_iter()
+        .map(|loaded| RunSnapshot {
+            run_id: loaded.record.run_id,
+            state: loaded.record.state.as_str().to_owned(),
+            created_ms: loaded.record.created_ms,
+            updated_ms: loaded.record.updated_ms,
+            definition: loaded.record.definition,
+            steps: loaded.steps.into_iter().map(step_snapshot).collect(),
+            budgets: loaded
+                .budgets
+                .into_iter()
+                .map(|(edge_index, remaining)| LoopBudget { edge_index, remaining })
+                .collect(),
+        })
+        .collect();
+    let mut decisions = Vec::new();
+    for decision in state.all_open_decisions()? {
+        let exchanges = state.exchanges(&decision.decision_id)?;
+        decisions.push(DecisionSnapshot {
+            decision_id: decision.decision_id,
+            run_id: decision.run_id,
+            step_id: decision.step_id,
+            kind: decision.kind.as_str().to_owned(),
+            state: decision.state.as_str().to_owned(),
+            prompt: decision.prompt,
+            created_ms: decision.created_ms,
+            exchanges: exchanges
+                .into_iter()
+                .map(|turn| ExchangeSnapshot {
+                    seq: turn.seq,
+                    author: turn.author.as_str().to_owned(),
+                    text: turn.text,
+                    created_ms: turn.created_ms,
+                })
+                .collect(),
+        });
+    }
+    Ok(RunsSnapshot { runs, decisions })
+}
+
+fn step_snapshot(record: StepRecord) -> StepSnapshot {
+    StepSnapshot {
+        step_id: record.step_id,
+        origin: record.origin.as_str().to_owned(),
+        pool_id: record.pool_id,
+        state: record.state.as_str().to_owned(),
+        attempts: record.attempts,
+        iterations: record.iterations,
+        node_id: record.node_id,
+        port: record.port,
+        output: record.output,
+        injected: record.injected,
+        queued_reason: record.queued_reason,
+    }
+}
+
+fn apply_hitl_resolve(resolve: &HitlResolve, state: &HubState) -> std::result::Result<String, (String, String)> {
+    let decision_id = resolve.decision_id.clone();
+    let decision = match state.decision(&decision_id) {
+        Ok(Some(decision)) => decision,
+        Ok(None) => return Err((decision_id, "no such decision".to_owned())),
+        Err(error) => return Err((decision_id, error.to_string())),
+    };
+    if decision.state != DecisionState::Open {
+        return Err((decision_id, "decision is not open".to_owned()));
+    }
+    let Some(resolution) = Resolution::parse(&resolve.choice) else {
+        return Err((decision_id, format!("unknown choice {}", resolve.choice)));
+    };
+    let edit_definition = match &resolve.definition {
+        Some(definition) => match canonicalize(definition) {
+            Ok(canonical) => Some(canonical),
+            Err(reason) => return Err((decision_id, reason)),
+        },
+        None => None,
+    };
+    if let Err(reason) = validate_resolution(
+        decision.kind,
+        resolution,
+        resolve.note.as_deref(),
+        resolve.model.as_deref(),
+        resolve.role.as_deref(),
+        edit_definition.as_deref(),
+    ) {
+        return Err((decision_id, reason));
+    }
+    let applied = match state.resolve_decision(
+        &decision_id,
+        &DecisionResolution {
+            resolution,
+            note: resolve.note.clone(),
+            model: resolve.model.clone(),
+            role: resolve.role.clone(),
+            edit_definition,
+        },
+    ) {
+        Ok(applied) => applied,
+        Err(error) => return Err((decision_id, error.to_string())),
+    };
+    if !applied {
+        return Err((decision_id, "decision is not open".to_owned()));
+    }
+    info!(decision_id = %decision_id, choice = %resolve.choice, "hitl decision resolved over the wire");
+    Ok(decision_id)
+}
+
+fn apply_hitl_reframe(reframe: &HitlReframe, state: &HubState) -> std::result::Result<String, (String, String)> {
+    let decision_id = reframe.decision_id.clone();
+    let note = reframe.note.trim();
+    if note.is_empty() {
+        return Err((decision_id, "reframe note is empty".to_owned()));
+    }
+    let decision = match state.decision(&decision_id) {
+        Ok(Some(decision)) => decision,
+        Ok(None) => return Err((decision_id, "no such decision".to_owned())),
+        Err(error) => return Err((decision_id, error.to_string())),
+    };
+    if decision.state != DecisionState::Open {
+        return Err((decision_id, "decision is not open".to_owned()));
+    }
+    if let Err(error) = state.add_exchange(&decision_id, ExchangeAuthor::Operator, note) {
+        return Err((decision_id, error.to_string()));
+    }
+    info!(decision_id = %decision_id, "hitl decision reframed over the wire");
+    Ok(decision_id)
+}
+
+fn broadcast_runs_if_changed(hub_state: &HubState, handles: &Handles, last: &mut Option<RunsSnapshot>) {
+    let viewers: Vec<mpsc::UnboundedSender<Outgoing>> = lock(handles).iter().filter(|handle| handle.viewer).map(|handle| handle.tx.clone()).collect();
+    if viewers.is_empty() {
+        return;
+    }
+    let snapshot = match runs_snapshot(hub_state) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            error!(%error, "runs snapshot build failed");
+            return;
+        }
+    };
+    if last.as_ref() == Some(&snapshot) {
+        return;
+    }
+    *last = Some(snapshot.clone());
+    for tx in viewers {
+        let _ = tx.send(Outgoing::Frame(Message::RunsSnapshot(snapshot.clone())));
+    }
 }
 
 const COCKPIT_WINDOW_MS: u64 = 60 * 60 * 1_000;

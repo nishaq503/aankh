@@ -276,6 +276,12 @@ impl ClassifiedWorkflow {
     }
 }
 
+pub fn canonicalize(definition: &str) -> Result<String, String> {
+    let workflow: Workflow = serde_json::from_str(definition).map_err(|error| format!("definition is not a valid workflow: {error}"))?;
+    workflow.validate().map_err(|error| error.to_string())?;
+    serde_json::to_string(&workflow).map_err(|error| error.to_string())
+}
+
 fn reaches(adjacency: &HashMap<&str, Vec<&str>>, from: &str, target: &str) -> bool {
     let mut visited: BTreeSet<&str> = BTreeSet::new();
     let mut queue: VecDeque<&str> = VecDeque::new();

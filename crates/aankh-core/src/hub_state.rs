@@ -558,6 +558,41 @@ impl HubState {
         Ok(runs)
     }
 
+    pub fn recent_runs(&self, limit: usize) -> Result<Vec<LoadedRun>> {
+        let conn = lock(&self.conn);
+        let limit = i64::try_from(limit).context("run limit out of i64 range")?;
+        let mut stmt = conn
+            .prepare("SELECT run_id, definition_json, state, created_ms, updated_ms FROM runs ORDER BY created_ms DESC, rowid DESC LIMIT ?1")
+            .context("prepare recent run scan")?;
+        let rows = stmt
+            .query_map(params![limit], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })
+            .context("scan recent runs")?;
+        let mut runs = Vec::new();
+        for row in rows {
+            let (run_id, definition, state_text, created_ms, updated_ms) = row.context("read recent run row")?;
+            let state = RunState::parse(&state_text).with_context(|| format!("unknown run state {state_text} for {run_id}"))?;
+            let record = RunRecord {
+                run_id,
+                definition,
+                state,
+                created_ms: u64::try_from(created_ms).context("created_ms out of u64 range")?,
+                updated_ms: u64::try_from(updated_ms).context("updated_ms out of u64 range")?,
+            };
+            let steps = read_steps(&conn, &record.run_id)?;
+            let budgets = read_budgets(&conn, &record.run_id)?;
+            runs.push(LoadedRun { record, steps, budgets });
+        }
+        Ok(runs)
+    }
+
     pub fn load_run(&self, run_id: &str) -> Result<Option<LoadedRun>> {
         let conn = lock(&self.conn);
         let mut stmt = conn
