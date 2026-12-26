@@ -1,0 +1,449 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+
+use adapter::contract::EngineRecord;
+use anyhow::Context;
+use anyhow::Result;
+use rusqlite::Connection;
+use rusqlite::params;
+use serde::Deserialize;
+use serde::Serialize;
+
+use crate::probes::OsSnapshot;
+
+pub const RAW_RETENTION_MS: u64 = 6 * 60 * 60 * 1_000;
+pub const ROLLUP_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+pub const ROLLUP_BUCKET_MS: u64 = 60_000;
+
+const SCHEMA: &str = "
+PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS samples (
+    id INTEGER PRIMARY KEY,
+    ts_ms INTEGER NOT NULL,
+    os_json TEXT NOT NULL,
+    engines_json TEXT NOT NULL,
+    rolled INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS samples_ts ON samples (ts_ms);
+CREATE TABLE IF NOT EXISTS rollups (
+    bucket_ms INTEGER NOT NULL,
+    scope TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    avg REAL NOT NULL,
+    max REAL NOT NULL,
+    samples INTEGER NOT NULL,
+    PRIMARY KEY (bucket_ms, scope, metric)
+);
+CREATE TABLE IF NOT EXISTS high_water (
+    scope TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    value REAL NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    PRIMARY KEY (scope, metric)
+);
+";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HighWaterMark {
+    pub scope: String,
+    pub metric: String,
+    pub value: f64,
+    pub ts_ms: u64,
+}
+
+fn lock(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
+    conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn to_f64(value: u64) -> f64 {
+    serde_json::Number::from(value).as_f64().unwrap_or_default()
+}
+
+pub struct Store {
+    conn: Mutex<Connection>,
+}
+
+type SampleRow = (u64, OsSnapshot, Vec<EngineRecord>);
+type RollupRow = (u64, f64, f64, u64);
+type MetricSample = (String, String, f64);
+type BucketPending = (Vec<i64>, Vec<MetricSample>);
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("open telemetry db {}", path.display()))?;
+        conn.execute_batch(SCHEMA).context("create telemetry schema")?;
+        Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    pub fn record_sample(&self, snapshot: &OsSnapshot, engines: &[EngineRecord]) -> Result<()> {
+        let os_json = serde_json::to_string(snapshot).context("serialize os snapshot")?;
+        let engines_json = serde_json::to_string(engines).context("serialize engine records")?;
+        let ts_ms = i64::try_from(snapshot.taken_at_ms).context("sample timestamp out of i64 range")?;
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO samples (ts_ms, os_json, engines_json) VALUES (?1, ?2, ?3)",
+            params![ts_ms, os_json, engines_json],
+        )
+        .context("insert sample")?;
+        Ok(())
+    }
+
+    pub fn maintain(&self, now_ms: u64) -> Result<()> {
+        let conn = lock(&self.conn);
+        let now = i64::try_from(now_ms).context("now out of i64 range")?;
+        let bucket_width = i64::try_from(ROLLUP_BUCKET_MS).context("bucket width out of i64 range")?;
+
+        let mut stmt = conn
+            .prepare("SELECT id, ts_ms, os_json, engines_json FROM samples WHERE rolled = 0 ORDER BY ts_ms")
+            .context("prepare sample scan")?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+            })
+            .context("scan samples")?;
+
+        let mut buckets: BTreeMap<i64, BucketPending> = BTreeMap::new();
+        for row in rows {
+            let (id, ts_ms, os_json, engines_json) = row.context("read sample row")?;
+            let bucket = ts_ms.div_euclid(bucket_width) * bucket_width;
+            if bucket + bucket_width > now {
+                continue;
+            }
+            let snapshot: OsSnapshot = serde_json::from_str(&os_json).context("parse stored os snapshot")?;
+            let engines: Vec<EngineRecord> = serde_json::from_str(&engines_json).context("parse stored engine records")?;
+            let entry = buckets.entry(bucket).or_default();
+            entry.0.push(id);
+            entry.1.extend(snapshot_metrics(&snapshot));
+            for record in &engines {
+                entry.1.extend(engine_metrics(record));
+            }
+        }
+
+        for (bucket, (ids, metrics)) in &buckets {
+            fold_bucket(&conn, *bucket, bucket_width, metrics)?;
+            for id in ids {
+                conn.execute("UPDATE samples SET rolled = 1 WHERE id = ?1", params![id])
+                    .context("flag sample rolled")?;
+            }
+        }
+
+        let raw_cutoff = i64::try_from(now_ms.saturating_sub(RAW_RETENTION_MS)).context("raw cutoff out of i64 range")?;
+        conn.execute("DELETE FROM samples WHERE ts_ms < ?1", params![raw_cutoff])
+            .context("prune raw samples")?;
+        let rollup_cutoff = i64::try_from(now_ms.saturating_sub(ROLLUP_RETENTION_MS)).context("rollup cutoff out of i64 range")?;
+        conn.execute("DELETE FROM rollups WHERE bucket_ms < ?1", params![rollup_cutoff])
+            .context("prune rollups")?;
+        Ok(())
+    }
+
+    pub fn high_water_marks(&self) -> Result<Vec<HighWaterMark>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare("SELECT scope, metric, value, ts_ms FROM high_water ORDER BY scope, metric")
+            .context("prepare high-water scan")?;
+        let marks = stmt
+            .query_map([], |row| {
+                Ok(HighWaterMark {
+                    scope: row.get(0)?,
+                    metric: row.get(1)?,
+                    value: row.get(2)?,
+                    ts_ms: u64::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
+                })
+            })
+            .context("scan high-water")?
+            .filter_map(Result::ok)
+            .collect();
+        Ok(marks)
+    }
+
+    pub fn rollups_for(&self, scope: &str, metric: &str, since_ms: u64) -> Result<Vec<RollupRow>> {
+        let conn = lock(&self.conn);
+        let since = i64::try_from(since_ms).context("since out of i64 range")?;
+        let mut stmt = conn
+            .prepare("SELECT bucket_ms, avg, max, samples FROM rollups WHERE scope = ?1 AND metric = ?2 AND bucket_ms >= ?3 ORDER BY bucket_ms")
+            .context("prepare rollup scan")?;
+        let rows = stmt
+            .query_map(params![scope, metric, since], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?, row.get::<_, f64>(2)?, row.get::<_, i64>(3)?))
+            })
+            .context("scan rollups")?
+            .filter_map(Result::ok)
+            .map(|(bucket, avg, max, samples)| (u64::try_from(bucket).unwrap_or_default(), avg, max, u64::try_from(samples).unwrap_or_default()))
+            .collect();
+        Ok(rows)
+    }
+
+    pub fn sample_count(&self) -> Result<u64> {
+        let conn = lock(&self.conn);
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM samples", [], |row| row.get(0)).context("count samples")?;
+        u64::try_from(count).context("sample count out of range")
+    }
+
+    pub fn recent_samples(&self, limit: usize) -> Result<Vec<SampleRow>> {
+        let conn = lock(&self.conn);
+        let limit = i64::try_from(limit).context("limit out of i64 range")?;
+        let mut stmt = conn
+            .prepare("SELECT ts_ms, os_json, engines_json FROM samples ORDER BY ts_ms DESC LIMIT ?1")
+            .context("prepare recent sample scan")?;
+        let rows = stmt
+            .query_map(params![limit], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+            })
+            .context("scan recent samples")?
+            .filter_map(Result::ok)
+            .filter_map(|(ts_ms, os_json, engines_json)| {
+                let snapshot: OsSnapshot = serde_json::from_str(&os_json).ok()?;
+                let engines: Vec<EngineRecord> = serde_json::from_str(&engines_json).ok()?;
+                Some((u64::try_from(ts_ms).unwrap_or_default(), snapshot, engines))
+            })
+            .collect();
+        Ok(rows)
+    }
+}
+
+fn fold_bucket(conn: &Connection, bucket: i64, bucket_width: i64, metrics: &[(String, String, f64)]) -> Result<()> {
+    let mut grouped: BTreeMap<(String, String), (f64, f64, u64)> = BTreeMap::new();
+    for (scope, metric, value) in metrics {
+        let entry = grouped.entry((scope.clone(), metric.clone())).or_insert((0.0, f64::NEG_INFINITY, 0));
+        entry.0 += *value;
+        entry.1 = entry.1.max(*value);
+        entry.2 += 1;
+    }
+    let bucket_end = bucket + bucket_width;
+    for ((scope, metric), (sum, max, count)) in &grouped {
+        let avg = if *count > 0 { sum / to_f64(*count) } else { 0.0 };
+        let samples = i64::try_from(*count).context("count out of i64 range")?;
+        conn.execute(
+            "INSERT INTO rollups (bucket_ms, scope, metric, avg, max, samples) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (bucket_ms, scope, metric) DO UPDATE SET
+                 avg = (rollups.avg * rollups.samples + excluded.avg * excluded.samples) / (rollups.samples + excluded.samples),
+                 max = MAX(rollups.max, excluded.max),
+                 samples = rollups.samples + excluded.samples",
+            params![bucket, scope, metric, avg, max, samples],
+        )
+        .context("upsert rollup")?;
+        conn.execute(
+            "INSERT INTO high_water (scope, metric, value, ts_ms) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (scope, metric) DO UPDATE SET
+                 value = MAX(high_water.value, excluded.value),
+                 ts_ms = CASE WHEN excluded.value > high_water.value THEN excluded.ts_ms ELSE high_water.ts_ms END",
+            params![scope, metric, max, bucket_end],
+        )
+        .context("upsert high-water")?;
+    }
+    Ok(())
+}
+
+fn snapshot_metrics(snapshot: &OsSnapshot) -> Vec<(String, String, f64)> {
+    let mut metrics: Vec<(String, String, f64)> = Vec::new();
+    let percent = |used: u64, total: u64| -> Option<f64> {
+        if total == 0 {
+            return None;
+        }
+        let used = serde_json::Number::from(used).as_f64()?;
+        let total = serde_json::Number::from(total).as_f64()?;
+        Some(used / total * 100.0)
+    };
+    let push = |metrics: &mut Vec<(String, String, f64)>, scope: &str, metric: &str, value: Option<f64>| {
+        if let Some(value) = value {
+            metrics.push((scope.to_owned(), metric.to_owned(), value));
+        }
+    };
+    push(&mut metrics, "os", "cpu_pct", snapshot.cpu_pct);
+    if let (Some(used), Some(total)) = (snapshot.mem_used_bytes, snapshot.mem_total_bytes) {
+        push(&mut metrics, "os", "mem_used_pct", percent(used, total));
+    }
+    if let (Some(used), Some(total)) = (snapshot.swap_used_bytes, snapshot.swap_total_bytes) {
+        push(&mut metrics, "os", "swap_used_pct", percent(used, total));
+    }
+    for gpu in &snapshot.gpus {
+        let scope = format!("gpu:{}", gpu.index);
+        push(&mut metrics, &scope, "util_pct", gpu.util_pct);
+        if let (Some(used), Some(total)) = (gpu.mem_used_bytes, gpu.mem_total_bytes) {
+            push(&mut metrics, &scope, "mem_used_pct", percent(used, total));
+        }
+        push(&mut metrics, &scope, "power_watts", gpu.power_watts);
+        push(&mut metrics, &scope, "temp_c", gpu.temp_c);
+    }
+    metrics
+}
+
+fn engine_metrics(record: &EngineRecord) -> Vec<(String, String, f64)> {
+    let mut metrics: Vec<(String, String, f64)> = Vec::new();
+    let scope = record.engine.clone();
+    let push = |metrics: &mut Vec<(String, String, f64)>, metric: &str, value: Option<f64>| {
+        if let Some(value) = value {
+            metrics.push((scope.clone(), metric.to_owned(), value));
+        }
+    };
+    push(&mut metrics, "decode_tok_per_sec", record.decode_tok_per_sec);
+    push(&mut metrics, "prompt_tok_per_sec", record.prompt_tok_per_sec);
+    push(&mut metrics, "kv_util_pct", record.kv.as_ref().and_then(|kv| kv.util_pct));
+    push(
+        &mut metrics,
+        "requests_running",
+        record.requests_running.and_then(|count| serde_json::Number::from(count).as_f64()),
+    );
+    metrics
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::probes::GpuSnapshot;
+    use adapter::contract::HealthRecord;
+    use adapter::contract::KvUsage;
+    use adapter::contract::Liveness;
+    use adapter::contract::Readiness;
+
+    const BASE_MS: u64 = 1_700_000_000_000;
+    const BUCKET_MS: u64 = BASE_MS / ROLLUP_BUCKET_MS * ROLLUP_BUCKET_MS;
+
+    fn snapshot(ts_ms: u64, cpu_pct: Option<f64>, gpu_util: Option<f64>) -> OsSnapshot {
+        OsSnapshot {
+            taken_at_ms: ts_ms,
+            cpu_pct,
+            mem_total_bytes: Some(1_000),
+            mem_used_bytes: Some(500),
+            swap_total_bytes: Some(0),
+            swap_used_bytes: Some(0),
+            gpus: vec![GpuSnapshot {
+                index: 0,
+                name: "test-gpu".to_owned(),
+                util_pct: gpu_util,
+                mem_used_bytes: Some(8 * 1_048_576),
+                mem_total_bytes: Some(16 * 1_048_576),
+                power_watts: Some(120.0),
+                temp_c: Some(55.0),
+                pcie_gen: Some(5),
+                pcie_width: Some(16),
+            }],
+        }
+    }
+
+    fn record(engine: &str, decode: Option<f64>, kv_util: Option<f64>) -> EngineRecord {
+        EngineRecord {
+            engine: engine.to_owned(),
+            profile: "basalt".to_owned(),
+            captured_at_ms: 1,
+            health: HealthRecord {
+                liveness: Liveness::Up,
+                readiness: Readiness::Ready,
+                reason: None,
+                detail: None,
+            },
+            requests_running: Some(1),
+            requests_waiting: None,
+            kv: kv_util.map(|util| KvUsage {
+                used_tokens: Some(40),
+                capacity_tokens: Some(80),
+                util_pct: Some(util),
+            }),
+            decode_tok_per_sec: decode,
+            prompt_tok_per_sec: None,
+            models: Vec::new(),
+        }
+    }
+
+    fn open_store() -> Option<Store> {
+        Store::open(Path::new(":memory:")).ok()
+    }
+
+    #[test]
+    fn samples_roll_up_into_buckets_and_high_water() {
+        let opened = open_store();
+        assert!(opened.is_some(), "open in-memory store");
+        let Some(store) = opened else { return };
+        let recorded = store.record_sample(&snapshot(BASE_MS, Some(50.0), Some(80.0)), &[record("e1", Some(128.0), Some(50.0))]);
+        assert!(recorded.is_ok(), "{:?}", recorded.err());
+        let counted = store.sample_count();
+        assert_eq!(counted.ok(), Some(1), "sample stored");
+
+        let maintained = store.maintain(BUCKET_MS + ROLLUP_BUCKET_MS);
+        assert!(maintained.is_ok(), "{:?}", maintained.err());
+
+        let rollups = store.rollups_for("os", "cpu_pct", 0);
+        assert_eq!(
+            rollups.ok().and_then(|rows| rows.first().copied()),
+            Some((BUCKET_MS, 50.0, 50.0, 1)),
+            "cpu rollup"
+        );
+        let engine_rollup = store.rollups_for("e1", "decode_tok_per_sec", 0);
+        assert_eq!(
+            engine_rollup.ok().and_then(|rows| rows.first().copied()),
+            Some((BUCKET_MS, 128.0, 128.0, 1)),
+            "tok/s rollup"
+        );
+
+        let marks = store.high_water_marks();
+        assert!(marks.is_ok(), "{:?}", marks.err());
+        let marks = marks.unwrap_or_default();
+        let gpu_peak = marks.iter().find(|mark| mark.scope == "gpu:0" && mark.metric == "util_pct");
+        assert_eq!(gpu_peak.map(|mark| mark.value), Some(80.0), "GPU util high-water");
+        let kv_peak = marks.iter().find(|mark| mark.scope == "e1" && mark.metric == "kv_util_pct");
+        assert_eq!(kv_peak.map(|mark| mark.value), Some(50.0), "KV high-water");
+
+        let maintained = store.maintain(BUCKET_MS + ROLLUP_BUCKET_MS + 1);
+        assert!(maintained.is_ok());
+        let rollups = store.rollups_for("os", "cpu_pct", 0);
+        assert_eq!(
+            rollups.ok().and_then(|rows| rows.first().copied()),
+            Some((BUCKET_MS, 50.0, 50.0, 1)),
+            "no double fold"
+        );
+    }
+
+    #[test]
+    fn high_water_survives_lower_later_samples() {
+        let opened = open_store();
+        assert!(opened.is_some(), "open in-memory store");
+        let Some(store) = opened else { return };
+        let first = store.record_sample(&snapshot(BASE_MS, Some(90.0), None), &[]);
+        assert!(first.is_ok());
+        let second = store.record_sample(&snapshot(BASE_MS + 1_000, Some(10.0), None), &[]);
+        assert!(second.is_ok());
+        let maintained = store.maintain(BUCKET_MS + ROLLUP_BUCKET_MS);
+        assert!(maintained.is_ok());
+        let marks = store.high_water_marks().unwrap_or_default();
+        let cpu = marks.iter().find(|mark| mark.scope == "os" && mark.metric == "cpu_pct");
+        assert_eq!(cpu.map(|mark| mark.value), Some(90.0), "peak survives the lower sample");
+        let rollups = store.rollups_for("os", "cpu_pct", 0).unwrap_or_default();
+        assert_eq!(rollups.first().map(|row| (row.1, row.2, row.3)), Some((50.0, 90.0, 2)), "bucket avg/max/count");
+    }
+
+    #[test]
+    fn retention_prunes_raw_but_keeps_rollups() {
+        let opened = open_store();
+        assert!(opened.is_some(), "open in-memory store");
+        let Some(store) = opened else { return };
+        let recorded = store.record_sample(&snapshot(BASE_MS, Some(50.0), None), &[]);
+        assert!(recorded.is_ok());
+        let maintained = store.maintain(BASE_MS + RAW_RETENTION_MS + 1);
+        assert!(maintained.is_ok());
+        let counted = store.sample_count();
+        assert_eq!(counted.ok(), Some(0), "raw pruned past 6h");
+        let rollups = store.rollups_for("os", "cpu_pct", 0);
+        assert_eq!(rollups.ok().map(|rows| rows.len()), Some(1), "rollup kept");
+
+        let maintained = store.maintain(BASE_MS + ROLLUP_RETENTION_MS + ROLLUP_BUCKET_MS + 1);
+        assert!(maintained.is_ok());
+        let rollups = store.rollups_for("os", "cpu_pct", 0);
+        assert_eq!(rollups.ok().map(|rows| rows.len()), Some(0), "rollup pruned past 30d");
+    }
+
+    #[test]
+    fn incomplete_bucket_waits_for_maintenance() {
+        let opened = open_store();
+        assert!(opened.is_some(), "open in-memory store");
+        let Some(store) = opened else { return };
+        let recorded = store.record_sample(&snapshot(BASE_MS, Some(50.0), None), &[]);
+        assert!(recorded.is_ok());
+        let maintained = store.maintain(BASE_MS + 1_000);
+        assert!(maintained.is_ok());
+        let counted = store.sample_count();
+        assert_eq!(counted.ok(), Some(1), "incomplete bucket not folded");
+        let rollups = store.rollups_for("os", "cpu_pct", 0);
+        assert_eq!(rollups.ok().map(|rows| rows.len()), Some(0), "nothing rolled up yet");
+    }
+}

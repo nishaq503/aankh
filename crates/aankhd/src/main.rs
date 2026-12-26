@@ -1,6 +1,8 @@
 mod install;
 mod run;
 
+use anyhow::Context;
+
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
@@ -33,7 +35,13 @@ fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")))
         .init();
     match cli.command {
-        Command::Run(args) => run::cmd(&args),
+        Command::Run(args) => {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .context("build tokio runtime")?;
+            runtime.block_on(run::cmd(&args))
+        }
         Command::Service {
             service: ServiceCommand::Install(args),
         } => install::cmd(&args),

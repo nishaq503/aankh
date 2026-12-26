@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use adapter::contract::EngineMode;
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -14,6 +15,12 @@ pub enum ConfigError {
     Read { path: PathBuf, source: std::io::Error },
     #[error("parse config {path}: {source}")]
     Parse { path: PathBuf, source: toml::de::Error },
+    #[error("engine name is empty")]
+    EmptyEngineName,
+    #[error("duplicate engine name {name}")]
+    DuplicateEngine { name: String },
+    #[error("engine {engine} is attach mode without an address")]
+    AttachWithoutAddress { engine: String },
 }
 
 pub type Result<T, E = ConfigError> = std::result::Result<T, E>;
@@ -26,6 +33,8 @@ pub struct Config {
     pub node: Node,
     #[serde(default)]
     pub storage: Storage,
+    #[serde(default)]
+    pub engines: Vec<EngineConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -47,6 +56,79 @@ pub struct Node {
     pub telemetry_interval_secs: u64,
     #[serde(default)]
     pub outbox: Outbox,
+    #[serde(default)]
+    pub adapter_bin: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EngineConfig {
+    pub name: String,
+    #[serde(default = "default_profile")]
+    pub profile: String,
+    #[serde(default = "default_engine_mode")]
+    pub mode: EngineMode,
+    #[serde(default)]
+    pub executable: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub ready_timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub models: Vec<ModelConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelConfig {
+    pub path: String,
+    #[serde(default)]
+    pub alias: Option<String>,
+    #[serde(default)]
+    pub gpu: Option<u32>,
+    #[serde(default)]
+    pub kv: Option<u64>,
+    #[serde(default)]
+    pub max_context: Option<u64>,
+}
+
+fn default_profile() -> String {
+    "basalt".to_owned()
+}
+
+fn default_engine_mode() -> EngineMode {
+    EngineMode::Spawn
+}
+
+impl EngineConfig {
+    pub fn to_spec(&self, api_key: Option<String>) -> adapter::contract::EngineSpec {
+        adapter::contract::EngineSpec {
+            contract: adapter::contract::CONTRACT_VERSION,
+            profile: self.profile.clone(),
+            mode: self.mode,
+            engine: self.name.clone(),
+            executable: self.executable.clone(),
+            args: self.args.clone(),
+            models: self.models.iter().map(ModelConfig::to_spec).collect(),
+            address: self.address.clone(),
+            api_key,
+            ready_timeout_secs: self.ready_timeout_secs,
+        }
+    }
+}
+
+impl ModelConfig {
+    fn to_spec(&self) -> adapter::contract::ModelSpec {
+        adapter::contract::ModelSpec {
+            path: self.path.clone(),
+            alias: self.alias.clone(),
+            gpu: self.gpu,
+            kv: self.kv,
+            max_context: self.max_context,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -100,10 +182,31 @@ pub fn load(path: &Path) -> Result<Config> {
         path: path.to_path_buf(),
         source,
     })?;
-    toml::from_str(&text).map_err(|source| ConfigError::Parse {
+    let config: Config = toml::from_str(&text).map_err(|source| ConfigError::Parse {
         path: path.to_path_buf(),
         source,
-    })
+    })?;
+    config.validate()?;
+    Ok(config)
+}
+
+impl Config {
+    pub fn validate(&self) -> Result<()> {
+        let mut names: Vec<&str> = Vec::new();
+        for engine in &self.engines {
+            if engine.name.trim().is_empty() {
+                return Err(ConfigError::EmptyEngineName);
+            }
+            if names.contains(&engine.name.as_str()) {
+                return Err(ConfigError::DuplicateEngine { name: engine.name.clone() });
+            }
+            names.push(&engine.name);
+            if engine.mode == EngineMode::Attach && engine.address.as_deref().unwrap_or("").trim().is_empty() {
+                return Err(ConfigError::AttachWithoutAddress { engine: engine.name.clone() });
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -232,5 +335,89 @@ data_dir = "/var/lib/aankh/storage"
         assert!(loaded.is_err());
         let Err(error) = loaded else { return };
         assert!(matches!(error, ConfigError::Read { .. }));
+    }
+
+    #[test]
+    fn engines_section_parses_with_defaults() {
+        let text = r#"
+            [node]
+            storage = "sqlite"
+
+            [[engines]]
+            name = "basalt-0"
+
+            [[engines]]
+            name = "llama-attach"
+            profile = "llama.cpp"
+            mode = "attach"
+            address = "http://127.0.0.1:8080"
+            models = [{ path = "/models/qwen.gguf", alias = "qwen", gpu = 0 }]
+            "#;
+        let parsed = toml::from_str::<Config>(text);
+        assert!(parsed.is_ok(), "parse engines section: {:?}", parsed.as_ref().err());
+        let Ok(config) = parsed else { return };
+        assert_eq!(config.engines.len(), 2);
+        assert_eq!(config.engines[0].profile, "basalt");
+        assert!(matches!(config.engines[0].mode, EngineMode::Spawn));
+        assert_eq!(config.engines[1].models.len(), 1);
+        assert_eq!(config.engines[1].models[0].alias.as_deref(), Some("qwen"));
+        assert!(config.validate().is_ok(), "{:?}", config.validate());
+    }
+
+    #[test]
+    fn validation_rejects_duplicate_and_addressless_engines() {
+        let dup = r#"
+            [node]
+            storage = "sqlite"
+
+            [[engines]]
+            name = "same"
+
+            [[engines]]
+            name = "same"
+            "#;
+        let parsed = toml::from_str::<Config>(dup);
+        assert!(parsed.is_ok(), "parse duplicate engines: {:?}", parsed.as_ref().err());
+        let Ok(config) = parsed else { return };
+        let validated = config.validate();
+        assert!(matches!(validated, Err(ConfigError::DuplicateEngine { .. })), "{validated:?}");
+
+        let noaddr = r#"
+            [node]
+            storage = "sqlite"
+
+            [[engines]]
+            name = "orphan"
+            mode = "attach"
+            "#;
+        let parsed = toml::from_str::<Config>(noaddr);
+        assert!(parsed.is_ok(), "parse addressless engine: {:?}", parsed.as_ref().err());
+        let Ok(config) = parsed else { return };
+        assert!(matches!(config.validate(), Err(ConfigError::AttachWithoutAddress { .. })));
+    }
+
+    #[test]
+    fn to_spec_carries_api_key_and_models() {
+        let engine = EngineConfig {
+            name: "e1".to_owned(),
+            profile: "basalt".to_owned(),
+            mode: EngineMode::Spawn,
+            executable: None,
+            args: Vec::new(),
+            address: None,
+            ready_timeout_secs: Some(60),
+            models: vec![ModelConfig {
+                path: "/m.gguf".to_owned(),
+                alias: None,
+                gpu: Some(0),
+                kv: None,
+                max_context: Some(4096),
+            }],
+        };
+        let spec = engine.to_spec(Some("sekret".to_owned()));
+        assert_eq!(spec.api_key.as_deref(), Some("sekret"));
+        assert_eq!(spec.ready_timeout_secs, Some(60));
+        assert_eq!(spec.models[0].max_context, Some(4096));
+        assert_eq!(spec.engine, "e1");
     }
 }
