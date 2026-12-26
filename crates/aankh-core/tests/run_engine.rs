@@ -2,6 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use adapter::contract::EngineRecord;
+use adapter::contract::HealthRecord;
+use adapter::contract::ModelInfo;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
@@ -10,11 +13,13 @@ use tokio::task::JoinHandle;
 
 use aankh_core::hub_state::HubState;
 use aankh_core::hub_state::db_path;
+use aankh_core::probes::OsSnapshot;
 use aankh_core::run::RunEngine;
 use aankh_core::run::RunEngineConfig;
 use aankh_core::run::RunState;
 use aankh_core::run::StepRecord;
 use aankh_core::run::StepState;
+use aankh_core::telemetry::SamplePayload;
 use aankh_core::wire::hub::HubEvent;
 use aankh_core::workflow::EdgeDef;
 use aankh_core::workflow::StepDef;
@@ -50,12 +55,44 @@ fn send(event_tx: &mpsc::UnboundedSender<HubEvent>, result: StepResult) -> Resul
     event_tx.send(HubEvent::StepResult(result)).context("send step result")
 }
 
+fn fake_engine(name: &str, health: HealthRecord, models: Vec<ModelInfo>) -> EngineRecord {
+    EngineRecord {
+        engine: name.to_owned(),
+        profile: "basalt".to_owned(),
+        captured_at_ms: 0,
+        health,
+        requests_running: Some(0),
+        requests_waiting: None,
+        kv: None,
+        decode_tok_per_sec: None,
+        prompt_tok_per_sec: None,
+        models,
+    }
+}
+
+fn seed_telemetry(hub_state: &HubState, node_id: &str, seq: u64, engines: Vec<EngineRecord>) -> Result<()> {
+    let os = OsSnapshot {
+        taken_at_ms: seq,
+        cpu_pct: Some(10.0),
+        mem_total_bytes: Some(64 * 1024 * 1024 * 1024),
+        mem_used_bytes: Some(8 * 1024 * 1024 * 1024),
+        swap_total_bytes: None,
+        swap_used_bytes: None,
+        gpus: vec![],
+    };
+    hub_state
+        .record_telemetry_batch(node_id, &[(seq, SamplePayload { taken_at_ms: seq, os, engines })])
+        .context("seed telemetry")?;
+    Ok(())
+}
+
 type EngineBundle = (Arc<RunEngine>, mpsc::UnboundedSender<HubEvent>, JoinHandle<()>);
 
 impl Harness {
     fn new(name: &str) -> Result<Self> {
         let root = scratch_dir(name).context("create scratch dir")?;
         let hub_state = Arc::new(HubState::open(&db_path(&root)).context("open hub state db")?);
+        seed_telemetry(&hub_state, NODE, 1, vec![fake_engine("fake-engine", HealthRecord::ready(), vec![])])?;
         let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
         Ok(Self {
             hub_state,
@@ -177,6 +214,8 @@ fn step_def(id: &str, prompt: &str) -> StepDef {
         kind: StepKind::Inference,
         prompt: prompt.to_owned(),
         model: None,
+        role: None,
+        pin: None,
         max_attempts: None,
         cap: None,
     }

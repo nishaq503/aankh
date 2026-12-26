@@ -228,6 +228,18 @@ fn lab_config_cli_round_trip() -> Result<()> {
         .status()
         .context("run lab set-mapping")?;
     ensure!(!status.success(), "mapping for an unknown tier must fail");
+    rig.lab(&["lab", "migrate", "--from", "orchestrator", "--to", "heavy"])?;
+    let output = rig.lab(&["lab", "show"])?;
+    ensure!(output.contains("role migration"), "show missing the migration: {output}");
+    ensure!(output.contains("heavy"), "show missing the migration target: {output}");
+    rig.lab(&["lab", "unmigrate", "--from", "orchestrator"])?;
+    let output = rig.lab(&["lab", "show"])?;
+    ensure!(!output.contains("role migration"), "migration survived removal: {output}");
+    let status = Command::new(AANKHD_BIN)
+        .args(["lab", "unmigrate", "--from", "ghost", "--data-dir", data_dir])
+        .status()
+        .context("run unmigrate of a missing migration")?;
+    ensure!(!status.success(), "unmigrating a missing migration must fail");
     rig.lab(&["lab", "remove-tier", "orchestrator"])?;
     let output = rig.lab(&["lab", "show"])?;
     ensure!(!output.contains("orchestrator"), "tier survived removal: {output}");
@@ -271,5 +283,27 @@ fn hitl_cli_round_trip() -> Result<()> {
         .status()
         .context("run double resolve")?;
     ensure!(!status.success(), "resolving a closed decision must fail");
+    let recovery_id = state.open_decision("run-z", Some("step-z"), DecisionKind::Recovery, "recover?")?;
+    let status = Command::new(AANKHD_BIN)
+        .args([
+            "hitl",
+            "resolve",
+            &recovery_id,
+            "--choice",
+            "rerun",
+            "--model",
+            "m",
+            "--role",
+            "r",
+            "--data-dir",
+            data_dir,
+        ])
+        .status()
+        .context("run combined role and model resolve")?;
+    ensure!(!status.success(), "role and model must not combine");
+    let role_resolved = rig.lab(&["hitl", "resolve", &recovery_id, "--choice", "rerun", "--role", "r"])?;
+    ensure!(role_resolved.contains("resolved"), "role resolve failed: {role_resolved}");
+    let recovery = state.decision(&recovery_id)?.context("recovery decision vanished")?;
+    ensure!(recovery.role.as_deref() == Some("r"), "role was not recorded: {:?}", recovery.role);
     Ok(())
 }

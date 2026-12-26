@@ -4,6 +4,7 @@ pub mod identity;
 pub mod outbox;
 pub mod probes;
 pub mod roster;
+pub mod routing;
 pub mod run;
 pub mod secrets;
 pub mod step_runner;

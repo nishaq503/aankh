@@ -17,6 +17,13 @@ use tracing::info;
 use tracing::warn;
 
 use crate::hub_state::HubState;
+use crate::routing::NodeTelemetry;
+use crate::routing::Placement;
+use crate::routing::Requirement;
+use crate::routing::RouteInput;
+use crate::routing::RouteOutcome;
+use crate::routing::resolve_model;
+use crate::routing::route;
 use crate::workflow::ClassifiedEdge;
 use crate::workflow::ClassifiedWorkflow;
 use crate::workflow::EdgeKind;
@@ -251,6 +258,7 @@ pub struct HitlDecision {
     pub resolution: Option<Resolution>,
     pub note: Option<String>,
     pub model: Option<String>,
+    pub role: Option<String>,
     pub edit_definition: Option<String>,
 }
 
@@ -297,6 +305,7 @@ pub struct StepRecord {
     pub port: Option<String>,
     pub output: Option<String>,
     pub injected: Option<String>,
+    pub queued_reason: Option<String>,
 }
 
 impl StepRecord {
@@ -312,6 +321,7 @@ impl StepRecord {
             port: None,
             output: None,
             injected: None,
+            queued_reason: None,
         }
     }
 }
@@ -356,6 +366,13 @@ pub struct StepRequest {
     pub prompt: String,
     pub context: Option<String>,
     pub model: Option<String>,
+    pub engine: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RetryOverride {
+    Role(String),
+    Model(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -457,7 +474,7 @@ struct RunRuntime {
     steps: HashMap<String, StepRuntime>,
     budgets: HashMap<usize, u32>,
     decisions: HashMap<String, OpenDecision>,
-    retry_overrides: HashMap<String, String>,
+    retry_overrides: HashMap<String, RetryOverride>,
 }
 
 struct EngineInner {
@@ -1197,8 +1214,7 @@ impl RunEngine {
     }
 
     fn dispatch(&self, inner: &mut EngineInner, run_id: &str, step_id: &str) {
-        let Some(node_id) = self.pick_node(inner) else { return };
-        let (prompt, context, model) = {
+        let (prompt, context, requirement, pin) = {
             let Some(run) = inner.runs.get(run_id) else { return };
             let def = run.workflow.step(step_id).or_else(|| {
                 run.steps
@@ -1207,26 +1223,36 @@ impl RunEngine {
                     .and_then(|pool_id| run.workflow.step(pool_id))
             });
             let prompt = def.map_or(String::new(), |def| def.prompt.clone());
-            let model = run
-                .retry_overrides
-                .get(step_id)
-                .or_else(|| {
-                    run.steps
-                        .get(step_id)
-                        .and_then(|step| step.record.pool_id.as_deref())
-                        .and_then(|pool_id| run.retry_overrides.get(pool_id))
-                })
-                .cloned()
-                .or_else(|| def.and_then(|def| def.model.clone()));
             let context = run.steps.get(step_id).and_then(|step| step.record.injected.clone());
-            (prompt, context, model)
+            let retry_override = run.retry_overrides.get(step_id).or_else(|| {
+                run.steps
+                    .get(step_id)
+                    .and_then(|step| step.record.pool_id.as_deref())
+                    .and_then(|pool_id| run.retry_overrides.get(pool_id))
+            });
+            let requirement = match retry_override {
+                Some(RetryOverride::Role(role)) => Requirement::Role(role.clone()),
+                Some(RetryOverride::Model(model)) => Requirement::Model(model.clone()),
+                None => match (def.and_then(|def| def.model.clone()), def.and_then(|def| def.role.clone())) {
+                    (Some(model), _) => Requirement::Model(model),
+                    (None, Some(role)) => Requirement::Role(role),
+                    (None, None) => Requirement::Unspecified,
+                },
+            };
+            let pin = def.and_then(|def| def.pin.clone());
+            (prompt, context, requirement, pin)
         };
+        let Some(routed) = self.route_step(inner, run_id, step_id, &requirement, pin.as_deref()) else {
+            return;
+        };
+        let (placement, model) = routed;
         let attempt = {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
             let Some(step) = run.steps.get_mut(step_id) else { return };
             step.record.attempts += 1;
             step.record.state = StepState::Running;
-            step.record.node_id = Some(node_id.clone());
+            step.record.node_id = Some(placement.node_id.clone());
+            step.record.queued_reason = None;
             step.retry_at = None;
             step.orphan_deadline = None;
             step.in_flight = true;
@@ -1242,7 +1268,7 @@ impl RunEngine {
         }
         inner
             .in_flight_by_node
-            .entry(node_id.clone())
+            .entry(placement.node_id.clone())
             .or_default()
             .push((run_id.to_owned(), step_id.to_owned()));
         let dispatch = StepDispatch {
@@ -1252,10 +1278,87 @@ impl RunEngine {
             prompt,
             context,
             model,
+            engine: Some(placement.engine),
         };
-        if self.dispatch_tx.send((node_id, Message::StepDispatch(dispatch))).is_err() {
+        if self.dispatch_tx.send((placement.node_id, Message::StepDispatch(dispatch))).is_err() {
             warn!(run_id = %run_id, step_id = %step_id, "dispatch channel closed");
         }
+    }
+
+    fn route_step(
+        &self,
+        inner: &mut EngineInner,
+        run_id: &str,
+        step_id: &str,
+        requirement: &Requirement,
+        pin: Option<&str>,
+    ) -> Option<(Placement, Option<String>)> {
+        let lab = match self.hub_state.lab_snapshot() {
+            Ok(lab) => lab,
+            Err(error) => {
+                warn!(run_id = %run_id, step_id = %step_id, %error, "lab config read failed");
+                self.note_queued(inner, run_id, step_id, "lab config unavailable");
+                return None;
+            }
+        };
+        let resolved = match resolve_model(&lab, requirement) {
+            Ok(resolved) => resolved,
+            Err(reason) => {
+                self.note_queued(inner, run_id, step_id, &reason);
+                return None;
+            }
+        };
+        let registry = match self.hub_state.registry_entries() {
+            Ok(registry) => registry,
+            Err(error) => {
+                warn!(run_id = %run_id, step_id = %step_id, %error, "registry read failed");
+                self.note_queued(inner, run_id, step_id, "node registry unavailable");
+                return None;
+            }
+        };
+        let telemetry = match self.hub_state.latest_samples() {
+            Ok(samples) => samples,
+            Err(error) => {
+                warn!(run_id = %run_id, step_id = %step_id, %error, "telemetry read failed");
+                self.note_queued(inner, run_id, step_id, "telemetry unavailable");
+                return None;
+            }
+        };
+        let telemetry: Vec<NodeTelemetry> = telemetry
+            .into_iter()
+            .map(|(node_id, _ts_ms, os, engines)| NodeTelemetry { node_id, os, engines })
+            .collect();
+        let outcome = route(&RouteInput {
+            model: resolved.model.as_deref(),
+            footprint_bytes: resolved.footprint_bytes,
+            pin,
+            registry: &registry,
+            connected: &inner.connected,
+            in_flight_by_node: &inner.in_flight_by_node,
+            node_cap: self.config.node_step_cap,
+            telemetry: &telemetry,
+        });
+        match outcome {
+            RouteOutcome::Placed(placement) => Some((placement, resolved.model)),
+            RouteOutcome::Queued(reason) => {
+                self.note_queued(inner, run_id, step_id, &reason);
+                None
+            }
+        }
+    }
+
+    fn note_queued(&self, inner: &mut EngineInner, run_id: &str, step_id: &str, reason: &str) {
+        let record = {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            let Some(step) = run.steps.get_mut(step_id) else { return };
+            if step.record.state != StepState::Queued || step.record.queued_reason.as_deref() == Some(reason) {
+                return;
+            }
+            step.record.queued_reason = Some(reason.to_owned());
+            step.record.clone()
+        };
+        info!(run_id = %run_id, step_id = %step_id, %reason, "step waits in queue for routing");
+        let _ = self.hub_state.upsert_step(run_id, &record);
     }
 
     fn dispatch_due(&self, inner: &mut EngineInner, run_id: &str, step_id: &str) {
@@ -1273,17 +1376,6 @@ impl RunEngine {
         if ready {
             self.run_step(inner, run_id, step_id);
         }
-    }
-
-    fn pick_node(&self, inner: &EngineInner) -> Option<String> {
-        let mut candidates: Vec<(usize, String)> = inner
-            .connected
-            .iter()
-            .filter(|node_id| inner.in_flight_by_node.get(*node_id).map_or(0, Vec::len) < self.config.node_step_cap)
-            .map(|node_id| (inner.in_flight_by_node.get(node_id).map_or(0, Vec::len), (*node_id).clone()))
-            .collect();
-        candidates.sort();
-        candidates.first().map(|(_, node_id)| node_id.clone())
     }
 
     fn settle_check(&self, inner: &mut EngineInner, run_id: &str) {
@@ -1569,7 +1661,7 @@ impl RunEngine {
     fn apply_resolution(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {
         match (decision.kind, decision.resolution) {
             (DecisionKind::Recovery, Some(Resolution::Cancel)) => self.cancel_run(inner, run_id),
-            (DecisionKind::Recovery, Some(Resolution::Rerun)) => self.rerun_run(inner, run_id, decision.model.as_deref()),
+            (DecisionKind::Recovery, Some(Resolution::Rerun)) => self.rerun_run(inner, run_id, decision),
             (DecisionKind::Recovery, Some(Resolution::ForceProceed)) => self.force_proceed(inner, run_id),
             (DecisionKind::Recovery, Some(Resolution::Edit)) => self.edit_run(inner, run_id, decision),
             (DecisionKind::Gate, Some(Resolution::Approve)) => self.approve_gate(inner, run_id, decision),
@@ -1615,7 +1707,7 @@ impl RunEngine {
         info!(run_id = %run_id, "run cancelled by its recovery decision");
     }
 
-    fn rerun_run(&self, inner: &mut EngineInner, run_id: &str, model: Option<&str>) {
+    fn rerun_run(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {
         let (reset, failed): (Vec<String>, Vec<String>) = {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
             let ids: Vec<String> = run
@@ -1654,9 +1746,14 @@ impl RunEngine {
             let budget_rows: Vec<(usize, u32)> = run.budgets.iter().map(|(index, remaining)| (*index, *remaining)).collect();
             let _ = self.hub_state.save_budgets(run_id, &budget_rows);
             run.retry_overrides.clear();
-            if let Some(model) = model {
+            let retry = decision
+                .role
+                .clone()
+                .map(RetryOverride::Role)
+                .or_else(|| decision.model.clone().map(RetryOverride::Model));
+            if let Some(retry) = retry {
                 for step_id in &failed {
-                    run.retry_overrides.insert(step_id.clone(), model.to_owned());
+                    run.retry_overrides.insert(step_id.clone(), retry.clone());
                 }
             }
             run.state = RunState::Running;

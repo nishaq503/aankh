@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -55,6 +57,10 @@ CREATE TABLE IF NOT EXISTS lab_role_mappings (
     footprint_bytes INTEGER,
     PRIMARY KEY (role, position)
 );
+CREATE TABLE IF NOT EXISTS lab_role_migrations (
+    old_role TEXT PRIMARY KEY,
+    new_role TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
     definition_json TEXT NOT NULL,
@@ -74,6 +80,7 @@ CREATE TABLE IF NOT EXISTS run_steps (
     port TEXT,
     output TEXT,
     injected TEXT,
+    queued_reason TEXT,
     PRIMARY KEY (run_id, step_id)
 );
 CREATE TABLE IF NOT EXISTS run_loop_budgets (
@@ -94,7 +101,8 @@ CREATE TABLE IF NOT EXISTS hitl_decisions (
     resolution TEXT,
     note TEXT,
     model TEXT,
-    edit_definition TEXT
+    edit_definition TEXT,
+    role TEXT
 );
 CREATE TABLE IF NOT EXISTS hitl_exchanges (
     decision_id TEXT NOT NULL,
@@ -107,7 +115,7 @@ CREATE TABLE IF NOT EXISTS hitl_exchanges (
 ";
 
 const DECISION_COLS: &str =
-    "SELECT decision_id, run_id, step_id, kind, state, prompt, created_ms, resolved_ms, resolution, note, model, edit_definition FROM hitl_decisions";
+    "SELECT decision_id, run_id, step_id, kind, state, prompt, created_ms, resolved_ms, resolution, note, model, edit_definition, role FROM hitl_decisions";
 
 fn lock(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
     conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -126,11 +134,19 @@ pub struct RoleMappingEntry {
     pub footprint_bytes: Option<u64>,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LabConfig {
+    pub tiers: BTreeSet<String>,
+    pub mappings: BTreeMap<String, Vec<RoleMappingEntry>>,
+    pub migrations: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecisionResolution {
     pub resolution: Resolution,
     pub note: Option<String>,
     pub model: Option<String>,
+    pub role: Option<String>,
     pub edit_definition: Option<String>,
 }
 
@@ -144,6 +160,7 @@ impl HubState {
         let conn = Connection::open(path).with_context(|| format!("open hub state db {}", path.display()))?;
         conn.execute_batch(SCHEMA).context("create hub state schema")?;
         crate::telemetry::apply_schema(&conn)?;
+        migrate_columns(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -314,6 +331,59 @@ impl HubState {
             mappings.push((role.clone(), read_mapping(&conn, &role)?));
         }
         Ok(mappings)
+    }
+
+    pub fn add_role_migration(&self, from: &str, to: &str) -> Result<()> {
+        let from = from.trim();
+        let to = to.trim();
+        ensure!(!from.is_empty(), "migration source role is empty");
+        ensure!(!to.is_empty(), "migration target role is empty");
+        ensure!(from != to, "role migration must change the role");
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO lab_role_migrations (old_role, new_role) VALUES (?1, ?2)
+             ON CONFLICT(old_role) DO UPDATE SET new_role = excluded.new_role",
+            params![from, to],
+        )
+        .with_context(|| format!("add role migration {from} -> {to}"))?;
+        Ok(())
+    }
+
+    pub fn remove_role_migration(&self, from: &str) -> Result<bool> {
+        let from = from.trim();
+        let conn = lock(&self.conn);
+        let removed = conn
+            .execute("DELETE FROM lab_role_migrations WHERE old_role = ?1", params![from])
+            .with_context(|| format!("remove role migration {from}"))?;
+        Ok(removed > 0)
+    }
+
+    pub fn role_migrations(&self) -> Result<Vec<(String, String)>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare("SELECT old_role, new_role FROM lab_role_migrations ORDER BY old_role")
+            .context("prepare migration scan")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .context("scan migrations")?;
+        let mut migrations = Vec::new();
+        for row in rows {
+            migrations.push(row.context("read migration row")?);
+        }
+        Ok(migrations)
+    }
+
+    pub fn lab_snapshot(&self) -> Result<LabConfig> {
+        Ok(LabConfig {
+            tiers: self.tiers()?.into_iter().collect(),
+            mappings: self.all_role_mappings()?.into_iter().collect(),
+            migrations: self.role_migrations()?.into_iter().collect(),
+        })
+    }
+
+    pub fn latest_samples(&self) -> Result<Vec<SampleRow>> {
+        let conn = lock(&self.conn);
+        crate::telemetry::latest_samples(&conn)
     }
 
     pub fn insert_run(&self, run_id: &str, definition_json: &str, state: RunState) -> Result<()> {
@@ -519,8 +589,8 @@ impl HubState {
         let transaction = conn.transaction().context("begin decision resolve")?;
         let updated = transaction
             .execute(
-                "UPDATE hitl_decisions SET state = 'resolved', resolved_ms = ?2, resolution = ?3, note = ?4, model = ?5, edit_definition = ?6 WHERE decision_id = ?1 AND state = 'open'",
-                params![decision_id, now, resolution.resolution.as_str(), note, resolution.model, resolution.edit_definition],
+                "UPDATE hitl_decisions SET state = 'resolved', resolved_ms = ?2, resolution = ?3, note = ?4, model = ?5, edit_definition = ?6, role = ?7 WHERE decision_id = ?1 AND state = 'open'",
+                params![decision_id, now, resolution.resolution.as_str(), note, resolution.model, resolution.edit_definition, resolution.role],
             )
             .with_context(|| format!("resolve decision {decision_id}"))?;
         if updated == 0 {
@@ -618,12 +688,26 @@ fn read_mapping(conn: &Connection, role: &str) -> Result<Vec<RoleMappingEntry>> 
     Ok(entries)
 }
 
+fn migrate_columns(conn: &Connection) -> Result<()> {
+    let has_queued_reason = conn.prepare("SELECT queued_reason FROM run_steps LIMIT 0").is_ok();
+    if !has_queued_reason {
+        conn.execute("ALTER TABLE run_steps ADD COLUMN queued_reason TEXT", [])
+            .context("migrate run_steps queued_reason")?;
+    }
+    let has_role = conn.prepare("SELECT role FROM hitl_decisions LIMIT 0").is_ok();
+    if !has_role {
+        conn.execute("ALTER TABLE hitl_decisions ADD COLUMN role TEXT", [])
+            .context("migrate hitl_decisions role")?;
+    }
+    Ok(())
+}
+
 fn write_step(conn: &Connection, run_id: &str, record: &StepRecord) -> Result<()> {
     let attempts = i64::from(record.attempts);
     let iterations = i64::from(record.iterations);
     conn.execute(
-        "INSERT INTO run_steps (run_id, step_id, origin, pool_id, state, attempts, iterations, node_id, port, output, injected)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        "INSERT INTO run_steps (run_id, step_id, origin, pool_id, state, attempts, iterations, node_id, port, output, injected, queued_reason)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(run_id, step_id) DO UPDATE SET
             origin = excluded.origin,
             pool_id = excluded.pool_id,
@@ -633,7 +717,8 @@ fn write_step(conn: &Connection, run_id: &str, record: &StepRecord) -> Result<()
             node_id = excluded.node_id,
             port = excluded.port,
             output = excluded.output,
-            injected = excluded.injected",
+            injected = excluded.injected,
+            queued_reason = excluded.queued_reason",
         params![
             run_id,
             record.step_id,
@@ -646,6 +731,7 @@ fn write_step(conn: &Connection, run_id: &str, record: &StepRecord) -> Result<()
             record.port,
             record.output,
             record.injected,
+            record.queued_reason,
         ],
     )
     .with_context(|| format!("write step {} of run {run_id}", record.step_id))?;
@@ -654,7 +740,9 @@ fn write_step(conn: &Connection, run_id: &str, record: &StepRecord) -> Result<()
 
 fn read_steps(conn: &Connection, run_id: &str) -> Result<Vec<StepRecord>> {
     let mut stmt = conn
-        .prepare("SELECT step_id, origin, pool_id, state, attempts, iterations, node_id, port, output, injected FROM run_steps WHERE run_id = ?1")
+        .prepare(
+            "SELECT step_id, origin, pool_id, state, attempts, iterations, node_id, port, output, injected, queued_reason FROM run_steps WHERE run_id = ?1",
+        )
         .with_context(|| format!("prepare step scan for {run_id}"))?;
     let rows = stmt
         .query_map(params![run_id], |row| {
@@ -669,12 +757,13 @@ fn read_steps(conn: &Connection, run_id: &str) -> Result<Vec<StepRecord>> {
                 row.get::<_, Option<String>>(7)?,
                 row.get::<_, Option<String>>(8)?,
                 row.get::<_, Option<String>>(9)?,
+                row.get::<_, Option<String>>(10)?,
             ))
         })
         .with_context(|| format!("scan steps for {run_id}"))?;
     let mut records = Vec::new();
     for row in rows {
-        let (step_id, origin_text, pool_id, state_text, attempts, iterations, node_id, port, output, injected) =
+        let (step_id, origin_text, pool_id, state_text, attempts, iterations, node_id, port, output, injected, queued_reason) =
             row.with_context(|| format!("read step row for {run_id}"))?;
         let origin = StepOrigin::parse(&origin_text).with_context(|| format!("unknown step origin {origin_text} for {step_id}"))?;
         let state = StepState::parse(&state_text).with_context(|| format!("unknown step state {state_text} for {step_id}"))?;
@@ -691,6 +780,7 @@ fn read_steps(conn: &Connection, run_id: &str) -> Result<Vec<StepRecord>> {
             port,
             output,
             injected,
+            queued_reason,
         });
     }
     Ok(records)
@@ -727,6 +817,7 @@ struct DecisionRow {
     note: Option<String>,
     model: Option<String>,
     edit_definition: Option<String>,
+    role: Option<String>,
 }
 
 fn read_decision_row(row: &Row) -> rusqlite::Result<DecisionRow> {
@@ -743,6 +834,7 @@ fn read_decision_row(row: &Row) -> rusqlite::Result<DecisionRow> {
         note: row.get(9)?,
         model: row.get(10)?,
         edit_definition: row.get(11)?,
+        role: row.get(12)?,
     })
 }
 
@@ -770,6 +862,7 @@ fn build_decision(row: DecisionRow) -> Result<HitlDecision> {
         note: row.note,
         model: row.model,
         edit_definition: row.edit_definition,
+        role: row.role,
     })
 }
 

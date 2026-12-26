@@ -83,6 +83,7 @@ fn status(opts: &StatusOptions) -> Result<()> {
             iterations = step.iterations,
             port = ?step.port,
             node_id = ?step.node_id,
+            queued_reason = ?step.queued_reason,
             "step"
         );
     }
