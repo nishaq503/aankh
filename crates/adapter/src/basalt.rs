@@ -17,24 +17,24 @@ use anyhow::Result;
 use tokio::sync::broadcast;
 use tokio::sync::watch;
 
+use aankh_protocol::telemetry::EngineRecord;
+use aankh_protocol::telemetry::HealthRecord;
+use aankh_protocol::telemetry::KvUsage;
+use aankh_protocol::telemetry::ModelInfo;
+use aankh_protocol::telemetry::ModelState;
+use aankh_protocol::telemetry::REASON_ENGINE_DEAD;
+use aankh_protocol::telemetry::REASON_ENGINE_UNREACHABLE;
+use aankh_protocol::telemetry::REASON_READY_TIMEOUT;
+use aankh_protocol::telemetry::REASON_SPAWN_FAILED_PERMANENT;
+use aankh_protocol::telemetry::Readiness;
 use adapter::contract;
 use adapter::contract::AdapterEvent;
 use adapter::contract::CONTRACT_VERSION;
 use adapter::contract::EngineMode;
-use adapter::contract::EngineRecord;
 use adapter::contract::EngineSpec;
 use adapter::contract::ExitInfo;
 use adapter::contract::Handshake;
-use adapter::contract::HealthRecord;
-use adapter::contract::KvUsage;
-use adapter::contract::ModelInfo;
 use adapter::contract::ModelSpec;
-use adapter::contract::ModelState;
-use adapter::contract::REASON_ENGINE_DEAD;
-use adapter::contract::REASON_ENGINE_UNREACHABLE;
-use adapter::contract::REASON_READY_TIMEOUT;
-use adapter::contract::REASON_SPAWN_FAILED_PERMANENT;
-use adapter::contract::Readiness;
 
 pub const PROFILE: &str = "basalt";
 

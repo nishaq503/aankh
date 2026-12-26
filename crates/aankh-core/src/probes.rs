@@ -1,30 +1,6 @@
+use aankh_protocol::telemetry::GpuSnapshot;
+use aankh_protocol::telemetry::OsSnapshot;
 use adapter::contract::now_ms;
-use serde::Deserialize;
-use serde::Serialize;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OsSnapshot {
-    pub taken_at_ms: u64,
-    pub cpu_pct: Option<f64>,
-    pub mem_total_bytes: Option<u64>,
-    pub mem_used_bytes: Option<u64>,
-    pub swap_total_bytes: Option<u64>,
-    pub swap_used_bytes: Option<u64>,
-    pub gpus: Vec<GpuSnapshot>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct GpuSnapshot {
-    pub index: u32,
-    pub name: String,
-    pub util_pct: Option<f64>,
-    pub mem_used_bytes: Option<u64>,
-    pub mem_total_bytes: Option<u64>,
-    pub power_watts: Option<f64>,
-    pub temp_c: Option<f64>,
-    pub pcie_gen: Option<u32>,
-    pub pcie_width: Option<u32>,
-}
 
 pub const GPU_QUERY_FIELDS: &str =
     "index,name,utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu,pcie.link.gen.current,pcie.link.width.current";

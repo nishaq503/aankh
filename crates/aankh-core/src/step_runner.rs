@@ -4,8 +4,8 @@ use std::sync::MutexGuard;
 use std::time::Duration;
 use std::time::Instant;
 
+use aankh_protocol::telemetry::ModelState;
 use adapter::client::AdapterClient;
-use adapter::contract::ModelState;
 use tracing::warn;
 
 use crate::run::StepExecution;

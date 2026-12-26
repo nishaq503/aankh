@@ -187,3 +187,11 @@ _Avoid_: model ref, weight URL
 **Run provenance**:
 The complete record of a **Run** — its event log (step transitions and outputs, **HITL decision**s, **Reframing**, recovery choices), transcripts, and produced files — held on the storage node under a per-Run tree. It is written when generated, survives hub loss, and leaves with the **Run** when the operator purges it.
 _Avoid_: run log, run history
+
+**Cockpit**:
+The aankh desktop application: a Tauri-based pure UI client that connects directly to the **Hub** as an admitted **Viewer**, rendering node gauges, sparklines, and engine rows from wire snapshots and telemetry batches. It holds no business logic and no offline mode.
+_Avoid_: dashboard, GUI daemon
+
+**Viewer**:
+An admitted hub peer flagged `viewer` in its hello: it receives **Telemetry** fanout and connection status but is excluded from roster events and compute placement. The cockpit is the only viewer in v0.1.
+_Avoid_: observer, read-only node

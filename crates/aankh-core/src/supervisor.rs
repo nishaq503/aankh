@@ -4,10 +4,10 @@ use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
 
+use aankh_protocol::telemetry::Readiness;
 use adapter::client::AdapterClient;
 use adapter::contract::EngineSpec;
 use adapter::contract::Handshake;
-use adapter::contract::Readiness;
 use adapter::contract::TOKEN_ENV;
 use anyhow::Context;
 use anyhow::Result;
@@ -24,8 +24,8 @@ use crate::outbox::DEST_HUB;
 use crate::outbox::KIND_TELEMETRY;
 use crate::outbox::Outbox;
 use crate::probes::Probes;
-use crate::telemetry::SamplePayload;
 use crate::telemetry::Store;
+use aankh_protocol::telemetry::SamplePayload;
 
 const EXIT_CLEAN: i32 = 0;
 const EXIT_PERMANENT: i32 = 3;
@@ -248,7 +248,7 @@ impl Drop for Supervisor {
     }
 }
 
-async fn poll_slot(adapter_bin: &Path, slot: &mut EngineSlot, records: &mut Vec<adapter::contract::EngineRecord>) {
+async fn poll_slot(adapter_bin: &Path, slot: &mut EngineSlot, records: &mut Vec<aankh_protocol::telemetry::EngineRecord>) {
     if slot.started_at.is_some_and(|started| started.elapsed() >= STABLE_UPTIME) {
         slot.restarts_left = MAX_ADAPTER_RESTARTS;
         slot.started_at = None;

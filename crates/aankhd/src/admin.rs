@@ -9,12 +9,12 @@ use tracing::info;
 
 use aankh_core::config;
 use aankh_core::identity::NodeKey;
-use aankh_core::identity::derive_node_id;
 use aankh_core::promotion;
 use aankh_core::roster::RosterStore;
 use aankh_core::roster::db_path;
 use aankh_core::wire::admin::AdminOutcome;
 use aankh_core::wire::admin::run_admin;
+use aankh_protocol::derive_node_id;
 
 use aankh_protocol::Admit;
 use aankh_protocol::Message;

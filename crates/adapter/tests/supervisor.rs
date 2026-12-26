@@ -18,9 +18,9 @@ use aankh_core::config::Outbox;
 use aankh_core::config::Storage;
 use aankh_core::supervisor::Supervisor;
 use aankh_core::telemetry::Store;
+use aankh_protocol::telemetry::EngineRecord;
+use aankh_protocol::telemetry::Readiness;
 use adapter::contract::EngineMode;
-use adapter::contract::EngineRecord;
-use adapter::contract::Readiness;
 
 use common::ADAPTER_BIN;
 use common::FAKE_ENGINE;

@@ -60,6 +60,14 @@ Deferred work gathered from v0.1 planning. An item lands here when a v0.1 decisi
 - **Hex-encoded artifact payloads.** Run artifacts travel hex-encoded inside JSON frames (2x bytes); raw binary artifact transport rides large outputs becoming common. Origin: M10 implementation, [issue #29](https://github.com/nishaq503/aankh/issues/29), 2026-12-26.
 - **Registry fetch is plain HTTP.** The weight registry client has no TLS in v0.1; registry URLs are assumed internal-trusted or fronted by a terminating proxy. Origin: M10 implementation, [issue #29](https://github.com/nishaq503/aankh/issues/29), 2026-12-26.
 
+## M11 cockpit
+
+- **Release workflow unexercised.** release-desktop.yml is dispatch-only and was never executed (no local actionlint); the first manual dispatch may need fixes (tauri-action input names, bundle paths). Origin: M11 implementation, [issue #30](https://github.com/nishaq503/aankh/issues/30), 2026-12-26.
+- **macOS signing absent.** macOS bundles are unsigned and unnotarized; Developer ID signing + notarization is a hard prerequisite before any public distribution (see docs/research/release-pipeline-feasibility.md). Origin: M11 implementation, [issue #30](https://github.com/nishaq503/aankh/issues/30), 2026-12-26.
+- **Manual cockpit admission.** The operator copies the key shown in the cockpit UI and runs `aankhd admit <hex> --name cockpit`; a dedicated viewer-admission flow lands with M14. Origin: M11 implementation, [issue #30](https://github.com/nishaq503/aankh/issues/30), 2026-12-26.
+- **Hub URL not persisted.** The hub URL is typed into the window each launch; persistence (config file or tray menu) is deferred. Origin: M11 implementation, [issue #30](https://github.com/nishaq503/aankh/issues/30), 2026-12-26.
+- **Workflow lint coverage.** actionlint/zizmor still gate only ci.yml; release-desktop.yml sits outside the workflow-lint gate until that is extended. Origin: M11 implementation, [issue #30](https://github.com/nishaq503/aankh/issues/30), 2026-12-26.
+
 ## Adding items
 
 Append a bullet under the section that fits, keep the origin note, and leave the question unresolved until charting can state it sharply. An item leaves this document only when it becomes a v0.2 ticket or is ruled out of scope.

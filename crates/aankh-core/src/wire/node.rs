@@ -330,6 +330,7 @@ async fn session(
         public_key: config.node_key.public_hex(),
         name: config.name.clone(),
         tags: config.tags.clone(),
+        viewer: false,
         signature: String::new(),
     };
     let hello_signature = config.node_key.sign(&hello_sign_bytes(&hello));

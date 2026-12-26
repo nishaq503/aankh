@@ -1,0 +1,308 @@
+use std::time::Duration;
+
+use anyhow::Context;
+use anyhow::Result;
+use futures_util::SinkExt;
+use futures_util::StreamExt;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
+use tokio::sync::mpsc;
+use tokio::sync::watch;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+use aankh_core::identity::NodeKey;
+use aankh_protocol::Auth;
+use aankh_protocol::Envelope;
+use aankh_protocol::Hello;
+use aankh_protocol::Message;
+use aankh_protocol::PROTOCOL_VERSION;
+use aankh_protocol::SeqState;
+use aankh_protocol::challenge_sign_bytes;
+use aankh_protocol::cockpit::CockpitNodeStatus;
+use aankh_protocol::cockpit::CockpitSnapshot;
+use aankh_protocol::cockpit::CockpitTelemetry;
+use aankh_protocol::hello_sign_bytes;
+
+pub const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+
+const RECONNECT_MIN: Duration = Duration::from_secs(1);
+const RECONNECT_MAX: Duration = Duration::from_secs(15);
+
+#[derive(Debug, Clone)]
+pub enum WireEvent {
+    Connected { epoch: u64, nodes: usize },
+    Snapshot(CockpitSnapshot),
+    Telemetry(CockpitTelemetry),
+    NodeStatus(CockpitNodeStatus),
+    Lost { reason: String },
+}
+
+pub async fn run(url: String, key: NodeKey, events: mpsc::UnboundedSender<WireEvent>, mut shutdown: watch::Receiver<bool>) {
+    let mut backoff = RECONNECT_MIN;
+    loop {
+        if *shutdown.borrow() {
+            break;
+        }
+        let outcome = session(&url, &key, &events, &mut shutdown).await;
+        let reason = match outcome {
+            Ok(()) if !*shutdown.borrow() => Some("hub closed the link".to_owned()),
+            Ok(()) => None,
+            Err(error) => Some(error.to_string()),
+        };
+        if let Some(reason) = reason {
+            let _ = events.send(WireEvent::Lost { reason });
+        }
+        if *shutdown.borrow() {
+            break;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(backoff) => {}
+            _ = shutdown.changed() => break,
+        }
+        backoff = (backoff * 2).min(RECONNECT_MAX);
+    }
+}
+
+async fn session(url: &str, key: &NodeKey, events: &mpsc::UnboundedSender<WireEvent>, shutdown: &mut watch::Receiver<bool>) -> Result<()> {
+    let (mut ws, _response) = connect_async::<&str>(url).await.with_context(|| format!("connect to hub {url}"))?;
+    let mut seq = SeqState::default();
+    let node_id = key.node_id();
+    let mut hello = Hello {
+        protocol_version: PROTOCOL_VERSION,
+        node_id: node_id.clone(),
+        public_key: key.public_hex(),
+        name: Some("cockpit".to_owned()),
+        tags: vec!["cockpit".to_owned()],
+        viewer: true,
+        signature: String::new(),
+    };
+    let signature = key.sign(&hello_sign_bytes(&hello));
+    hello.signature = aankh_protocol::hex::encode(&signature.to_bytes());
+    send_frame(&mut ws, &mut seq, 0, &node_id, Message::Hello(hello)).await?;
+    let envelope = recv_frame(&mut ws).await?;
+    let Message::Challenge(challenge) = envelope.payload else {
+        anyhow::bail!("hub answered hello with {:?}", envelope.payload);
+    };
+    let challenge_signature = key.sign(&challenge_sign_bytes(&node_id, &challenge.nonce));
+    let auth = Auth {
+        signature: aankh_protocol::hex::encode(&challenge_signature.to_bytes()),
+    };
+    send_frame(&mut ws, &mut seq, 0, &node_id, Message::Auth(auth)).await?;
+    let envelope = recv_frame(&mut ws).await?;
+    let Message::Welcome(welcome) = envelope.payload else {
+        anyhow::bail!("hub answered auth with {:?}", envelope.payload);
+    };
+    let epoch = envelope.epoch;
+    let _ = events.send(WireEvent::Connected {
+        epoch,
+        nodes: welcome.roster.len(),
+    });
+
+    send_frame(&mut ws, &mut seq, epoch, &node_id, Message::CockpitRequest).await?;
+    let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            incoming = recv_frame(&mut ws) => {
+                let envelope = incoming.context("read hub frame")?;
+                match envelope.payload {
+                    Message::CockpitSnapshot(snapshot) => {
+                        let _ = events.send(WireEvent::Snapshot(snapshot));
+                    }
+                    Message::CockpitTelemetry(batch) => {
+                        let _ = events.send(WireEvent::Telemetry(batch));
+                    }
+                    Message::CockpitNodeStatus(status) => {
+                        let _ = events.send(WireEvent::NodeStatus(status));
+                    }
+                    Message::Refused(refused) => {
+                        anyhow::bail!("hub refused the viewer session: {:?}", refused.code);
+                    }
+                    _ => {}
+                }
+            }
+            _ = refresh.tick() => {
+                send_frame(&mut ws, &mut seq, epoch, &node_id, Message::CockpitRequest).await?;
+            }
+            _ = shutdown.changed() => return Ok(()),
+        }
+    }
+}
+
+async fn send_frame<S>(ws: &mut WebSocketStream<S>, seq: &mut SeqState, epoch: u64, node_id: &str, payload: Message) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let envelope = Envelope {
+        epoch,
+        node_id: node_id.to_owned(),
+        seq: seq.next_seq(),
+        ack: seq.ack(),
+        payload,
+    };
+    let text = serde_json::to_string(&envelope).context("encode cockpit frame")?;
+    ws.send(WsMessage::from(text)).await.context("send cockpit frame")?;
+    ws.flush().await.context("flush cockpit frame")?;
+    Ok(())
+}
+
+async fn recv_frame<S>(ws: &mut WebSocketStream<S>) -> Result<Envelope>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    loop {
+        let frame = ws.next().await.context("hub frame stream")?;
+        let frame = frame.context("hub websocket error")?;
+        let WsMessage::Text(data) = frame else { continue };
+        let envelope: Envelope = serde_json::from_str(data.as_ref()).context("decode hub envelope")?;
+        return Ok(envelope);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aankh_protocol::Challenge;
+    use aankh_protocol::RosterEntry;
+    use aankh_protocol::Welcome;
+    use aankh_protocol::cockpit::CockpitNode;
+    use anyhow::ensure;
+    use tokio::net::TcpListener;
+    use tokio::sync::oneshot;
+    use tokio::time::timeout;
+    use tokio_tungstenite::accept_async;
+
+    const HUB_EPOCH: u64 = 7;
+    const NODE_ID: &str = "node-a";
+
+    fn roster_entry() -> RosterEntry {
+        RosterEntry {
+            node_id: NODE_ID.to_owned(),
+            public_key: "cd".repeat(32),
+            name: Some("rig-1".to_owned()),
+            tags: vec![],
+        }
+    }
+
+    async fn send_envelope<S>(ws: &mut WebSocketStream<S>, epoch: u64, payload: Message) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        let envelope = Envelope {
+            epoch,
+            node_id: "hub".to_owned(),
+            seq: 1,
+            ack: None,
+            payload,
+        };
+        let text = serde_json::to_string(&envelope).context("encode hub frame")?;
+        ws.send(WsMessage::from(text)).await.context("send hub frame")?;
+        ws.flush().await.context("flush hub frame")?;
+        Ok(())
+    }
+
+    async fn recv_envelope<S>(ws: &mut WebSocketStream<S>) -> Result<Envelope>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
+        loop {
+            let frame = ws.next().await.context("hub recv")?;
+            let frame = frame.context("hub ws error")?;
+            let WsMessage::Text(data) = frame else { continue };
+            return serde_json::from_str(data.as_ref()).context("decode hub frame");
+        }
+    }
+
+    async fn fake_hub(listener: TcpListener, viewer_tx: oneshot::Sender<bool>) -> Result<()> {
+        let (stream, _peer) = listener.accept().await.context("accept viewer")?;
+        let mut ws = accept_async(stream).await.context("viewer handshake")?;
+        let hello = recv_envelope(&mut ws).await?;
+        let Message::Hello(hello) = hello.payload else {
+            anyhow::bail!("expected hello");
+        };
+        let _ = viewer_tx.send(hello.viewer);
+        send_envelope(&mut ws, 0, Message::Challenge(Challenge { nonce: "nonce-1".to_owned() })).await?;
+        let auth = recv_envelope(&mut ws).await?;
+        ensure!(matches!(auth.payload, Message::Auth(_)), "expected auth");
+        send_envelope(&mut ws, HUB_EPOCH, Message::Welcome(Welcome { roster: vec![roster_entry()] })).await?;
+        let mut sent = false;
+        loop {
+            let Ok(envelope) = recv_envelope(&mut ws).await else { break };
+            if !sent && matches!(envelope.payload, Message::CockpitRequest) {
+                sent = true;
+                let snapshot = CockpitSnapshot {
+                    nodes: vec![CockpitNode {
+                        entry: roster_entry(),
+                        connected: true,
+                        latest: None,
+                    }],
+                    high_water: vec![],
+                    series: vec![],
+                };
+                send_envelope(&mut ws, HUB_EPOCH, Message::CockpitSnapshot(snapshot)).await?;
+                send_envelope(
+                    &mut ws,
+                    HUB_EPOCH,
+                    Message::CockpitTelemetry(CockpitTelemetry {
+                        node_id: NODE_ID.to_owned(),
+                        samples: vec![],
+                    }),
+                )
+                .await?;
+                send_envelope(
+                    &mut ws,
+                    HUB_EPOCH,
+                    Message::CockpitNodeStatus(CockpitNodeStatus {
+                        node_id: NODE_ID.to_owned(),
+                        connected: true,
+                    }),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn viewer_session_receives_snapshot_telemetry_and_status() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.context("bind")?;
+        let port = listener.local_addr().context("local addr")?.port();
+        let key = NodeKey::generate();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<WireEvent>();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (viewer_tx, viewer_rx) = oneshot::channel::<bool>();
+        let hub = tokio::spawn(fake_hub(listener, viewer_tx));
+        let client = tokio::spawn(run(format!("ws://127.0.0.1:{port}/ws"), key, events_tx, shutdown_rx));
+        let connected = timeout(Duration::from_secs(10), events_rx.recv()).await.context("connected timeout")?;
+        match connected {
+            Some(WireEvent::Connected { epoch, nodes }) => {
+                ensure!(epoch == HUB_EPOCH, "expected epoch {HUB_EPOCH}, got {epoch}");
+                ensure!(nodes == 1, "expected 1 roster node, got {nodes}");
+            }
+            other => anyhow::bail!("expected connected, got {other:?}"),
+        }
+        let snapshot = timeout(Duration::from_secs(10), events_rx.recv()).await.context("snapshot timeout")?;
+        match snapshot {
+            Some(WireEvent::Snapshot(snapshot)) => ensure!(snapshot.nodes.len() == 1, "snapshot must carry one node"),
+            other => anyhow::bail!("expected snapshot, got {other:?}"),
+        }
+        let telemetry = timeout(Duration::from_secs(10), events_rx.recv()).await.context("telemetry timeout")?;
+        match telemetry {
+            Some(WireEvent::Telemetry(batch)) => ensure!(batch.node_id == NODE_ID, "telemetry from {:#?}", batch.node_id),
+            other => anyhow::bail!("expected telemetry, got {other:?}"),
+        }
+        let status = timeout(Duration::from_secs(10), events_rx.recv()).await.context("status timeout")?;
+        match status {
+            Some(WireEvent::NodeStatus(status)) => ensure!(status.connected, "node marked disconnected"),
+            other => anyhow::bail!("expected node status, got {other:?}"),
+        }
+        let viewer = timeout(Duration::from_secs(10), viewer_rx).await.context("viewer flag timeout")?;
+        ensure!(viewer.context("viewer channel")?, "viewer flag must be set");
+        shutdown_tx.send(true).context("shutdown send")?;
+        client.await.context("client join")?;
+        hub.await.context("hub join")??;
+        Ok(())
+    }
+}

@@ -42,6 +42,8 @@ futures-core = "0.3"
 futures-util = "0.3"
 sha2 = "0.10"
 tokio-tungstenite = "0.30"
+tauri = { version = "2.13.1" }
+tauri-build = { version = "2.8.1" }
 nix = { version = "0.32", features = ["signal", "process", "fs"] }
 
 [workspace.lints.rust]

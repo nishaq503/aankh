@@ -29,7 +29,6 @@ use tracing::warn;
 
 use crate::hub_state::HubSnapshot;
 use crate::identity::NodeKey;
-use crate::identity::derive_node_id;
 use crate::outbox::DEST_STORAGE;
 use crate::outbox::KIND_PROVENANCE;
 use crate::outbox::KIND_WEIGHTS;
@@ -43,6 +42,7 @@ use crate::wire::random_nonce_hex;
 use crate::wire::recv_envelope;
 use crate::wire::send_envelope;
 use crate::wire::verify_signature;
+use aankh_protocol::derive_node_id;
 
 use aankh_protocol::Auth;
 use aankh_protocol::Challenge;
@@ -797,6 +797,7 @@ async fn authenticated_session(address: &str, key: &NodeKey) -> Result<(StorageS
         public_key: key.public_hex(),
         name: None,
         tags: Vec::new(),
+        viewer: false,
         signature: String::new(),
     };
     let hello_signature = key.sign(&hello_sign_bytes(&hello));
