@@ -1,0 +1,61 @@
+# See https://pre-commit.com for more information
+# See https://pre-commit.com/hooks.html for more hooks
+# Mirrors home-lab-monitor's hook set, adapted for the aankh cargo workspace
+# (commands run at the workspace root; biome gates on TypeScript).
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt
+        name: cargo fmt
+        description: Check if all files follow the rustfmt style.
+        language: system
+        entry: cargo fmt --all -- --check --color always
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-clippy
+        name: cargo clippy
+        description: Lint the workspace; deny policy lives in [workspace.lints.clippy] + clippy.toml.
+        language: system
+        entry: cargo clippy --all
+        types: [rust]
+        pass_filenames: false
+      - id: cargo-test
+        name: cargo test
+        description: Run the test suite (nextest, the project's CI gate).
+        language: system
+        entry: cargo nextest run
+        types: [rust]
+        pass_filenames: false
+      - id: biome-format
+        name: biome format
+        language: node
+        additional_dependencies: ["@biomejs/biome@2.6.11"]
+        entry: biome format --write
+        files: \.(ts|tsx)$
+      - id: biome-lint
+        name: biome lint
+        language: node
+        additional_dependencies: ["@biomejs/biome@2.6.11"]
+        entry: biome lint
+        files: \.(ts|tsx)$
+      - id: prettier
+        name: prettier
+        language: node
+        additional_dependencies: ["prettier@3.10.3"]
+        entry: prettier --write
+        types_or: [html, css, markdown, json, yaml]
+      - id: shellcheck
+        name: shellcheck
+        language: system
+        entry: shellcheck
+        types: [shell]
+      - id: shfmt
+        name: shfmt
+        language: system
+        entry: shfmt -w
+        types: [shell]
+  - repo: https://github.com/nishaq503/prek-hooks
+    rev: v0.1.0
+    hooks:
+      - id: ban-rust-comments
+        args: ["--ban-docs"]
