@@ -145,6 +145,7 @@ pub async fn cmd(args: &Options) -> Result<()> {
             name: config.node.name.clone(),
             tags: config.node.tags.clone(),
             weights: Some(Arc::clone(&weights)),
+            pressure: storage_store.clone(),
         };
         let (outgoing_tx, outgoing_rx) = mpsc::channel(OUTBOX_QUEUE);
         info!(hub = ?config.node.hub, storage = %config.node.storage, "node backbone enabled");

@@ -1,0 +1,198 @@
+.alerts {
+  padding: 0 16px;
+}
+
+.alerts:empty {
+  padding: 0;
+}
+
+.alert {
+  margin: 8px 0;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 13px;
+  line-height: 1.5;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.alert code {
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+}
+
+.alert-bad {
+  border-color: var(--status-error);
+  background: color-mix(in srgb, var(--status-error) 10%, var(--bg-surface));
+}
+
+.alert-warn {
+  border-color: var(--accent-secondary);
+  background: var(--accent-secondary-subtle);
+}
+
+.cluster-bar {
+  grid-column: 1 / -1;
+}
+
+.admit-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 0 12px;
+}
+
+.admit-key {
+  flex: 1 1 260px;
+  width: auto;
+}
+
+#node-cards {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(420px, 1fr));
+  gap: 16px;
+}
+
+.btn-sm {
+  padding: 2px 8px;
+  font-size: 12px;
+}
+
+.btn-danger {
+  border-color: var(--status-error);
+  color: var(--status-error);
+}
+
+.btn-danger:hover {
+  background: color-mix(in srgb, var(--status-error) 12%, var(--bg-surface));
+}
+
+.lab {
+  max-width: 900px;
+}
+
+.lab-body {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  padding: 12px 0;
+}
+
+.lab-heading {
+  margin: 0 0 6px;
+  font-size: 15px;
+  color: var(--text-primary);
+}
+
+.lab-hint {
+  margin: 0 0 10px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  max-width: 70ch;
+}
+
+.lab-tiers {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.tier-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lab-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.lab-role {
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  background: var(--bg-surface);
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+.lab-role-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.lab-role-name {
+  font-family: var(--font-mono, monospace);
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.lab-entry {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 0;
+}
+
+.entry-model {
+  flex: 1 1 160px;
+  width: auto;
+}
+
+.entry-footprint {
+  flex: 0 0 90px;
+  width: auto;
+}
+
+.entry-source {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.entry-source summary {
+  cursor: pointer;
+}
+
+.entry-source[open] {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 6px 0;
+}
+
+.lab-entry-actions {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.lab-migration {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 4px 0;
+}
+
+.mig-from,
+.mig-to {
+  flex: 1 1 140px;
+  width: auto;
+}
+
+.mig-arrow {
+  color: var(--text-muted);
+}

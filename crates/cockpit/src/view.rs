@@ -13,7 +13,18 @@ use aankh_protocol::telemetry::Readiness;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CockpitView {
+    pub hub_node_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage: Option<StorageView>,
     pub nodes: Vec<NodeView>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StorageView {
+    pub node_id: String,
+    pub free_bytes: u64,
+    pub threshold_bytes: u64,
+    pub under_pressure: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -90,7 +101,17 @@ struct Lookups<'a> {
 
 pub fn snapshot_view(snapshot: &CockpitSnapshot) -> CockpitView {
     let nodes = snapshot.nodes.iter().map(|node| node_view(node, snapshot)).collect();
-    CockpitView { nodes }
+    let storage = snapshot.storage.as_ref().map(|storage| StorageView {
+        node_id: storage.node_id.clone(),
+        free_bytes: storage.free_bytes,
+        threshold_bytes: storage.threshold_bytes,
+        under_pressure: storage.under_pressure,
+    });
+    CockpitView {
+        hub_node_id: snapshot.hub_node_id.clone(),
+        storage,
+        nodes,
+    }
 }
 
 pub fn live_update(batch: &CockpitTelemetry) -> Option<NodeLive> {
@@ -389,6 +410,8 @@ mod tests {
 
     fn snapshot() -> CockpitSnapshot {
         CockpitSnapshot {
+            hub_node_id: "hub-node".to_owned(),
+            storage: None,
             nodes: vec![CockpitNode {
                 entry: roster_entry(),
                 connected: true,

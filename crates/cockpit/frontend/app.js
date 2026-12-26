@@ -80,7 +80,7 @@ function nodeHtml(n) {
     ? `<div class="engines">${n.engines.map(engineHtml).join("")}</div>`
     : "";
   return `<article class="card" data-node="${n.node_id}">
-    <div class="card-head"><span class="dot ${n.connected ? "on" : ""}"></span><span class="card-title">${n.name}</span><span class="card-tags">${tags}</span><span class="card-id">${n.node_id.slice(0, 8)}</span></div>
+    <div class="card-head"><span class="dot ${n.connected ? "on" : ""}"></span><span class="card-title">${n.name}</span><span class="card-tags">${tags}</span><span class="card-id">${n.node_id.slice(0, 8)}</span><button class="btn btn-danger btn-sm" type="button" data-revoke="${n.node_id}" aria-label="revoke ${n.name}">Revoke</button></div>
     ${gaugeHtml(n.os.cpu, 140)}
     ${gaugeHtml(n.os.memory, 140)}
     ${n.os.swap ? gaugeHtml(n.os.swap, 140) : ""}
@@ -92,8 +92,9 @@ function nodeHtml(n) {
 let viewNodes = new Map();
 let nodesRendered = false;
 let activeTab = "nodes";
+let lastEpoch = null;
 
-const TABS = ["nodes", "workflows", "runs", "hitl"];
+const TABS = ["nodes", "workflows", "runs", "hitl", "lab"];
 
 function showTab(name) {
   activeTab = name;
@@ -104,12 +105,17 @@ function showTab(name) {
   $("empty").classList.toggle("hidden", name !== "nodes" || nodesRendered);
   if (name === "workflows") editorRefresh();
   if (name === "runs" || name === "hitl") runsRefresh();
+  if (name === "lab") labRefresh();
 }
 
 function renderView(view) {
   viewNodes = new Map(view.nodes.map((n) => [n.node_id, n]));
   nodesRendered = true;
-  $("nodes").innerHTML = view.nodes.map(nodeHtml).join("");
+  $("node-cards").innerHTML = view.nodes.map(nodeHtml).join("");
+  $("hub-chip").textContent = `hub ${view.hub_node_id.slice(0, 8)}`;
+  $("hub-chip").title = view.hub_node_id;
+  $("hub-chip").classList.remove("hidden");
+  renderStorageAlert(view.storage);
   if (activeTab === "nodes") {
     $("empty").classList.add("hidden");
     $("nodes").classList.remove("hidden");
@@ -144,6 +150,96 @@ function onNodeStatus(status) {
   if (dot) dot.classList.toggle("on", status.connected);
   const node = viewNodes.get(status.node_id);
   if (node) node.connected = status.connected;
+}
+
+function pushAlert(key, html, tone) {
+  const strip = $("alerts");
+  let alert = strip.querySelector(`[data-alert="${key}"]`);
+  if (!alert) {
+    alert = document.createElement("div");
+    alert.dataset.alert = key;
+    strip.appendChild(alert);
+  }
+  alert.className = `alert alert-${tone}`;
+  alert.innerHTML = html;
+}
+
+function dismissAlert(key) {
+  const alert = $("alerts").querySelector(`[data-alert="${key}"]`);
+  if (alert) alert.remove();
+}
+
+function gib(bytes) {
+  return (bytes / 1073741824).toFixed(1);
+}
+
+function renderStorageAlert(storage) {
+  if (!storage || !storage.under_pressure) {
+    dismissAlert("disk");
+    return;
+  }
+  pushAlert(
+    "disk",
+    `<strong>Disk pressure on ${storage.node_id.slice(0, 8)}:</strong> ${gib(storage.free_bytes)} GiB free, under the ${gib(storage.threshold_bytes)} GiB threshold. Purge weights or run trees on the storage machine (<code>aankhd storage purge</code>).`,
+    "bad",
+  );
+}
+
+function onRosterOutcome(outcome) {
+  if (outcome.admitted) {
+    dismissAlert("join");
+    setStatus(`admitted ${outcome.admitted.slice(0, 8)}`);
+  } else if (outcome.revoked) {
+    setStatus(`revoked ${outcome.revoked.slice(0, 8)}`);
+  } else if (outcome.refused) {
+    const reason = String(outcome.refused).replaceAll("_", " ");
+    pushAlert(
+      "join",
+      `<strong>Introduction refused:</strong> ${reason}. <button class="btn btn-sm" type="button" data-retry-admit>Retry</button> <button class="btn btn-sm" type="button" data-dismiss-admit>Proceed degraded</button>`,
+      "warn",
+    );
+  }
+}
+
+async function admitSubmit(event) {
+  event.preventDefault();
+  const public_key = $("admit-key").value.trim();
+  if (!public_key) return;
+  const name = $("admit-name").value.trim();
+  const tags = $("admit-tags")
+    .value.split(",")
+    .map((tag) => tag.trim())
+    .filter(Boolean);
+  try {
+    await tauri.core.invoke("admit_node", {
+      publicKey: public_key,
+      name: name || null,
+      tags,
+    });
+    setStatus(`introduction sent for ${public_key.slice(0, 16)}…`);
+  } catch (error) {
+    pushAlert("join-fail", `<strong>Admit failed:</strong> ${error}`, "bad");
+  }
+}
+
+async function revokeClick(event) {
+  const node_id = event.target.dataset.revoke;
+  if (!node_id) return;
+  const node = viewNodes.get(node_id);
+  const label = node ? node.name : node_id.slice(0, 8);
+  const confirmed = window.confirm(
+    `Revoke ${label} (${node_id.slice(0, 8)})? The node leaves the roster on every machine.`,
+  );
+  if (!confirmed) return;
+  try {
+    await tauri.core.invoke("revoke_node", { nodeId: node_id });
+  } catch (error) {
+    pushAlert(
+      "revoke-fail",
+      `<strong>Revocation failed:</strong> ${error}`,
+      "bad",
+    );
+  }
 }
 
 async function connect() {
@@ -184,6 +280,14 @@ async function init() {
       chip.className = "chip chip-ok";
       $("epoch-chip").textContent = `epoch ${payload.epoch}`;
       $("epoch-chip").classList.remove("hidden");
+      if (lastEpoch !== null && payload.epoch !== lastEpoch) {
+        pushAlert(
+          "epoch",
+          `<strong>Promotion:</strong> hub authority is now epoch ${payload.epoch} (was ${lastEpoch}).`,
+          "warn",
+        );
+      }
+      lastEpoch = payload.epoch;
       $("nodes-chip").textContent = `nodes ${payload.nodes}`;
       $("nodes-chip").classList.remove("hidden");
       $("connect-btn").disabled = false;
@@ -217,6 +321,19 @@ async function init() {
   await tauri.event.listen("cockpit://hitl-outcome", (event) =>
     onHitlOutcome(event.payload),
   );
+  $("tab-lab").addEventListener("click", () => showTab("lab"));
+  await tauri.event.listen("cockpit://roster-outcome", (event) =>
+    onRosterOutcome(event.payload),
+  );
+  $("admit-form").addEventListener("submit", admitSubmit);
+  $("alerts").addEventListener("click", (event) => {
+    if (event.target.dataset.retryAdmit !== undefined) {
+      $("admit-form").requestSubmit();
+    } else if (event.target.dataset.dismissAdmit !== undefined) {
+      dismissAlert("join");
+    }
+  });
+  $("node-cards").addEventListener("click", revokeClick);
 }
 
 init();

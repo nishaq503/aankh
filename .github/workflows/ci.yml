@@ -93,7 +93,7 @@ jobs:
           -p aankh-protocol
           -p aankh-core
           -p aankhd
-          -p adapter
+          -p aankh-adapter
           --all-targets -- -D warnings
 
       - name: Test (headless crates)
@@ -102,7 +102,7 @@ jobs:
           -p aankh-protocol
           -p aankh-core
           -p aankhd
-          -p adapter
+          -p aankh-adapter
 
   cockpit:
     name: Cockpit (ubuntu)

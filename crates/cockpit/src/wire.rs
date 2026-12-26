@@ -13,11 +13,14 @@ use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use aankh_core::identity::NodeKey;
+use aankh_protocol::Admit;
 use aankh_protocol::Auth;
 use aankh_protocol::Envelope;
 use aankh_protocol::Hello;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
+use aankh_protocol::Revoke;
+use aankh_protocol::RosterOutcome;
 use aankh_protocol::SeqState;
 use aankh_protocol::WorkflowSubmit;
 use aankh_protocol::challenge_sign_bytes;
@@ -26,8 +29,11 @@ use aankh_protocol::cockpit::CockpitSnapshot;
 use aankh_protocol::cockpit::CockpitTelemetry;
 use aankh_protocol::cockpit::HitlReframe;
 use aankh_protocol::cockpit::HitlResolve;
+use aankh_protocol::cockpit::LabSnapshot;
+use aankh_protocol::cockpit::LabUpdate;
 use aankh_protocol::cockpit::RunsSnapshot;
 use aankh_protocol::hello_sign_bytes;
+use aankh_protocol::is_stale_epoch;
 
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -47,6 +53,9 @@ pub enum WireEvent {
     HitlResolved { decision_id: String },
     HitlReframed { decision_id: String },
     HitlRejected { decision_id: String, reason: String },
+    Lab(LabSnapshot),
+    LabOutcome { applied: bool, reason: Option<String> },
+    Roster(RosterOutcome),
 }
 
 #[derive(Debug, Clone)]
@@ -67,6 +76,16 @@ pub enum WireCommand {
     ReframeHitl {
         decision_id: String,
         note: String,
+    },
+    RequestLab,
+    UpdateLab(LabUpdate),
+    AdmitNode {
+        public_key: String,
+        name: Option<String>,
+        tags: Vec<String>,
+    },
+    RevokeNode {
+        node_id: String,
     },
 }
 
@@ -138,6 +157,7 @@ async fn session(
         anyhow::bail!("hub answered auth with {:?}", envelope.payload);
     };
     let epoch = envelope.epoch;
+    let mut known_epoch = epoch;
     let _ = events.send(WireEvent::Connected {
         epoch,
         nodes: welcome.roster.len(),
@@ -151,6 +171,10 @@ async fn session(
         tokio::select! {
             incoming = recv_frame(&mut ws) => {
                 let envelope = incoming.context("read hub frame")?;
+                if is_stale_epoch(envelope.epoch, known_epoch) {
+                    anyhow::bail!("hub presented stale epoch authority");
+                }
+                known_epoch = known_epoch.max(envelope.epoch);
                 match envelope.payload {
                     Message::CockpitSnapshot(snapshot) => {
                         let _ = events.send(WireEvent::Snapshot(snapshot));
@@ -188,6 +212,18 @@ async fn session(
                             reason: rejected.reason,
                         });
                     }
+                    Message::RosterUpdate(_) => {
+                        send_frame(&mut ws, &mut seq, known_epoch, &node_id, Message::CockpitRequest).await?;
+                    }
+                    Message::LabSnapshot(snapshot) => {
+                        let _ = events.send(WireEvent::Lab(snapshot));
+                    }
+                    Message::LabOutcome(outcome) => {
+                        let _ = events.send(WireEvent::LabOutcome { applied: outcome.applied, reason: outcome.reason });
+                    }
+                    Message::RosterAck(ack) => {
+                        let _ = events.send(WireEvent::Roster(ack.outcome));
+                    }
                     _ => {}
                 }
             }
@@ -224,6 +260,18 @@ async fn session(
                     }
                     WireCommand::ReframeHitl { decision_id, note } => {
                         send_frame(&mut ws, &mut seq, epoch, &node_id, Message::HitlReframe(HitlReframe { decision_id, note })).await?;
+                    }
+                    WireCommand::RequestLab => {
+                        send_frame(&mut ws, &mut seq, known_epoch, &node_id, Message::LabRequest).await?;
+                    }
+                    WireCommand::UpdateLab(update) => {
+                        send_frame(&mut ws, &mut seq, known_epoch, &node_id, Message::LabUpdate(update)).await?;
+                    }
+                    WireCommand::AdmitNode { public_key, name, tags } => {
+                        send_frame(&mut ws, &mut seq, known_epoch, &node_id, Message::Admit(Admit { public_key, name, tags })).await?;
+                    }
+                    WireCommand::RevokeNode { node_id: target_id } => {
+                        send_frame(&mut ws, &mut seq, known_epoch, &node_id, Message::Revoke(Revoke { node_id: target_id })).await?;
                     }
                 }
             }
@@ -343,6 +391,7 @@ mod tests {
                 Message::CockpitRequest if !sent => {
                     sent = true;
                     let snapshot = CockpitSnapshot {
+                        hub_node_id: "hub".to_owned(),
                         nodes: vec![CockpitNode {
                             entry: roster_entry(),
                             connected: true,
@@ -350,6 +399,7 @@ mod tests {
                         }],
                         high_water: vec![],
                         series: vec![],
+                        storage: None,
                     };
                     send_envelope(&mut ws, HUB_EPOCH, Message::CockpitSnapshot(snapshot)).await?;
                     send_envelope(

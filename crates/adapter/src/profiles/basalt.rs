@@ -1,0 +1,265 @@
+use std::collections::HashMap;
+use std::path::Path;
+use std::path::PathBuf;
+
+use crate::contract::EngineSpec;
+use crate::contract::ModelSpec;
+use aankh_protocol::telemetry::KvUsage;
+use aankh_protocol::telemetry::ModelInfo;
+use aankh_protocol::telemetry::ModelState;
+use anyhow::Context;
+use anyhow::Result;
+
+use crate::shared;
+use crate::shared::EngineHealth;
+use crate::shared::RequestTiming;
+use crate::shared::Shared;
+
+const DEFAULT_EXECUTABLE: &str = "basalt";
+
+pub(crate) fn generated_config(models: &[ModelSpec], port: u16) -> serde_json::Value {
+    let models: Vec<serde_json::Value> = models
+        .iter()
+        .map(|model| {
+            let mut entry = serde_json::json!({ "path": model.path });
+            if let Some(alias) = &model.alias {
+                entry["alias"] = serde_json::json!(alias);
+            }
+            if let Some(gpu) = model.gpu {
+                entry["gpu"] = serde_json::json!(gpu);
+            }
+            if let Some(kv) = model.kv {
+                entry["kv"] = serde_json::json!(kv);
+            }
+            if let Some(max_context) = model.max_context {
+                entry["max-context"] = serde_json::json!(max_context);
+            }
+            entry
+        })
+        .collect();
+    serde_json::json!({
+        "version": 2,
+        "models": models,
+        "server": { "port": port },
+    })
+}
+
+pub(crate) fn write_spawn_config(spec: &EngineSpec, engine_port: u16) -> Result<Option<PathBuf>> {
+    let config_path = std::env::temp_dir().join(format!("aankh-{}-{}.json", spec.engine, std::process::id()));
+    let config = generated_config(&spec.models, engine_port);
+    write_private_json(&config_path, &config).with_context(|| format!("write generated config {}", config_path.display()))?;
+    Ok(Some(config_path))
+}
+
+fn write_private_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
+    file.write_all(b"\n")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn spawn_command(spec: &EngineSpec, config_path: Option<&Path>) -> Result<tokio::process::Child> {
+    let config_path = config_path.context("basalt spawn requires the generated config")?;
+    let mut command = shared::engine_command(spec.executable.as_deref().unwrap_or(DEFAULT_EXECUTABLE));
+    command.args(&spec.args).arg("--config").arg(config_path);
+    if let Some(key) = &spec.api_key {
+        command.arg("--api-key").arg(key);
+    }
+    shared::spawn_engine(command, &spec.engine)
+}
+
+pub(crate) async fn health_probe(shared: &Shared) -> EngineHealth {
+    let response = shared.engine_request(reqwest::Method::GET, "/health").send().await;
+    let Ok(response) = response else {
+        return EngineHealth::Unreachable;
+    };
+    let status = response.status().as_u16();
+    if status == 200 {
+        return EngineHealth::Ready;
+    }
+    if status == 503 {
+        let percent = response
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|value| value.get("load").and_then(|load| load.get("percent")).and_then(serde_json::Value::as_f64));
+        return EngineHealth::Loading(percent);
+    }
+    EngineHealth::Unreachable
+}
+
+pub(crate) async fn engine_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
+    let response = shared
+        .engine_request(reqwest::Method::GET, "/v1/models")
+        .send()
+        .await
+        .context("engine /v1/models")?;
+    let status = response.status();
+    let value: serde_json::Value = response.json().await.context("engine /v1/models body")?;
+    if !status.is_success() {
+        anyhow::bail!("engine /v1/models returned {status}");
+    }
+    let data = value.get("data").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
+    Ok(data
+        .iter()
+        .filter_map(|entry| {
+            let name = entry.get("id")?.as_str()?.to_owned();
+            let state = match entry.get("loaded").and_then(serde_json::Value::as_bool) {
+                Some(true) => ModelState::Loaded,
+                Some(false) => ModelState::NotLoaded,
+                None => ModelState::Unknown,
+            };
+            Some(ModelInfo { name, state })
+        })
+        .collect())
+}
+
+pub(crate) async fn engine_load(shared: &Shared, model: &str) -> Result<()> {
+    let response = shared
+        .engine_request(reqwest::Method::POST, "/v1/load")
+        .json(&serde_json::json!({ "model": model }))
+        .send()
+        .await
+        .context("engine /v1/load")?;
+    let status = response.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        anyhow::bail!("engine /v1/load returned {status}");
+    }
+}
+
+pub(crate) async fn engine_unload(shared: &Shared, model: &str) -> Result<()> {
+    let response = shared
+        .engine_request(reqwest::Method::POST, "/v1/unload")
+        .json(&serde_json::json!({ "model": model }))
+        .send()
+        .await
+        .context("engine /v1/unload")?;
+    let status = response.status();
+    if status.is_success() {
+        Ok(())
+    } else {
+        anyhow::bail!("engine /v1/unload returned {status}");
+    }
+}
+
+pub(crate) async fn request_counts(shared: &Shared) -> (Option<u64>, Option<u64>) {
+    let Ok(response) = shared.engine_request(reqwest::Method::GET, "/slots").send().await else {
+        return (None, None);
+    };
+    let status = response.status();
+    let Ok(value) = response.json().await else {
+        return (None, None);
+    };
+    if !status.is_success() {
+        return (None, None);
+    }
+    let slots = match value {
+        serde_json::Value::Array(slots) => slots,
+        serde_json::Value::Object(_) => value.get("slots").and_then(serde_json::Value::as_array).cloned().unwrap_or_default(),
+        _ => Vec::new(),
+    };
+    match u64::try_from(slots.len()) {
+        Ok(count) => (Some(count), None),
+        Err(_) => (None, None),
+    }
+}
+
+pub(crate) fn parse_kv(metrics: &HashMap<String, f64>) -> Option<KvUsage> {
+    let used = shared::u64_from_f64(*metrics.get("basalt_kv_cache_used_tokens")?)?;
+    let capacity = shared::u64_from_f64(*metrics.get("basalt_kv_cache_capacity_tokens")?)?;
+    let util_pct = if capacity > 0 {
+        Some(shared::rate_f64(used.min(capacity)) / shared::rate_f64(capacity) * 100.0)
+    } else {
+        None
+    };
+    Some(KvUsage {
+        used_tokens: Some(used),
+        capacity_tokens: Some(capacity),
+        util_pct,
+    })
+}
+
+pub(crate) fn extract_timing(value: &serde_json::Value, now_ms: u64) -> Option<RequestTiming> {
+    let usage = value.get("usage")?;
+    let timings = value.get("timings")?;
+    Some(RequestTiming {
+        at_ms: now_ms,
+        prompt_tokens: usage.get("prompt_tokens")?.as_u64()?,
+        completion_tokens: usage.get("completion_tokens")?.as_u64()?,
+        prompt_ms: timings.get("prompt_ms")?.as_u64()?,
+        decode_ms: timings.get("decode_ms")?.as_u64()?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_config_is_version_2_with_hyphenated_max_context() {
+        let models = vec![ModelSpec {
+            path: "/models/qwen.gguf".to_owned(),
+            alias: Some("qwen".to_owned()),
+            gpu: Some(0),
+            kv: Some(2048),
+            max_context: Some(8192),
+        }];
+        let config = generated_config(&models, 39481);
+        assert_eq!(config["version"], serde_json::json!(2));
+        assert_eq!(config["models"][0]["path"], serde_json::json!("/models/qwen.gguf"));
+        assert_eq!(config["models"][0]["alias"], serde_json::json!("qwen"));
+        assert_eq!(config["models"][0]["max-context"], serde_json::json!(8192));
+        assert_eq!(config["server"]["port"], serde_json::json!(39481));
+
+        let sparse = generated_config(
+            &[ModelSpec {
+                path: "/m.gguf".to_owned(),
+                alias: None,
+                gpu: None,
+                kv: None,
+                max_context: None,
+            }],
+            1,
+        );
+        assert!(sparse["models"][0].get("alias").is_none());
+        assert!(sparse["models"][0].get("max-context").is_none());
+    }
+
+    #[test]
+    fn kv_usage_never_fabricates_from_missing_metrics() {
+        assert!(parse_kv(&shared::parse_prometheus("basalt_kv_cache_used_tokens 10\n")).is_none());
+        let kv = parse_kv(&shared::parse_prometheus(
+            "basalt_kv_cache_used_tokens 40\nbasalt_kv_cache_capacity_tokens 80\n",
+        ));
+        assert!(kv.is_some(), "kv parsed from both metrics");
+        let Some(kv) = kv else { return };
+        assert_eq!(kv.used_tokens, Some(40));
+        assert_eq!(kv.capacity_tokens, Some(80));
+        let util = kv.util_pct.unwrap_or(-1.0);
+        assert!((util - 50.0).abs() < 1e-9, "util was {util}");
+    }
+
+    #[test]
+    fn timing_extraction_requires_usage_and_timings() {
+        let now = 1_000_000;
+        assert!(extract_timing(&serde_json::json!({"usage": {"prompt_tokens": 4}}), now).is_none());
+        let value = serde_json::json!({
+            "usage": {"prompt_tokens": 64, "completion_tokens": 128},
+            "timings": {"prompt_ms": 500, "decode_ms": 1000},
+        });
+        let timing = extract_timing(&value, now);
+        assert!(timing.is_some(), "timing extracted");
+        let Some(timing) = timing else { return };
+        assert_eq!(timing.at_ms, now);
+        assert_eq!(timing.completion_tokens, 128);
+        assert_eq!(timing.decode_ms, 1000);
+    }
+}

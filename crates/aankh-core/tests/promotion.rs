@@ -198,6 +198,7 @@ fn spawn_probe_node(
         name: Some("probe".to_owned()),
         tags: vec!["test".to_owned()],
         weights: None,
+        pressure: None,
     };
     let (outgoing_tx, outgoing_rx) = mpsc::channel(8);
     let runner: StepRunner = Arc::new(|_request: StepRequest| -> StepFuture { Box::pin(async { StepExecution::success("unused") }) });

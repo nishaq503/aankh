@@ -3,11 +3,31 @@
 version = 4
 
 [[package]]
+name = "aankh-adapter"
+version = "0.1.0"
+dependencies = [
+ "aankh-core",
+ "aankh-protocol",
+ "anyhow",
+ "axum",
+ "futures-core",
+ "nix",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.24",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "aankh-core"
 version = "0.1.0"
 dependencies = [
+ "aankh-adapter",
  "aankh-protocol",
- "adapter",
  "anyhow",
  "ed25519-dalek",
  "futures-util",
@@ -39,32 +59,13 @@ dependencies = [
 name = "aankhd"
 version = "0.1.0"
 dependencies = [
+ "aankh-adapter",
  "aankh-core",
  "aankh-protocol",
  "anyhow",
  "clap",
  "serde_json",
  "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "adapter"
-version = "0.1.0"
-dependencies = [
- "aankh-core",
- "aankh-protocol",
- "anyhow",
- "axum",
- "futures-core",
- "nix",
- "reqwest",
- "serde",
- "serde_json",
- "thiserror 2.0.24",
- "tokio",
- "tokio-stream",
  "tracing",
  "tracing-subscriber",
 ]

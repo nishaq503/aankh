@@ -46,6 +46,7 @@ use aankh_protocol::RosterUpdate;
 use aankh_protocol::SeqState;
 use aankh_protocol::StepDispatch;
 use aankh_protocol::StepResult;
+use aankh_protocol::StoragePressure;
 use aankh_protocol::TelemetryBatch;
 use aankh_protocol::WeightFetchResult;
 use aankh_protocol::Welcome;
@@ -61,6 +62,7 @@ pub struct NodeClientConfig {
     pub name: Option<String>,
     pub tags: Vec<String>,
     pub weights: Option<Arc<crate::weights::WeightCache>>,
+    pub pressure: Option<Arc<storage::StorageStore>>,
 }
 
 #[derive(Debug, Default)]
@@ -115,6 +117,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 const BACKOFF_MAX_SECS: u64 = 30;
+
+const PRESSURE_REPORT_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(crate) fn backoff_delay(attempt: u32) -> Duration {
     let base_secs = 2u64.saturating_pow(attempt).min(BACKOFF_MAX_SECS);
@@ -359,6 +363,8 @@ async fn session(
     *lock(&state.roster) = roster;
     info!(hub = %hub_address, entries, epoch = welcome_epoch, "hub backbone established");
     drain_step_results(&mut ws, welcome_epoch, &node_id, &mut seq, outbox).await?;
+    let mut pressure_tick = tokio::time::interval(PRESSURE_REPORT_INTERVAL);
+    pressure_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             incoming = recv_envelope(&mut ws) => {
@@ -477,8 +483,28 @@ async fn session(
                     Err(broadcast::error::RecvError::Closed) => return Ok(SessionOutcome::Established),
                 }
             }
+            _ = pressure_tick.tick() => {
+                if let Some(store) = &config.pressure {
+                    if let Some(sample) = pressure_sample(store) {
+                        let envelope = envelope_for(state.epoch(), &node_id, &mut seq, Message::StoragePressure(sample));
+                        send_envelope(&mut ws, &envelope).await?;
+                    } else {
+                        debug!("storage pressure probe failed");
+                    }
+                }
+            }
         }
     }
+}
+
+fn pressure_sample(store: &storage::StorageStore) -> Option<StoragePressure> {
+    let free_bytes = store.disk_free().ok()?;
+    let under_pressure = store.under_pressure().ok()?;
+    Some(StoragePressure {
+        free_bytes,
+        threshold_bytes: store.pressure_threshold(),
+        under_pressure,
+    })
 }
 
 async fn drain_step_results<S>(ws: &mut WebSocketStream<S>, epoch: u64, node_id: &str, seq: &mut SeqState, outbox: &Outbox) -> Result<()>

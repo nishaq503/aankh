@@ -17,9 +17,17 @@ use anyhow::Result;
 use tokio::sync::broadcast;
 use tokio::sync::watch;
 
+use crate::contract;
+use crate::contract::AdapterEvent;
+use crate::contract::CONTRACT_VERSION;
+use crate::contract::EngineMode;
+use crate::contract::EngineProfile;
+use crate::contract::EngineSpec;
+use crate::contract::ExitInfo;
+use crate::contract::Handshake;
+use crate::contract::ModelSpec;
 use aankh_protocol::telemetry::EngineRecord;
 use aankh_protocol::telemetry::HealthRecord;
-use aankh_protocol::telemetry::KvUsage;
 use aankh_protocol::telemetry::ModelInfo;
 use aankh_protocol::telemetry::ModelState;
 use aankh_protocol::telemetry::REASON_ENGINE_DEAD;
@@ -27,18 +35,8 @@ use aankh_protocol::telemetry::REASON_ENGINE_UNREACHABLE;
 use aankh_protocol::telemetry::REASON_READY_TIMEOUT;
 use aankh_protocol::telemetry::REASON_SPAWN_FAILED_PERMANENT;
 use aankh_protocol::telemetry::Readiness;
-use adapter::contract;
-use adapter::contract::AdapterEvent;
-use adapter::contract::CONTRACT_VERSION;
-use adapter::contract::EngineMode;
-use adapter::contract::EngineSpec;
-use adapter::contract::ExitInfo;
-use adapter::contract::Handshake;
-use adapter::contract::ModelSpec;
 
-pub const PROFILE: &str = "basalt";
-
-pub const DEFAULT_EXECUTABLE: &str = "basalt";
+use crate::profiles;
 
 pub const STATS_WINDOW_MS: u64 = 30_000;
 
@@ -66,6 +64,141 @@ pub(crate) enum Verdict {
     Down(&'static str),
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum EngineHealth {
+    Ready,
+    Loading(Option<f64>),
+    Unreachable,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RequestTiming {
+    pub at_ms: u64,
+    pub prompt_tokens: u64,
+    pub prompt_ms: u64,
+    pub completion_tokens: u64,
+    pub decode_ms: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct TokenStats {
+    entries: Mutex<VecDeque<RequestTiming>>,
+}
+
+impl TokenStats {
+    pub fn record(&self, timing: RequestTiming) {
+        let mut entries = lock(&self.entries);
+        entries.push_back(timing);
+        let cutoff = timing.at_ms.saturating_sub(STATS_WINDOW_MS);
+        while entries.front().is_some_and(|entry| entry.at_ms < cutoff) {
+            entries.pop_front();
+        }
+    }
+
+    pub fn rates(&self, now_ms: u64) -> (Option<f64>, Option<f64>) {
+        rates_of(&lock(&self.entries), now_ms)
+    }
+}
+
+pub(crate) fn rates_of(entries: &VecDeque<RequestTiming>, now_ms: u64) -> (Option<f64>, Option<f64>) {
+    let cutoff = now_ms.saturating_sub(STATS_WINDOW_MS);
+    let mut decode_ms = 0u64;
+    let mut decode_tokens = 0u64;
+    let mut prompt_ms = 0u64;
+    let mut prompt_tokens = 0u64;
+    for entry in entries.iter().filter(|entry| entry.at_ms >= cutoff) {
+        decode_ms = decode_ms.saturating_add(entry.decode_ms);
+        decode_tokens = decode_tokens.saturating_add(entry.completion_tokens);
+        prompt_ms = prompt_ms.saturating_add(entry.prompt_ms);
+        prompt_tokens = prompt_tokens.saturating_add(entry.prompt_tokens);
+    }
+    let decode = (decode_ms > 0).then(|| rate_f64(decode_tokens) / rate_f64(decode_ms) * 1000.0);
+    let prompt = (prompt_ms > 0).then(|| rate_f64(prompt_tokens) / rate_f64(prompt_ms) * 1000.0);
+    (decode, prompt)
+}
+
+pub(crate) fn rate_f64(value: u64) -> f64 {
+    serde_json::Number::from(value).as_f64().unwrap_or_default()
+}
+
+pub(crate) fn parse_prometheus(text: &str) -> HashMap<String, f64> {
+    let mut metrics: HashMap<String, f64> = HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let name_end = line.find(['{', ' ']).unwrap_or(line.len());
+        let name = &line[..name_end];
+        let rest = line[name_end..].trim_start();
+        let value_text = rest.rsplit_once(' ').map_or(rest, |(_, value)| value);
+        if let Ok(value) = value_text.parse::<f64>() {
+            metrics.entry(name.to_owned()).or_insert(value);
+        }
+    }
+    metrics
+}
+
+pub(crate) fn u64_from_f64(value: f64) -> Option<u64> {
+    if value.is_finite() && value >= 0.0 {
+        format!("{value:.0}").parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Diagnostics {
+    inner: Arc<Mutex<DiagnosticsInner>>,
+}
+
+#[derive(Debug, Default)]
+struct DiagnosticsInner {
+    tail: VecDeque<String>,
+    last_exit: Option<ExitInfo>,
+    fault_class: Option<String>,
+}
+
+impl Diagnostics {
+    pub fn push_line(&self, line: String) {
+        let mut inner = lock(&self.inner);
+        inner.tail.push_back(line);
+        while inner.tail.len() > DIAG_TAIL_LINES {
+            inner.tail.pop_front();
+        }
+    }
+
+    pub fn record_exit(&self, exit: ExitInfo) {
+        let mut inner = lock(&self.inner);
+        inner.fault_class = classify_tail(&inner.tail);
+        inner.last_exit = Some(exit);
+    }
+
+    pub fn report(&self) -> contract::DiagnosticsReport {
+        let inner = lock(&self.inner);
+        contract::DiagnosticsReport {
+            tail: inner.tail.iter().cloned().collect(),
+            last_exit: inner.last_exit.clone(),
+            fault_class: inner.fault_class.clone(),
+        }
+    }
+}
+
+fn classify_tail(tail: &VecDeque<String>) -> Option<String> {
+    let joined = tail.iter().map(|line| line.to_lowercase()).collect::<Vec<_>>().join("\n");
+    if joined.contains("out of memory") || joined.contains("oom") {
+        Some("oom".to_owned())
+    } else if joined.contains("cuda") {
+        Some("cuda_error".to_owned())
+    } else if joined.contains("assert") {
+        Some("assertion".to_owned())
+    } else if joined.contains("panic") {
+        Some("panic".to_owned())
+    } else {
+        None
+    }
+}
+
 pub(crate) struct EngineState {
     pub verdict: Verdict,
     pub child_running: bool,
@@ -74,6 +207,7 @@ pub(crate) struct EngineState {
 }
 
 pub(crate) struct Shared {
+    pub profile: EngineProfile,
     pub spec: EngineSpec,
     pub token: String,
     pub http: reqwest::Client,
@@ -84,13 +218,15 @@ pub(crate) struct Shared {
     pub events: broadcast::Sender<AdapterEvent>,
     pub diag: Diagnostics,
     pub overrides: Mutex<HashMap<String, ModelState>>,
+    pub instance_refs: Mutex<HashMap<String, String>>,
     pub next_id: AtomicU64,
 }
 
 impl Shared {
-    fn new(spec: EngineSpec, token: String, engine_base: String) -> Result<Self> {
+    fn new(profile: EngineProfile, spec: EngineSpec, token: String, engine_base: String) -> Result<Self> {
         let http = reqwest::Client::builder().no_proxy().build().context("build engine client")?;
         Ok(Self {
+            profile,
             spec,
             token,
             http,
@@ -106,6 +242,7 @@ impl Shared {
             events: broadcast::channel(256).0,
             diag: Diagnostics::default(),
             overrides: Mutex::new(HashMap::new()),
+            instance_refs: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
         })
     }
@@ -148,14 +285,14 @@ impl Shared {
     }
 }
 
-pub async fn run(spec: &EngineSpec, token: &str) -> ExitCode {
+pub(crate) async fn run(profile: EngineProfile, spec: &EngineSpec, token: &str) -> ExitCode {
     match spec.mode {
-        EngineMode::Spawn => run_spawn(spec, token).await,
-        EngineMode::Attach => run_attach(spec, token).await,
+        EngineMode::Spawn => run_spawn(profile, spec, token).await,
+        EngineMode::Attach => run_attach(profile, spec, token).await,
     }
 }
 
-async fn run_spawn(spec: &EngineSpec, token: &str) -> ExitCode {
+async fn run_spawn(profile: EngineProfile, spec: &EngineSpec, token: &str) -> ExitCode {
     let engine_port = match free_port() {
         Ok(port) => port,
         Err(error) => {
@@ -164,12 +301,13 @@ async fn run_spawn(spec: &EngineSpec, token: &str) -> ExitCode {
         }
     };
 
-    let config_path = std::env::temp_dir().join(format!("aankh-{}-{}.json", spec.engine, std::process::id()));
-    let config = generated_config(&spec.models, engine_port);
-    if let Err(error) = write_private_json(&config_path, &config) {
-        tracing::error!("write generated config {}: {error}", config_path.display());
-        return ExitCode::from(EXIT_PERMANENT);
-    }
+    let config_path = match profiles::write_spawn_config(profile, spec, engine_port) {
+        Ok(path) => path,
+        Err(error) => {
+            tracing::error!("write generated config: {error}");
+            return ExitCode::from(EXIT_PERMANENT);
+        }
+    };
 
     let engine_base = format!("http://127.0.0.1:{engine_port}");
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
@@ -187,7 +325,7 @@ async fn run_spawn(spec: &EngineSpec, token: &str) -> ExitCode {
         }
     };
 
-    let shared = match Shared::new(spec.clone(), token.to_owned(), engine_base) {
+    let shared = match Shared::new(profile, spec.clone(), token.to_owned(), engine_base) {
         Ok(shared) => Arc::new(shared),
         Err(error) => {
             tracing::error!("{error}");
@@ -195,7 +333,7 @@ async fn run_spawn(spec: &EngineSpec, token: &str) -> ExitCode {
         }
     };
 
-    let mut child = match spawn_engine(spec, &config_path) {
+    let mut child = match profiles::spawn_command(profile, spec, engine_port, config_path.as_deref()) {
         Ok(child) => child,
         Err(error) => {
             tracing::error!("spawn engine: {error}");
@@ -207,7 +345,7 @@ async fn run_spawn(spec: &EngineSpec, token: &str) -> ExitCode {
 
     let handshake = Handshake {
         contract: CONTRACT_VERSION,
-        profile: PROFILE.to_owned(),
+        profile: profile.name().to_owned(),
         mode: EngineMode::Spawn,
         engine: spec.engine.clone(),
         pid: std::process::id(),
@@ -215,14 +353,7 @@ async fn run_spawn(spec: &EngineSpec, token: &str) -> ExitCode {
         port: data_port,
         engine_port: Some(engine_port),
         models: spec_models(&spec.models),
-        capabilities: vec![
-            "async_load".to_owned(),
-            "unload".to_owned(),
-            "passthrough".to_owned(),
-            "abort".to_owned(),
-            "diagnostics".to_owned(),
-            "restart_spawned".to_owned(),
-        ],
+        capabilities: profiles::capabilities(profile, EngineMode::Spawn, false),
     };
     if let Err(error) = crate::write_handshake(&handshake).await {
         tracing::error!(%error, "handshake delivery failed; the supervisor is gone");
@@ -235,14 +366,14 @@ async fn run_spawn(spec: &EngineSpec, token: &str) -> ExitCode {
         let _ = shutdown_tx.send(true);
     });
 
-    let lifecycle = tokio::spawn(supervise_engine(shared.clone(), child, config_path, shutdown_rx.clone()));
+    let lifecycle = tokio::spawn(supervise_engine(shared.clone(), child, config_path, engine_port, shutdown_rx.clone()));
     let code = crate::server::serve(shared.clone(), listener, shutdown_rx).await;
     let _ = shutdown_task.await;
     let _ = lifecycle.await;
     code
 }
 
-async fn run_attach(spec: &EngineSpec, token: &str) -> ExitCode {
+async fn run_attach(profile: EngineProfile, spec: &EngineSpec, token: &str) -> ExitCode {
     let engine_base = spec.address.clone().unwrap_or_default();
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
         Ok(listener) => listener,
@@ -258,7 +389,7 @@ async fn run_attach(spec: &EngineSpec, token: &str) -> ExitCode {
             return ExitCode::from(EXIT_PERMANENT);
         }
     };
-    let shared = match Shared::new(spec.clone(), token.to_owned(), engine_base) {
+    let shared = match Shared::new(profile, spec.clone(), token.to_owned(), engine_base) {
         Ok(shared) => Arc::new(shared),
         Err(error) => {
             tracing::error!("{error}");
@@ -267,9 +398,10 @@ async fn run_attach(spec: &EngineSpec, token: &str) -> ExitCode {
     };
 
     let models = fetch_models(&shared).await.unwrap_or_default();
+    let router = profiles::router_mode(profile, &shared).await;
     let handshake = Handshake {
         contract: CONTRACT_VERSION,
-        profile: PROFILE.to_owned(),
+        profile: profile.name().to_owned(),
         mode: EngineMode::Attach,
         engine: spec.engine.clone(),
         pid: std::process::id(),
@@ -277,7 +409,7 @@ async fn run_attach(spec: &EngineSpec, token: &str) -> ExitCode {
         port: data_port,
         engine_port: None,
         models,
-        capabilities: vec!["passthrough".to_owned(), "abort".to_owned(), "diagnostics".to_owned()],
+        capabilities: profiles::capabilities(profile, EngineMode::Attach, router),
     };
     if let Err(error) = crate::write_handshake(&handshake).await {
         tracing::error!(%error, "handshake delivery failed; the supervisor is gone");
@@ -292,21 +424,6 @@ async fn run_attach(spec: &EngineSpec, token: &str) -> ExitCode {
     let code = crate::server::serve(shared.clone(), listener, shutdown_rx).await;
     let _ = shutdown_task.await;
     code
-}
-
-fn spawn_engine(spec: &EngineSpec, config_path: &Path) -> Result<tokio::process::Child> {
-    let mut command = tokio::process::Command::new(spec.executable.as_deref().unwrap_or(DEFAULT_EXECUTABLE));
-    command
-        .args(&spec.args)
-        .arg("--config")
-        .arg(config_path)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    if let Some(key) = &spec.api_key {
-        command.arg("--api-key").arg(key);
-    }
-    command.spawn().with_context(|| format!("spawn engine {}", spec.engine))
 }
 
 fn pipe_engine_output(shared: &Arc<Shared>, child: &mut tokio::process::Child) {
@@ -348,7 +465,13 @@ enum ReadyOutcome {
     Shutdown,
 }
 
-async fn supervise_engine(shared: Arc<Shared>, mut child: tokio::process::Child, config_path: PathBuf, mut shutdown: watch::Receiver<bool>) {
+async fn supervise_engine(
+    shared: Arc<Shared>,
+    mut child: tokio::process::Child,
+    config_path: Option<PathBuf>,
+    engine_port: u16,
+    mut shutdown: watch::Receiver<bool>,
+) {
     loop {
         if *shutdown.borrow() {
             graceful_stop(&mut child).await;
@@ -432,7 +555,7 @@ async fn supervise_engine(shared: Arc<Shared>, mut child: tokio::process::Child,
                 return;
             }
         }
-        match spawn_engine(&shared.spec, &config_path) {
+        match profiles::spawn_command(shared.profile, &shared.spec, engine_port, config_path.as_deref()) {
             Ok(respawned) => {
                 child = respawned;
                 pipe_engine_output(&shared, &mut child);
@@ -549,47 +672,23 @@ fn free_port() -> std::io::Result<u16> {
     Ok(port)
 }
 
-pub(crate) fn generated_config(models: &[ModelSpec], port: u16) -> serde_json::Value {
-    let models: Vec<serde_json::Value> = models
-        .iter()
-        .map(|model| {
-            let mut entry = serde_json::json!({ "path": model.path });
-            if let Some(alias) = &model.alias {
-                entry["alias"] = serde_json::json!(alias);
-            }
-            if let Some(gpu) = model.gpu {
-                entry["gpu"] = serde_json::json!(gpu);
-            }
-            if let Some(kv) = model.kv {
-                entry["kv"] = serde_json::json!(kv);
-            }
-            if let Some(max_context) = model.max_context {
-                entry["max-context"] = serde_json::json!(max_context);
-            }
-            entry
-        })
-        .collect();
-    serde_json::json!({
-        "version": 2,
-        "models": models,
-        "server": { "port": port },
-    })
+pub(crate) fn engine_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    command
 }
 
-fn write_private_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
-    use std::io::Write;
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
-    file.write_all(b"\n")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+pub(crate) fn spawn_engine(command: std::process::Command, engine: &str) -> Result<tokio::process::Child> {
+    let mut command = tokio::process::Command::from(command);
+    command.kill_on_drop(true);
+    command.spawn().with_context(|| format!("spawn engine {engine}"))
 }
 
-fn spec_models(models: &[ModelSpec]) -> Vec<ModelInfo> {
+pub(crate) fn first_model_path(spec: &EngineSpec) -> Option<&str> {
+    spec.models.first().map(|model| model.path.as_str())
+}
+
+pub(crate) fn spec_models(models: &[ModelSpec]) -> Vec<ModelInfo> {
     models
         .iter()
         .map(|model| ModelInfo {
@@ -608,30 +707,8 @@ pub(crate) fn model_name(model: &ModelSpec) -> String {
     }
 }
 
-pub(crate) enum EngineHealth {
-    Ready,
-    Loading(Option<f64>),
-    Unreachable,
-}
-
 pub(crate) async fn query_engine_health(shared: &Shared) -> EngineHealth {
-    let response = shared.engine_request(reqwest::Method::GET, "/health").send().await;
-    let Ok(response) = response else {
-        return EngineHealth::Unreachable;
-    };
-    let status = response.status().as_u16();
-    if status == 200 {
-        return EngineHealth::Ready;
-    }
-    if status == 503 {
-        let percent = response
-            .json::<serde_json::Value>()
-            .await
-            .ok()
-            .and_then(|value| value.get("load").and_then(|load| load.get("percent")).and_then(serde_json::Value::as_f64));
-        return EngineHealth::Loading(percent);
-    }
-    EngineHealth::Unreachable
+    profiles::health_probe(shared.profile, shared).await
 }
 
 pub(crate) async fn live_health(shared: &Shared) -> HealthRecord {
@@ -669,25 +746,28 @@ pub(crate) async fn build_record(shared: &Shared) -> EngineRecord {
 
     let mut kv = None;
     let mut requests_running = None;
+    let mut requests_waiting = None;
     let mut models = Vec::new();
     if reachable {
-        if let Ok(text) = fetch_engine_metrics_text(shared).await {
-            kv = parse_kv(&text);
-        }
-        if let Ok(count) = fetch_slot_count(shared).await {
-            requests_running = Some(count);
-        }
+        let metrics = match fetch_engine_metrics_text(shared).await {
+            Ok(text) => parse_prometheus(&text),
+            Err(_) => HashMap::new(),
+        };
+        kv = profiles::parse_kv(shared.profile, &metrics);
+        let counts = profiles::request_counts(shared.profile, shared, &metrics).await;
+        requests_running = counts.0;
+        requests_waiting = counts.1;
         models = fetch_models(shared).await.unwrap_or_default();
     }
 
     let (decode_tok_per_sec, prompt_tok_per_sec) = shared.stats.rates(contract::now_ms());
     EngineRecord {
         engine: shared.spec.engine.clone(),
-        profile: PROFILE.to_owned(),
+        profile: shared.profile.name().to_owned(),
         captured_at_ms: contract::now_ms(),
         health,
         requests_running,
-        requests_waiting: None,
+        requests_waiting,
         kv,
         decode_tok_per_sec,
         prompt_tok_per_sec,
@@ -710,23 +790,8 @@ async fn fetch_engine_metrics_text(shared: &Shared) -> Result<String> {
     Ok(text)
 }
 
-async fn fetch_slot_count(shared: &Shared) -> Result<u64> {
-    let response = shared.engine_request(reqwest::Method::GET, "/slots").send().await.context("engine /slots")?;
-    let status = response.status();
-    let value: serde_json::Value = response.json().await.context("engine /slots body")?;
-    if !status.is_success() {
-        anyhow::bail!("engine /slots returned {status}");
-    }
-    let slots = match value {
-        serde_json::Value::Array(slots) => slots,
-        serde_json::Value::Object(_) => value.get("slots").and_then(serde_json::Value::as_array).cloned().unwrap_or_default(),
-        _ => Vec::new(),
-    };
-    u64::try_from(slots.len()).context("slot count exceeds u64")
-}
-
 pub(crate) async fn fetch_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
-    let mut rows = fetch_engine_models(shared).await?;
+    let mut rows = profiles::engine_models(shared.profile, shared).await?;
     let overrides = lock(&shared.overrides);
     for row in &mut rows {
         if let Some(state) = overrides.get(&row.name) {
@@ -737,220 +802,42 @@ pub(crate) async fn fetch_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
 }
 
 pub(crate) async fn fetch_engine_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
-    let response = shared
-        .engine_request(reqwest::Method::GET, "/v1/models")
-        .send()
-        .await
-        .context("engine /v1/models")?;
-    let status = response.status();
-    let value: serde_json::Value = response.json().await.context("engine /v1/models body")?;
-    if !status.is_success() {
-        anyhow::bail!("engine /v1/models returned {status}");
-    }
-    let data = value.get("data").and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
-    Ok(data
-        .iter()
-        .filter_map(|entry| {
-            let name = entry.get("id")?.as_str()?.to_owned();
-            let state = match entry.get("loaded").and_then(serde_json::Value::as_bool) {
-                Some(true) => ModelState::Loaded,
-                Some(false) => ModelState::NotLoaded,
-                None => ModelState::Unknown,
-            };
-            Some(ModelInfo { name, state })
-        })
-        .collect())
+    profiles::engine_models(shared.profile, shared).await
 }
 
-fn parse_kv(prometheus: &str) -> Option<KvUsage> {
-    let metrics = parse_prometheus(prometheus);
-    let used = u64_from_f64(*metrics.get("basalt_kv_cache_used_tokens")?)?;
-    let capacity = u64_from_f64(*metrics.get("basalt_kv_cache_capacity_tokens")?)?;
-    let util_pct = if capacity > 0 {
-        Some(rate_f64(used.min(capacity)) / rate_f64(capacity) * 100.0)
-    } else {
-        None
+pub(crate) fn record_response(shared: &Shared, value: &serde_json::Value, elapsed: Duration) {
+    let now = contract::now_ms();
+    if let Some(timing) = profiles::extract_timing(shared.profile, value, now) {
+        shared.stats.record(timing);
+        return;
+    }
+    let Some(usage) = value.get("usage") else {
+        return;
     };
-    Some(KvUsage {
-        used_tokens: Some(used),
-        capacity_tokens: Some(capacity),
-        util_pct,
-    })
+    let Some(completion) = usage.get("completion_tokens").and_then(serde_json::Value::as_u64) else {
+        return;
+    };
+    let prompt = usage.get("prompt_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    record_wall_clock(shared, prompt, completion, elapsed);
 }
 
-pub(crate) fn parse_prometheus(text: &str) -> HashMap<String, f64> {
-    let mut metrics: HashMap<String, f64> = HashMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let name_end = line.find(['{', ' ']).unwrap_or(line.len());
-        let name = &line[..name_end];
-        let rest = line[name_end..].trim_start();
-        let value_text = rest.rsplit_once(' ').map_or(rest, |(_, value)| value);
-        if let Ok(value) = value_text.parse::<f64>() {
-            metrics.entry(name.to_owned()).or_insert(value);
-        }
+pub(crate) fn record_wall_clock(shared: &Shared, prompt_tokens: u64, completion_tokens: u64, elapsed: Duration) {
+    if completion_tokens == 0 {
+        return;
     }
-    metrics
-}
-
-fn u64_from_f64(value: f64) -> Option<u64> {
-    if value.is_finite() && value >= 0.0 {
-        format!("{value:.0}").parse::<u64>().ok()
-    } else {
-        None
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct RequestTiming {
-    pub at_ms: u64,
-    pub prompt_tokens: u64,
-    pub prompt_ms: u64,
-    pub completion_tokens: u64,
-    pub decode_ms: u64,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct TokenStats {
-    entries: Mutex<VecDeque<RequestTiming>>,
-}
-
-impl TokenStats {
-    pub fn record(&self, timing: RequestTiming) {
-        let mut entries = lock(&self.entries);
-        entries.push_back(timing);
-        let cutoff = timing.at_ms.saturating_sub(STATS_WINDOW_MS);
-        while entries.front().is_some_and(|entry| entry.at_ms < cutoff) {
-            entries.pop_front();
-        }
-    }
-
-    pub fn rates(&self, now_ms: u64) -> (Option<f64>, Option<f64>) {
-        rates_of(&lock(&self.entries), now_ms)
-    }
-}
-
-fn rates_of(entries: &VecDeque<RequestTiming>, now_ms: u64) -> (Option<f64>, Option<f64>) {
-    let cutoff = now_ms.saturating_sub(STATS_WINDOW_MS);
-    let mut decode_ms = 0u64;
-    let mut decode_tokens = 0u64;
-    let mut prompt_ms = 0u64;
-    let mut prompt_tokens = 0u64;
-    for entry in entries.iter().filter(|entry| entry.at_ms >= cutoff) {
-        decode_ms = decode_ms.saturating_add(entry.decode_ms);
-        decode_tokens = decode_tokens.saturating_add(entry.completion_tokens);
-        prompt_ms = prompt_ms.saturating_add(entry.prompt_ms);
-        prompt_tokens = prompt_tokens.saturating_add(entry.prompt_tokens);
-    }
-    let decode = (decode_ms > 0).then(|| rate_f64(decode_tokens) / rate_f64(decode_ms) * 1000.0);
-    let prompt = (prompt_ms > 0).then(|| rate_f64(prompt_tokens) / rate_f64(prompt_ms) * 1000.0);
-    (decode, prompt)
-}
-
-fn rate_f64(value: u64) -> f64 {
-    serde_json::Number::from(value).as_f64().unwrap_or_default()
-}
-
-pub(crate) fn extract_timing(value: &serde_json::Value, now_ms: u64) -> Option<RequestTiming> {
-    let usage = value.get("usage")?;
-    let timings = value.get("timings")?;
-    Some(RequestTiming {
-        at_ms: now_ms,
-        prompt_tokens: usage.get("prompt_tokens")?.as_u64()?,
-        completion_tokens: usage.get("completion_tokens")?.as_u64()?,
-        prompt_ms: timings.get("prompt_ms")?.as_u64()?,
-        decode_ms: timings.get("decode_ms")?.as_u64()?,
-    })
-}
-
-#[derive(Debug, Default, Clone)]
-pub(crate) struct Diagnostics {
-    inner: Arc<Mutex<DiagnosticsInner>>,
-}
-
-#[derive(Debug, Default)]
-struct DiagnosticsInner {
-    tail: VecDeque<String>,
-    last_exit: Option<ExitInfo>,
-    fault_class: Option<String>,
-}
-
-impl Diagnostics {
-    pub fn push_line(&self, line: String) {
-        let mut inner = lock(&self.inner);
-        inner.tail.push_back(line);
-        while inner.tail.len() > DIAG_TAIL_LINES {
-            inner.tail.pop_front();
-        }
-    }
-
-    pub fn record_exit(&self, exit: ExitInfo) {
-        let mut inner = lock(&self.inner);
-        inner.fault_class = classify_tail(&inner.tail);
-        inner.last_exit = Some(exit);
-    }
-
-    pub fn report(&self) -> contract::DiagnosticsReport {
-        let inner = lock(&self.inner);
-        contract::DiagnosticsReport {
-            tail: inner.tail.iter().cloned().collect(),
-            last_exit: inner.last_exit.clone(),
-            fault_class: inner.fault_class.clone(),
-        }
-    }
-}
-
-fn classify_tail(tail: &VecDeque<String>) -> Option<String> {
-    let joined = tail.iter().map(|line| line.to_lowercase()).collect::<Vec<_>>().join("\n");
-    if joined.contains("out of memory") || joined.contains("oom") {
-        Some("oom".to_owned())
-    } else if joined.contains("cuda") {
-        Some("cuda_error".to_owned())
-    } else if joined.contains("assert") {
-        Some("assertion".to_owned())
-    } else if joined.contains("panic") {
-        Some("panic".to_owned())
-    } else {
-        None
-    }
+    let decode_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX).max(1);
+    shared.stats.record(RequestTiming {
+        at_ms: contract::now_ms(),
+        prompt_tokens,
+        prompt_ms: 0,
+        completion_tokens,
+        decode_ms,
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn generated_config_is_version_2_with_hyphenated_max_context() {
-        let models = vec![ModelSpec {
-            path: "/models/qwen.gguf".to_owned(),
-            alias: Some("qwen".to_owned()),
-            gpu: Some(0),
-            kv: Some(2048),
-            max_context: Some(8192),
-        }];
-        let config = generated_config(&models, 39481);
-        assert_eq!(config["version"], serde_json::json!(2));
-        assert_eq!(config["models"][0]["path"], serde_json::json!("/models/qwen.gguf"));
-        assert_eq!(config["models"][0]["alias"], serde_json::json!("qwen"));
-        assert_eq!(config["models"][0]["max-context"], serde_json::json!(8192));
-        assert_eq!(config["server"]["port"], serde_json::json!(39481));
-
-        let sparse = generated_config(
-            &[ModelSpec {
-                path: "/m.gguf".to_owned(),
-                alias: None,
-                gpu: None,
-                kv: None,
-                max_context: None,
-            }],
-            1,
-        );
-        assert!(sparse["models"][0].get("alias").is_none());
-        assert!(sparse["models"][0].get("max-context").is_none());
-    }
 
     #[test]
     fn prometheus_parser_takes_first_value_per_name() {
@@ -961,34 +848,6 @@ mod tests {
         let labeled = metrics.get("basalt_gpu_memory_used_bytes").copied().unwrap_or(-1.0);
         assert!((labeled - 1500.0).abs() < f64::EPSILON, "labeled was {labeled}");
         assert!(!metrics.contains_key("not_a_metric"));
-    }
-
-    #[test]
-    fn kv_usage_never_fabricates_from_missing_metrics() {
-        assert!(parse_kv("basalt_kv_cache_used_tokens 10\n").is_none());
-        let kv = parse_kv("basalt_kv_cache_used_tokens 40\nbasalt_kv_cache_capacity_tokens 80\n");
-        assert!(kv.is_some());
-        let Some(kv) = kv else { return };
-        assert_eq!(kv.used_tokens, Some(40));
-        assert_eq!(kv.capacity_tokens, Some(80));
-        let util = kv.util_pct.unwrap_or(-1.0);
-        assert!((util - 50.0).abs() < 1e-9, "util was {util}");
-    }
-
-    #[test]
-    fn timing_extraction_requires_usage_and_timings() {
-        let now = 1_000_000;
-        assert!(extract_timing(&serde_json::json!({"usage": {"prompt_tokens": 4}}), now).is_none());
-        let value = serde_json::json!({
-            "usage": {"prompt_tokens": 64, "completion_tokens": 128},
-            "timings": {"prompt_ms": 500, "decode_ms": 1000},
-        });
-        let timing = extract_timing(&value, now);
-        assert!(timing.is_some());
-        let Some(timing) = timing else { return };
-        assert_eq!(timing.at_ms, now);
-        assert_eq!(timing.completion_tokens, 128);
-        assert_eq!(timing.decode_ms, 1000);
     }
 
     #[test]
@@ -1038,6 +897,18 @@ mod tests {
     }
 
     #[test]
+    fn fault_classification_reads_the_tail() {
+        let mut tail: VecDeque<String> = VecDeque::new();
+        tail.push_back("CUDA error: out of memory".to_owned());
+        assert_eq!(classify_tail(&tail).as_deref(), Some("oom"));
+        tail.clear();
+        tail.push_back("llama_assert_failed".to_owned());
+        assert_eq!(classify_tail(&tail).as_deref(), Some("assertion"));
+        tail.clear();
+        assert_eq!(classify_tail(&tail), None);
+    }
+
+    #[test]
     fn model_name_prefers_alias_then_basename() {
         let aliased = ModelSpec {
             path: "/models/deep/qwen.gguf".to_owned(),
@@ -1058,14 +929,30 @@ mod tests {
     }
 
     #[test]
-    fn fault_classification_reads_the_tail() {
-        let mut tail: VecDeque<String> = VecDeque::new();
-        tail.push_back("CUDA error: out of memory".to_owned());
-        assert_eq!(classify_tail(&tail).as_deref(), Some("oom"));
-        tail.clear();
-        tail.push_back("llama_assert_failed".to_owned());
-        assert_eq!(classify_tail(&tail).as_deref(), Some("assertion"));
-        tail.clear();
-        assert_eq!(classify_tail(&tail), None);
+    fn wall_clock_fallback_never_fabricates_prompt_rates() {
+        let built = Shared::new(
+            EngineProfile::Generic,
+            EngineSpec {
+                contract: CONTRACT_VERSION,
+                profile: "generic".to_owned(),
+                mode: EngineMode::Attach,
+                engine: "test-engine".to_owned(),
+                executable: None,
+                args: Vec::new(),
+                models: Vec::new(),
+                address: Some("http://127.0.0.1:1".to_owned()),
+                api_key: None,
+                ready_timeout_secs: None,
+            },
+            "token".to_owned(),
+            "http://127.0.0.1:1".to_owned(),
+        );
+        assert!(built.is_ok(), "shared builds: {:?}", built.as_ref().err());
+        let Ok(shared) = built else { return };
+        record_wall_clock(&shared, 10, 128, Duration::from_millis(1000));
+        let (decode, prompt) = shared.stats.rates(contract::now_ms());
+        let decode = decode.unwrap_or(-1.0);
+        assert!((decode - 128.0).abs() < 1e-9, "decode was {decode}");
+        assert!(prompt.is_none(), "prompt split stays unknown");
     }
 }
