@@ -140,7 +140,7 @@ fn random_hex(bytes: usize) -> Result<String> {
     let mut buffer = vec![0u8; bytes];
     let mut file = std::fs::File::open("/dev/urandom").context("open /dev/urandom")?;
     file.read_exact(&mut buffer).context("read /dev/urandom")?;
-    Ok(buffer.iter().map(|byte| format!("{byte:02x}")).collect::<Vec<_>>().join(""))
+    Ok(aankh_core::identity::hex(&buffer))
 }
 
 fn ensure_dirs() -> Result<()> {
