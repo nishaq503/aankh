@@ -65,6 +65,10 @@ impl RunningAdapter {
 impl Drop for RunningAdapter {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
+        if let Some(pid) = self.child.id() {
+            let group = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap_or(i32::MAX));
+            let _ = nix::sys::signal::killpg(group, nix::sys::signal::Signal::SIGKILL);
+        }
     }
 }
 
@@ -75,7 +79,8 @@ async fn start_adapter(spec: &Value, token: &str) -> Result<RunningAdapter> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .kill_on_drop(true);
+        .kill_on_drop(true)
+        .process_group(0);
     let mut child = command.spawn().context("spawn adapter")?;
     let mut stdin = child.stdin.take().context("adapter stdin pipe")?;
     stdin.write_all(spec.to_string().as_bytes()).await.context("write spec")?;

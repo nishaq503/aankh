@@ -20,6 +20,8 @@ use tracing::warn;
 
 use crate::identity::derive_node_id;
 use crate::roster::RosterStore;
+use crate::telemetry::SamplePayload;
+use crate::telemetry::Store;
 use crate::wire::decode_hex_array;
 use crate::wire::envelope_for;
 use crate::wire::random_nonce_hex;
@@ -27,6 +29,7 @@ use crate::wire::recv_envelope;
 use crate::wire::send_envelope;
 use crate::wire::verify_signature;
 
+use aankh_protocol::Ack;
 use aankh_protocol::Admit;
 use aankh_protocol::Challenge;
 use aankh_protocol::Envelope;
@@ -73,6 +76,7 @@ fn lock(handles: &Handles) -> MutexGuard<'_, Vec<ConnHandle>> {
 struct ConnContext {
     identity: HubIdentity,
     roster: Arc<RosterStore>,
+    telemetry: Arc<Store>,
     handles: Handles,
     changed: Arc<Notify>,
 }
@@ -82,25 +86,33 @@ struct BroadcastState {
     sent: Vec<RosterEntry>,
 }
 
-pub async fn serve(bind_addr: &str, roster: Arc<RosterStore>, identity: HubIdentity) -> Result<()> {
+pub async fn serve(bind_addr: &str, roster: Arc<RosterStore>, identity: HubIdentity, telemetry: Arc<Store>) -> Result<()> {
     let listener = TcpListener::bind(bind_addr).await.with_context(|| format!("bind hub wire {bind_addr}"))?;
     let addr = listener.local_addr().context("hub wire local address")?;
     info!(addr = %addr, "hub wire server listening");
-    serve_with_listener(listener, roster, identity).await
+    serve_with_listener(listener, roster, identity, telemetry).await
 }
 
-pub async fn serve_with_listener(listener: TcpListener, roster: Arc<RosterStore>, identity: HubIdentity) -> Result<()> {
+pub async fn serve_with_listener(listener: TcpListener, roster: Arc<RosterStore>, identity: HubIdentity, telemetry: Arc<Store>) -> Result<()> {
     let handles: Handles = Arc::new(Mutex::new(Vec::new()));
     let changed = Arc::new(Notify::new());
     let state = BroadcastState {
         version: roster.version().context("read initial roster version")?,
         sent: roster.entries().context("read initial roster")?,
     };
-    serve_loop(listener, roster, handles, changed, state, identity).await;
+    serve_loop(listener, roster, handles, changed, state, identity, telemetry).await;
     Ok(())
 }
 
-async fn serve_loop(listener: TcpListener, roster: Arc<RosterStore>, handles: Handles, changed: Arc<Notify>, mut state: BroadcastState, identity: HubIdentity) {
+async fn serve_loop(
+    listener: TcpListener,
+    roster: Arc<RosterStore>,
+    handles: Handles,
+    changed: Arc<Notify>,
+    mut state: BroadcastState,
+    identity: HubIdentity,
+    telemetry: Arc<Store>,
+) {
     let mut tick = tokio::time::interval(ROSTER_POLL);
     let mut next_conn_id = 0usize;
     loop {
@@ -113,6 +125,7 @@ async fn serve_loop(listener: TcpListener, roster: Arc<RosterStore>, handles: Ha
                         let ctx = ConnContext {
                             identity: identity.clone(),
                             roster: Arc::clone(&roster),
+                            telemetry: Arc::clone(&telemetry),
                             handles: Arc::clone(&handles),
                             changed: Arc::clone(&changed),
                         };
@@ -256,7 +269,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                 incoming = recv_envelope(&mut ws) => {
                     match incoming {
                         Ok(Some(frame)) => {
-                            if !handle_frame(&mut ws, &ctx, &mut seq, admin, peer, frame).await {
+                            if !handle_frame(&mut ws, &ctx, &mut seq, admin, &node_id, peer, frame).await {
                                 break;
                             }
                         }
@@ -289,7 +302,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
     }
 }
 
-async fn handle_frame<S>(ws: &mut WebSocketStream<S>, ctx: &ConnContext, seq: &mut SeqState, admin: bool, peer: SocketAddr, frame: Envelope) -> bool
+async fn handle_frame<S>(
+    ws: &mut WebSocketStream<S>,
+    ctx: &ConnContext,
+    seq: &mut SeqState,
+    admin: bool,
+    node_id: &str,
+    peer: SocketAddr,
+    frame: Envelope,
+) -> bool
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -331,6 +352,29 @@ where
         Message::Admit(_) | Message::Revoke(_) => {
             refuse_frame(ws, &ctx.identity, seq, RefusalCode::NotAuthorized).await;
             false
+        }
+        Message::TelemetryBatch(batch) => {
+            let mut parsed: Vec<(u64, SamplePayload)> = Vec::with_capacity(batch.samples.len());
+            for sample in &batch.samples {
+                match serde_json::from_str::<SamplePayload>(&sample.payload) {
+                    Ok(payload) => parsed.push((sample.seq, payload)),
+                    Err(error) => {
+                        warn!(%error, seq = sample.seq, "telemetry sample payload unparseable; skipped");
+                    }
+                }
+            }
+            match ctx.telemetry.record_batch(node_id, &parsed) {
+                Ok(up_to) => {
+                    let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, Message::Ack(Ack { up_to }));
+                    if send_envelope(ws, &envelope).await.is_err() {
+                        return false;
+                    }
+                }
+                Err(error) => {
+                    error!(%error, "telemetry batch persist failed");
+                }
+            }
+            true
         }
         other => {
             debug!(?other, %peer, "ignoring node frame");

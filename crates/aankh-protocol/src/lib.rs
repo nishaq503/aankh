@@ -57,6 +57,8 @@ pub enum Message {
     Admit(Admit),
     Revoke(Revoke),
     Refused(Refused),
+    TelemetryBatch(TelemetryBatch),
+    Ack(Ack),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +121,22 @@ pub struct Revoke {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refused {
     pub code: RefusalCode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetrySample {
+    pub seq: u64,
+    pub payload: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TelemetryBatch {
+    pub samples: Vec<TelemetrySample>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ack {
+    pub up_to: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -295,7 +313,7 @@ mod tests {
 
     #[test]
     fn unknown_message_variant_is_rejected() {
-        let json = r#"{"epoch":1,"node_id":"n","seq":1,"payload":{"type":"telemetry_batch"}}"#;
+        let json = r#"{"epoch":1,"node_id":"n","seq":1,"payload":{"type":"quantum_flux"}}"#;
         let parsed: Result<Envelope, _> = serde_json::from_str(json);
         assert!(parsed.is_err());
     }
@@ -383,5 +401,37 @@ mod tests {
             let Ok(parsed) = parsed else { return };
             assert_eq!(parsed, envelope);
         }
+    }
+
+    #[test]
+    fn telemetry_batch_and_ack_roundtrip_through_envelope() {
+        let batch = Message::TelemetryBatch(TelemetryBatch {
+            samples: vec![TelemetrySample {
+                seq: 7,
+                payload: "{\"taken_at_ms\":1}".to_owned(),
+            }],
+        });
+        let envelope = Envelope {
+            epoch: 2,
+            node_id: "n".to_owned(),
+            seq: 3,
+            ack: None,
+            payload: batch,
+        };
+        let text = serde_json::to_string(&envelope);
+        assert!(text.is_ok(), "{text:?}");
+        let parsed: Result<Envelope, _> = serde_json::from_str(&text.unwrap_or_default());
+        assert_eq!(parsed.ok(), Some(envelope));
+        let ack = Envelope {
+            epoch: 2,
+            node_id: "h".to_owned(),
+            seq: 4,
+            ack: Some(3),
+            payload: Message::Ack(Ack { up_to: 7 }),
+        };
+        let text = serde_json::to_string(&ack);
+        assert!(text.is_ok(), "{text:?}");
+        let parsed: Result<Envelope, _> = serde_json::from_str(&text.unwrap_or_default());
+        assert_eq!(parsed.ok(), Some(ack));
     }
 }
