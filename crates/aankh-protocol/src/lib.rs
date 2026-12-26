@@ -61,6 +61,16 @@ pub enum Message {
     Ack(Ack),
     StepDispatch(StepDispatch),
     StepResult(StepResult),
+    HubHandoffRequest,
+    HubHandoff(HubHandoff),
+    HubReplicate(HubReplicate),
+    HubReplicated(HubReplicated),
+    HubDiscover,
+    HubCurrentHub(HubCurrentHub),
+    HubStateRequest,
+    HubStateSnapshot(HubStateSnapshot),
+    HubRecordCas(HubRecordCas),
+    HubRecordSwapped(HubRecordSwapped),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,6 +133,53 @@ pub struct Revoke {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refused {
     pub code: RefusalCode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubRecord {
+    pub node_id: String,
+    pub address: String,
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubHandoff {
+    pub epoch: u64,
+    pub snapshot_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubReplicate {
+    pub epoch: u64,
+    pub address: String,
+    pub snapshot_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubReplicated {
+    pub epoch: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubCurrentHub {
+    pub record: Option<HubRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubStateSnapshot {
+    pub record: Option<HubRecord>,
+    pub snapshot_json: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubRecordCas {
+    pub base_epoch: u64,
+    pub record: HubRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubRecordSwapped {
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +249,7 @@ pub enum RefusalCode {
     BadAdmission,
     Revoked,
     ProtocolViolation,
+    StaleAuthority,
 }
 
 impl std::fmt::Display for RefusalCode {
@@ -208,6 +266,7 @@ impl std::fmt::Display for RefusalCode {
             Self::BadAdmission => "admission could not be stored",
             Self::Revoked => "node revoked",
             Self::ProtocolViolation => "protocol violation",
+            Self::StaleAuthority => "stale hub authority; superseded by a newer epoch",
         };
         f.write_str(description)
     }
@@ -475,5 +534,59 @@ mod tests {
         assert!(text.is_ok(), "{text:?}");
         let parsed: Result<Envelope, _> = serde_json::from_str(&text.unwrap_or_default());
         assert_eq!(parsed.ok(), Some(ack));
+    }
+
+    #[test]
+    fn promotion_messages_roundtrip() {
+        let record = HubRecord {
+            node_id: "node-1".to_owned(),
+            address: "ws://127.0.0.1:8420".to_owned(),
+            epoch: 2,
+        };
+        let messages = vec![
+            Message::HubHandoffRequest,
+            Message::HubHandoff(HubHandoff {
+                epoch: 1,
+                snapshot_json: "{\"registry\":[]}".to_owned(),
+            }),
+            Message::HubReplicate(HubReplicate {
+                epoch: 2,
+                address: "ws://127.0.0.1:8420".to_owned(),
+                snapshot_json: "{\"registry\":[]}".to_owned(),
+            }),
+            Message::HubReplicated(HubReplicated { epoch: 2 }),
+            Message::HubDiscover,
+            Message::HubCurrentHub(HubCurrentHub { record: Some(record.clone()) }),
+            Message::HubStateRequest,
+            Message::HubStateSnapshot(HubStateSnapshot {
+                record: None,
+                snapshot_json: None,
+            }),
+            Message::HubRecordCas(HubRecordCas {
+                base_epoch: 1,
+                record: record.clone(),
+            }),
+            Message::HubRecordSwapped(HubRecordSwapped { epoch: 2 }),
+        ];
+        for (index, payload) in messages.into_iter().enumerate() {
+            let envelope = Envelope {
+                epoch: 2,
+                node_id: "n".to_owned(),
+                seq: u64::try_from(index).unwrap_or(0) + 1,
+                ack: None,
+                payload,
+            };
+            let text = serde_json::to_string(&envelope);
+            assert!(text.is_ok(), "{text:?}");
+            let parsed: Result<Envelope, _> = serde_json::from_str(&text.unwrap_or_default());
+            assert_eq!(parsed.ok(), Some(envelope));
+        }
+    }
+
+    #[test]
+    fn stale_authority_refusal_has_a_description() {
+        let json = serde_json::to_string(&RefusalCode::StaleAuthority);
+        assert_eq!(json.ok().as_deref(), Some("\"stale_authority\""));
+        assert!(RefusalCode::StaleAuthority.to_string().contains("stale hub authority"));
     }
 }

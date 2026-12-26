@@ -14,6 +14,8 @@ use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::Row;
 use rusqlite::params;
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::run::DecisionKind;
 use crate::run::DecisionState;
@@ -148,6 +150,65 @@ pub struct DecisionResolution {
     pub model: Option<String>,
     pub role: Option<String>,
     pub edit_definition: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubSnapshot {
+    pub registry: Vec<RosterEntry>,
+    pub tiers: Vec<String>,
+    pub role_mappings: Vec<(String, Vec<SnapshotMapping>)>,
+    pub role_migrations: Vec<(String, String)>,
+    pub runs: Vec<SnapshotRun>,
+    pub decisions: Vec<SnapshotDecision>,
+    pub exchanges: Vec<SnapshotExchange>,
+    pub high_water: Vec<HighWaterMark>,
+    pub rollups: Vec<RollupSnapshotRow>,
+    pub telemetry_durable: Vec<(String, u64)>,
+}
+
+pub type RollupSnapshotRow = (String, String, u64, f64, f64, u64);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotMapping {
+    pub model: String,
+    pub footprint_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRun {
+    pub run_id: String,
+    pub definition_json: String,
+    pub state: String,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub steps: Vec<StepRecord>,
+    pub budgets: Vec<(usize, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotDecision {
+    pub decision_id: String,
+    pub run_id: String,
+    pub step_id: Option<String>,
+    pub kind: String,
+    pub state: String,
+    pub prompt: String,
+    pub created_ms: u64,
+    pub resolved_ms: Option<u64>,
+    pub resolution: Option<String>,
+    pub note: Option<String>,
+    pub model: Option<String>,
+    pub role: Option<String>,
+    pub edit_definition: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotExchange {
+    pub decision_id: String,
+    pub seq: u32,
+    pub author: String,
+    pub text: String,
+    pub created_ms: u64,
 }
 
 #[derive(Debug)]
@@ -666,6 +727,195 @@ impl HubState {
             .with_context(|| format!("delete step {step_id} of run {run_id}"))?;
         Ok(())
     }
+
+    pub fn snapshot(&self) -> Result<HubSnapshot> {
+        let conn = lock(&self.conn);
+        Ok(HubSnapshot {
+            registry: snapshot_registry(&conn)?,
+            tiers: snapshot_tiers(&conn)?,
+            role_mappings: snapshot_role_mappings(&conn)?,
+            role_migrations: snapshot_role_migrations(&conn)?,
+            runs: snapshot_runs(&conn)?,
+            decisions: snapshot_decisions(&conn)?,
+            exchanges: snapshot_exchanges(&conn)?,
+            high_water: crate::telemetry::high_water_marks(&conn)?,
+            rollups: snapshot_rollups(&conn)?,
+            telemetry_durable: snapshot_telemetry_durable(&conn)?,
+        })
+    }
+
+    pub fn restore(&self, snapshot: &HubSnapshot) -> Result<()> {
+        let mut conn = lock(&self.conn);
+        let transaction = conn.transaction().context("begin snapshot restore")?;
+        for table in [
+            "registry",
+            "lab_tiers",
+            "lab_role_mappings",
+            "lab_role_migrations",
+            "runs",
+            "run_steps",
+            "run_loop_budgets",
+            "hitl_decisions",
+            "hitl_exchanges",
+            "high_water",
+            "rollups",
+            "telemetry_durable",
+        ] {
+            transaction
+                .execute(&format!("DELETE FROM {table}"), [])
+                .with_context(|| format!("clear {table} for restore"))?;
+        }
+        let now = i64::try_from(now_ms()).context("now out of i64 range")?;
+        for entry in &snapshot.registry {
+            let tags_json = serde_json::to_string(&entry.tags).context("serialize registry tags")?;
+            transaction
+                .execute(
+                    "INSERT INTO registry (node_id, public_key, name, tags, admitted_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![entry.node_id, entry.public_key, entry.name, tags_json, now],
+                )
+                .with_context(|| format!("restore registry entry {}", entry.node_id))?;
+        }
+        for tier in &snapshot.tiers {
+            transaction
+                .execute("INSERT INTO lab_tiers (tier) VALUES (?1)", params![tier])
+                .with_context(|| format!("restore tier {tier}"))?;
+        }
+        for (role, entries) in &snapshot.role_mappings {
+            for (position, entry) in entries.iter().enumerate() {
+                let footprint = entry
+                    .footprint_bytes
+                    .map(i64::try_from)
+                    .transpose()
+                    .context("footprint bytes out of i64 range")?;
+                transaction
+                    .execute(
+                        "INSERT INTO lab_role_mappings (role, position, model, footprint_bytes) VALUES (?1, ?2, ?3, ?4)",
+                        params![role, i64::try_from(position).context("mapping position out of range")?, entry.model, footprint,],
+                    )
+                    .with_context(|| format!("restore mapping for {} in role {role}", entry.model))?;
+            }
+        }
+        for (old_role, new_role) in &snapshot.role_migrations {
+            transaction
+                .execute(
+                    "INSERT INTO lab_role_migrations (old_role, new_role) VALUES (?1, ?2)",
+                    params![old_role, new_role],
+                )
+                .with_context(|| format!("restore role migration {old_role} -> {new_role}"))?;
+        }
+        for run in &snapshot.runs {
+            let state = RunState::parse(&run.state).with_context(|| format!("unknown run state {} for {}", run.state, run.run_id))?;
+            transaction
+                .execute(
+                    "INSERT INTO runs (run_id, definition_json, state, created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        run.run_id,
+                        run.definition_json,
+                        state.as_str(),
+                        i64::try_from(run.created_ms).context("created_ms out of i64 range")?,
+                        i64::try_from(run.updated_ms).context("updated_ms out of i64 range")?,
+                    ],
+                )
+                .with_context(|| format!("restore run {}", run.run_id))?;
+            for record in &run.steps {
+                write_step(&transaction, &run.run_id, record)?;
+            }
+            for (edge_index, remaining) in &run.budgets {
+                transaction
+                    .execute(
+                        "INSERT INTO run_loop_budgets (run_id, edge_index, remaining) VALUES (?1, ?2, ?3)",
+                        params![
+                            run.run_id,
+                            i64::try_from(*edge_index).context("edge index out of i64 range")?,
+                            i64::from(*remaining),
+                        ],
+                    )
+                    .with_context(|| format!("restore budget for run {}", run.run_id))?;
+            }
+        }
+        for decision in &snapshot.decisions {
+            let kind = DecisionKind::parse(&decision.kind).with_context(|| format!("unknown decision kind {}", decision.kind))?;
+            let state = DecisionState::parse(&decision.state).with_context(|| format!("unknown decision state {}", decision.state))?;
+            let resolution = match decision.resolution.as_deref() {
+                Some(text) => Some(Resolution::parse(text).with_context(|| format!("unknown decision resolution {text}"))?),
+                None => None,
+            };
+            let resolved_ms = decision.resolved_ms.map(i64::try_from).transpose().context("resolved_ms out of i64 range")?;
+            transaction
+                .execute(
+                    "INSERT INTO hitl_decisions (decision_id, run_id, step_id, kind, state, prompt, created_ms, resolved_ms, resolution, note, model, edit_definition, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    params![
+                        decision.decision_id,
+                        decision.run_id,
+                        decision.step_id,
+                        kind.as_str(),
+                        state.as_str(),
+                        decision.prompt,
+                        i64::try_from(decision.created_ms).context("created_ms out of i64 range")?,
+                        resolved_ms,
+                        resolution.map(Resolution::as_str),
+                        decision.note,
+                        decision.model,
+                        decision.edit_definition,
+                        decision.role,
+                    ],
+                )
+                .with_context(|| format!("restore decision {}", decision.decision_id))?;
+        }
+        for exchange in &snapshot.exchanges {
+            let author = ExchangeAuthor::parse(&exchange.author).with_context(|| format!("unknown exchange author {}", exchange.author))?;
+            transaction
+                .execute(
+                    "INSERT INTO hitl_exchanges (decision_id, seq, author, text, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        exchange.decision_id,
+                        i64::from(exchange.seq),
+                        author.as_str(),
+                        exchange.text,
+                        i64::try_from(exchange.created_ms).context("exchange created_ms out of i64 range")?,
+                    ],
+                )
+                .with_context(|| format!("restore exchange for decision {}", exchange.decision_id))?;
+        }
+        for mark in &snapshot.high_water {
+            transaction
+                .execute(
+                    "INSERT INTO high_water (scope, metric, value, ts_ms) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        mark.scope,
+                        mark.metric,
+                        mark.value,
+                        i64::try_from(mark.ts_ms).context("ts_ms out of i64 range")?,
+                    ],
+                )
+                .with_context(|| format!("restore high-water mark {} {}", mark.scope, mark.metric))?;
+        }
+        for (scope, metric, bucket_ms, avg, max, samples) in &snapshot.rollups {
+            transaction
+                .execute(
+                    "INSERT INTO rollups (bucket_ms, scope, metric, avg, max, samples) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        i64::try_from(*bucket_ms).context("bucket_ms out of i64 range")?,
+                        scope,
+                        metric,
+                        avg,
+                        max,
+                        i64::try_from(*samples).context("samples out of i64 range")?,
+                    ],
+                )
+                .with_context(|| format!("restore rollup {scope} {metric}"))?;
+        }
+        for (node_id, up_to) in &snapshot.telemetry_durable {
+            transaction
+                .execute(
+                    "INSERT INTO telemetry_durable (node_id, up_to) VALUES (?1, ?2)",
+                    params![node_id, i64::try_from(*up_to).context("up_to out of i64 range")?],
+                )
+                .with_context(|| format!("restore telemetry watermark for {node_id}"))?;
+        }
+        transaction.commit().context("commit snapshot restore")?;
+        Ok(())
+    }
 }
 
 fn read_mapping(conn: &Connection, role: &str) -> Result<Vec<RoleMappingEntry>> {
@@ -881,4 +1131,211 @@ fn append_exchange(conn: &Connection, decision_id: &str, author: ExchangeAuthor,
     )
     .with_context(|| format!("append exchange to {decision_id}"))?;
     Ok(())
+}
+
+fn snapshot_registry(conn: &Connection) -> Result<Vec<RosterEntry>> {
+    let mut stmt = conn
+        .prepare("SELECT node_id, public_key, name, tags FROM registry ORDER BY node_id")
+        .context("prepare registry snapshot scan")?;
+    let rows = stmt
+        .query_map([], |row| {
+            let tags_json: String = row.get(3)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            Ok(RosterEntry {
+                node_id: row.get(0)?,
+                public_key: row.get(1)?,
+                name: row.get(2)?,
+                tags,
+            })
+        })
+        .context("scan registry for snapshot")?;
+    let mut entries = Vec::new();
+    for entry in rows {
+        entries.push(entry.context("read registry entry")?);
+    }
+    Ok(entries)
+}
+
+fn snapshot_tiers(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn
+        .prepare("SELECT tier FROM lab_tiers ORDER BY rowid")
+        .context("prepare tier snapshot scan")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0)).context("scan tiers for snapshot")?;
+    let mut tiers = Vec::new();
+    for tier in rows {
+        tiers.push(tier.context("read tier")?);
+    }
+    Ok(tiers)
+}
+
+fn snapshot_role_mappings(conn: &Connection) -> Result<Vec<(String, Vec<SnapshotMapping>)>> {
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT role FROM lab_role_mappings ORDER BY role")
+        .context("prepare mapping role snapshot scan")?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0)).context("scan mapping roles")?;
+    let mut roles = Vec::new();
+    for role in rows {
+        roles.push(role.context("read mapping role")?);
+    }
+    let mut mappings = Vec::with_capacity(roles.len());
+    for role in roles {
+        let entries = read_mapping(conn, &role)?
+            .into_iter()
+            .map(|entry| SnapshotMapping {
+                model: entry.model,
+                footprint_bytes: entry.footprint_bytes,
+            })
+            .collect();
+        mappings.push((role, entries));
+    }
+    Ok(mappings)
+}
+
+fn snapshot_role_migrations(conn: &Connection) -> Result<Vec<(String, String)>> {
+    let mut stmt = conn
+        .prepare("SELECT old_role, new_role FROM lab_role_migrations ORDER BY old_role")
+        .context("prepare migration snapshot scan")?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+        .context("scan migrations for snapshot")?;
+    let mut migrations = Vec::new();
+    for row in rows {
+        migrations.push(row.context("read migration row")?);
+    }
+    Ok(migrations)
+}
+
+fn snapshot_runs(conn: &Connection) -> Result<Vec<SnapshotRun>> {
+    let mut stmt = conn
+        .prepare("SELECT run_id, definition_json, state, created_ms, updated_ms FROM runs ORDER BY created_ms, rowid")
+        .context("prepare run snapshot scan")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })
+        .context("scan runs for snapshot")?;
+    let mut runs = Vec::new();
+    for row in rows {
+        let (run_id, definition_json, state, created_ms, updated_ms) = row.context("read run row")?;
+        let steps = read_steps(conn, &run_id)?;
+        let budgets = read_budgets(conn, &run_id)?;
+        runs.push(SnapshotRun {
+            run_id,
+            definition_json,
+            state,
+            created_ms: u64::try_from(created_ms).context("created_ms out of u64 range")?,
+            updated_ms: u64::try_from(updated_ms).context("updated_ms out of u64 range")?,
+            steps,
+            budgets,
+        });
+    }
+    Ok(runs)
+}
+
+fn snapshot_decisions(conn: &Connection) -> Result<Vec<SnapshotDecision>> {
+    let mut stmt = conn
+        .prepare(&format!("{DECISION_COLS} ORDER BY created_ms, rowid"))
+        .context("prepare decision snapshot scan")?;
+    let rows = stmt.query_map([], read_decision_row).context("scan decisions for snapshot")?;
+    let mut decisions = Vec::new();
+    for row in rows {
+        let decision = build_decision(row.context("read decision row")?)?;
+        decisions.push(SnapshotDecision {
+            decision_id: decision.decision_id,
+            run_id: decision.run_id,
+            step_id: decision.step_id,
+            kind: decision.kind.as_str().to_owned(),
+            state: decision.state.as_str().to_owned(),
+            prompt: decision.prompt,
+            created_ms: decision.created_ms,
+            resolved_ms: decision.resolved_ms,
+            resolution: decision.resolution.map(|resolution| resolution.as_str().to_owned()),
+            note: decision.note,
+            model: decision.model,
+            role: decision.role,
+            edit_definition: decision.edit_definition,
+        });
+    }
+    Ok(decisions)
+}
+
+fn snapshot_exchanges(conn: &Connection) -> Result<Vec<SnapshotExchange>> {
+    let mut stmt = conn
+        .prepare("SELECT decision_id, seq, author, text, created_ms FROM hitl_exchanges ORDER BY decision_id, seq")
+        .context("prepare exchange snapshot scan")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+            ))
+        })
+        .context("scan exchanges for snapshot")?;
+    let mut exchanges = Vec::new();
+    for row in rows {
+        let (decision_id, seq, author, text, created_ms) = row.context("read exchange row")?;
+        exchanges.push(SnapshotExchange {
+            decision_id,
+            seq: u32::try_from(seq).context("exchange seq out of u32 range")?,
+            author,
+            text,
+            created_ms: u64::try_from(created_ms).context("exchange created_ms out of u64 range")?,
+        });
+    }
+    Ok(exchanges)
+}
+
+fn snapshot_rollups(conn: &Connection) -> Result<Vec<RollupSnapshotRow>> {
+    let mut stmt = conn
+        .prepare("SELECT bucket_ms, scope, metric, avg, max, samples FROM rollups ORDER BY bucket_ms, scope, metric")
+        .context("prepare rollup snapshot scan")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, i64>(5)?,
+            ))
+        })
+        .context("scan rollups for snapshot")?;
+    let mut rollups = Vec::new();
+    for row in rows {
+        let (bucket_ms, scope, metric, avg, max, samples) = row.context("read rollup row")?;
+        rollups.push((
+            scope,
+            metric,
+            u64::try_from(bucket_ms).context("bucket_ms out of u64 range")?,
+            avg,
+            max,
+            u64::try_from(samples).context("samples out of u64 range")?,
+        ));
+    }
+    Ok(rollups)
+}
+
+fn snapshot_telemetry_durable(conn: &Connection) -> Result<Vec<(String, u64)>> {
+    let mut stmt = conn
+        .prepare("SELECT node_id, up_to FROM telemetry_durable ORDER BY node_id")
+        .context("prepare telemetry watermark snapshot scan")?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+        .context("scan telemetry watermarks for snapshot")?;
+    let mut watermarks = Vec::new();
+    for row in rows {
+        let (node_id, up_to) = row.context("read telemetry watermark row")?;
+        watermarks.push((node_id, u64::try_from(up_to).context("up_to out of u64 range")?));
+    }
+    Ok(watermarks)
 }

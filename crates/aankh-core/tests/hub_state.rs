@@ -13,6 +13,12 @@ use aankh_core::hub_state::db_path;
 use aankh_core::identity::NodeKey;
 use aankh_core::probes::OsSnapshot;
 use aankh_core::roster::RosterStore;
+use aankh_core::run::DecisionKind;
+use aankh_core::run::ExchangeAuthor;
+use aankh_core::run::RunState;
+use aankh_core::run::StepOrigin;
+use aankh_core::run::StepRecord;
+use aankh_core::run::StepState;
 use aankh_core::telemetry::RAW_RETENTION_MS;
 use aankh_core::telemetry::ROLLUP_RETENTION_MS;
 use aankh_core::telemetry::SamplePayload;
@@ -98,9 +104,11 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
     };
     let (dispatch_tx, dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
     let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let _dispatch_tx = dispatch_tx;
-        let _ = hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx).await;
+        let _shutdown_tx = shutdown_tx;
+        let _ = hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx, shutdown_rx).await;
     });
     Ok(format!("ws://127.0.0.1:{port}"))
 }
@@ -266,5 +274,58 @@ fn lab_config_crud_round_trips() -> Result<()> {
     drop(hub_state);
     let reopened = open_hub_state(&root)?;
     ensure!(reopened.tiers()? == vec!["orchestrator".to_owned()], "tier set did not persist across reopen");
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_restore_round_trips_hub_state() -> Result<()> {
+    let source_root = scratch_dir("snapshot-src")?;
+    let target_root = scratch_dir("snapshot-dst")?;
+    let source = open_hub_state(&source_root)?;
+    let target = open_hub_state(&target_root)?;
+    let key = NodeKey::generate();
+    let peer = entry(&key, "peer");
+    source.record_admission(&peer).context("record admission")?;
+    source.add_tier("orchestrator").context("add tier")?;
+    source
+        .set_role_mapping(
+            "orchestrator",
+            &[RoleMappingEntry {
+                model: "qwen3:32b".to_owned(),
+                footprint_bytes: Some(64 << 30),
+            }],
+        )
+        .context("set role mapping")?;
+    source.add_role_migration("ghost", "orchestrator").context("add role migration")?;
+    source.insert_run("run-1", "{\"steps\":[]}", RunState::Running).context("insert run")?;
+    let mut step = StepRecord::new("step-1", StepOrigin::Authored);
+    step.state = StepState::Completed;
+    step.output = Some("done".to_owned());
+    source.insert_step("run-1", &step).context("insert step")?;
+    source.save_budgets("run-1", &[(0, 3)]).context("save budgets")?;
+    let decision_id = source
+        .open_decision("run-1", Some("step-1"), DecisionKind::Gate, "approve?")
+        .context("open decision")?;
+    source
+        .add_exchange(&decision_id, ExchangeAuthor::Operator, "look again")
+        .context("add exchange")?;
+    source
+        .record_telemetry_batch("peer", &[(BASE_MS, sample_payload(BASE_MS, 42.0))])
+        .context("record telemetry")?;
+    source.maintain_telemetry(BASE_MS + 120_000).context("maintain telemetry")?;
+    let snapshot = source.snapshot().context("snapshot source")?;
+    ensure!(!snapshot.registry.is_empty(), "snapshot registry empty");
+    ensure!(!snapshot.tiers.is_empty(), "snapshot tiers empty");
+    ensure!(!snapshot.role_mappings.is_empty(), "snapshot role mappings empty");
+    ensure!(!snapshot.role_migrations.is_empty(), "snapshot role migrations empty");
+    ensure!(!snapshot.runs.is_empty(), "snapshot runs empty");
+    ensure!(!snapshot.runs[0].steps.is_empty(), "snapshot run steps empty");
+    ensure!(!snapshot.decisions.is_empty(), "snapshot decisions empty");
+    ensure!(!snapshot.exchanges.is_empty(), "snapshot exchanges empty");
+    ensure!(!snapshot.rollups.is_empty(), "snapshot rollups empty");
+    ensure!(!snapshot.telemetry_durable.is_empty(), "snapshot durable watermarks empty");
+    target.restore(&snapshot).context("restore target")?;
+    let restored = target.snapshot().context("snapshot target")?;
+    ensure!(restored == snapshot, "snapshot round trip mismatch");
     Ok(())
 }
