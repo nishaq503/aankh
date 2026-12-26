@@ -170,6 +170,8 @@ pub struct StepResult {
     pub port: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<String>,
     #[serde(default)]
     pub outbox_id: u64,
 }

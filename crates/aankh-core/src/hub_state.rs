@@ -10,9 +10,16 @@ use anyhow::Result;
 use anyhow::ensure;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
+use rusqlite::Row;
 use rusqlite::params;
 
+use crate::run::DecisionKind;
+use crate::run::DecisionState;
+use crate::run::ExchangeAuthor;
+use crate::run::HitlDecision;
+use crate::run::HitlExchange;
 use crate::run::LoadedRun;
+use crate::run::Resolution;
 use crate::run::RunRecord;
 use crate::run::RunState;
 use crate::run::StepOrigin;
@@ -75,7 +82,32 @@ CREATE TABLE IF NOT EXISTS run_loop_budgets (
     remaining INTEGER NOT NULL,
     PRIMARY KEY (run_id, edge_index)
 );
+CREATE TABLE IF NOT EXISTS hitl_decisions (
+    decision_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    step_id TEXT,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    resolved_ms INTEGER,
+    resolution TEXT,
+    note TEXT,
+    model TEXT,
+    edit_definition TEXT
+);
+CREATE TABLE IF NOT EXISTS hitl_exchanges (
+    decision_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    author TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    PRIMARY KEY (decision_id, seq)
+);
 ";
+
+const DECISION_COLS: &str =
+    "SELECT decision_id, run_id, step_id, kind, state, prompt, created_ms, resolved_ms, resolution, note, model, edit_definition FROM hitl_decisions";
 
 fn lock(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
     conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -92,6 +124,14 @@ fn now_ms() -> u64 {
 pub struct RoleMappingEntry {
     pub model: String,
     pub footprint_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionResolution {
+    pub resolution: Resolution,
+    pub note: Option<String>,
+    pub model: Option<String>,
+    pub edit_definition: Option<String>,
 }
 
 #[derive(Debug)]
@@ -421,6 +461,141 @@ impl HubState {
         }
         Ok(())
     }
+
+    pub fn open_decision(&self, run_id: &str, step_id: Option<&str>, kind: DecisionKind, prompt: &str) -> Result<String> {
+        let decision_id = crate::run::new_decision_id();
+        let conn = lock(&self.conn);
+        let now = i64::try_from(now_ms()).context("now out of i64 range")?;
+        conn.execute(
+            "INSERT INTO hitl_decisions (decision_id, run_id, step_id, kind, state, prompt, created_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![decision_id, run_id, step_id, kind.as_str(), DecisionState::Open.as_str(), prompt, now],
+        )
+        .with_context(|| format!("open decision for run {run_id}"))?;
+        Ok(decision_id)
+    }
+
+    pub fn decision(&self, decision_id: &str) -> Result<Option<HitlDecision>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare(&format!("{DECISION_COLS} WHERE decision_id = ?1"))
+            .with_context(|| format!("prepare decision load for {decision_id}"))?;
+        let mut rows = stmt.query_map(params![decision_id], read_decision_row).context("scan decision")?;
+        match rows.next() {
+            Some(row) => Ok(Some(build_decision(row.with_context(|| format!("read decision row {decision_id}"))?)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn open_decisions(&self, run_id: &str) -> Result<Vec<HitlDecision>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare(&format!("{DECISION_COLS} WHERE run_id = ?1 AND state = 'open' ORDER BY created_ms"))
+            .with_context(|| format!("prepare open decision scan for {run_id}"))?;
+        let rows = stmt.query_map(params![run_id], read_decision_row).context("scan open decisions")?;
+        let mut decisions = Vec::new();
+        for row in rows {
+            decisions.push(build_decision(row.with_context(|| format!("read decision row for {run_id}"))?)?);
+        }
+        Ok(decisions)
+    }
+
+    pub fn all_open_decisions(&self) -> Result<Vec<HitlDecision>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare(&format!("{DECISION_COLS} WHERE state = 'open' ORDER BY created_ms"))
+            .context("prepare open decision scan")?;
+        let rows = stmt.query_map([], read_decision_row).context("scan open decisions")?;
+        let mut decisions = Vec::new();
+        for row in rows {
+            decisions.push(build_decision(row.with_context(|| "read open decision row")?)?);
+        }
+        Ok(decisions)
+    }
+
+    pub fn resolve_decision(&self, decision_id: &str, resolution: &DecisionResolution) -> Result<bool> {
+        let mut conn = lock(&self.conn);
+        let note = resolution.note.as_deref().map(str::trim).filter(|note| !note.is_empty());
+        let now = i64::try_from(now_ms()).context("now out of i64 range")?;
+        let transaction = conn.transaction().context("begin decision resolve")?;
+        let updated = transaction
+            .execute(
+                "UPDATE hitl_decisions SET state = 'resolved', resolved_ms = ?2, resolution = ?3, note = ?4, model = ?5, edit_definition = ?6 WHERE decision_id = ?1 AND state = 'open'",
+                params![decision_id, now, resolution.resolution.as_str(), note, resolution.model, resolution.edit_definition],
+            )
+            .with_context(|| format!("resolve decision {decision_id}"))?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        if let Some(note) = note {
+            append_exchange(&transaction, decision_id, ExchangeAuthor::Operator, note)?;
+        }
+        transaction.commit().context("commit decision resolve")?;
+        Ok(true)
+    }
+
+    pub fn mark_applied(&self, decision_id: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute("UPDATE hitl_decisions SET state = 'applied' WHERE decision_id = ?1", params![decision_id])
+            .with_context(|| format!("mark decision {decision_id} applied"))?;
+        Ok(())
+    }
+
+    pub fn close_decision(&self, decision_id: &str, resolution: Resolution) -> Result<()> {
+        let conn = lock(&self.conn);
+        let now = i64::try_from(now_ms()).context("now out of i64 range")?;
+        conn.execute(
+            "UPDATE hitl_decisions SET state = 'applied', resolved_ms = ?2, resolution = ?3 WHERE decision_id = ?1 AND state = 'open'",
+            params![decision_id, now, resolution.as_str()],
+        )
+        .with_context(|| format!("close decision {decision_id}"))?;
+        Ok(())
+    }
+
+    pub fn add_exchange(&self, decision_id: &str, author: ExchangeAuthor, text: &str) -> Result<()> {
+        let mut conn = lock(&self.conn);
+        let transaction = conn.transaction().context("begin exchange append")?;
+        append_exchange(&transaction, decision_id, author, text)?;
+        transaction.commit().context("commit exchange append")?;
+        Ok(())
+    }
+
+    pub fn exchanges(&self, decision_id: &str) -> Result<Vec<HitlExchange>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare("SELECT seq, author, text, created_ms FROM hitl_exchanges WHERE decision_id = ?1 ORDER BY seq")
+            .with_context(|| format!("prepare exchange scan for {decision_id}"))?;
+        let rows = stmt
+            .query_map(params![decision_id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?))
+            })
+            .with_context(|| format!("scan exchanges for {decision_id}"))?;
+        let mut turns = Vec::new();
+        for row in rows {
+            let (seq, author_text, text, created_ms) = row.with_context(|| format!("read exchange row for {decision_id}"))?;
+            let author = ExchangeAuthor::parse(&author_text).with_context(|| format!("unknown exchange author {author_text}"))?;
+            turns.push(HitlExchange {
+                seq: u32::try_from(seq).with_context(|| format!("exchange seq out of u32 range for {decision_id}"))?,
+                author,
+                text,
+                created_ms: u64::try_from(created_ms).with_context(|| format!("exchange created_ms out of u64 range for {decision_id}"))?,
+            });
+        }
+        Ok(turns)
+    }
+
+    pub fn update_decision_prompt(&self, decision_id: &str, prompt: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute("UPDATE hitl_decisions SET prompt = ?2 WHERE decision_id = ?1", params![decision_id, prompt])
+            .with_context(|| format!("update decision prompt for {decision_id}"))?;
+        Ok(())
+    }
+
+    pub fn delete_step(&self, run_id: &str, step_id: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute("DELETE FROM run_steps WHERE run_id = ?1 AND step_id = ?2", params![run_id, step_id])
+            .with_context(|| format!("delete step {step_id} of run {run_id}"))?;
+        Ok(())
+    }
 }
 
 fn read_mapping(conn: &Connection, role: &str) -> Result<Vec<RoleMappingEntry>> {
@@ -537,4 +712,80 @@ fn read_budgets(conn: &Connection, run_id: &str) -> Result<Vec<(usize, u32)>> {
         ));
     }
     Ok(budgets)
+}
+
+struct DecisionRow {
+    decision_id: String,
+    run_id: String,
+    step_id: Option<String>,
+    kind: String,
+    state: String,
+    prompt: String,
+    created_ms: i64,
+    resolved_ms: Option<i64>,
+    resolution: Option<String>,
+    note: Option<String>,
+    model: Option<String>,
+    edit_definition: Option<String>,
+}
+
+fn read_decision_row(row: &Row) -> rusqlite::Result<DecisionRow> {
+    Ok(DecisionRow {
+        decision_id: row.get(0)?,
+        run_id: row.get(1)?,
+        step_id: row.get(2)?,
+        kind: row.get(3)?,
+        state: row.get(4)?,
+        prompt: row.get(5)?,
+        created_ms: row.get(6)?,
+        resolved_ms: row.get(7)?,
+        resolution: row.get(8)?,
+        note: row.get(9)?,
+        model: row.get(10)?,
+        edit_definition: row.get(11)?,
+    })
+}
+
+fn build_decision(row: DecisionRow) -> Result<HitlDecision> {
+    let kind = DecisionKind::parse(&row.kind).with_context(|| format!("unknown decision kind {}", row.kind))?;
+    let state = DecisionState::parse(&row.state).with_context(|| format!("unknown decision state {}", row.state))?;
+    let resolution = match &row.resolution {
+        Some(text) => Some(Resolution::parse(text).with_context(|| format!("unknown decision resolution {text}"))?),
+        None => None,
+    };
+    let resolved_ms = match row.resolved_ms {
+        Some(value) => Some(u64::try_from(value).context("decision resolved_ms out of u64 range")?),
+        None => None,
+    };
+    Ok(HitlDecision {
+        decision_id: row.decision_id,
+        run_id: row.run_id,
+        step_id: row.step_id,
+        kind,
+        state,
+        prompt: row.prompt,
+        created_ms: u64::try_from(row.created_ms).context("decision created_ms out of u64 range")?,
+        resolved_ms,
+        resolution,
+        note: row.note,
+        model: row.model,
+        edit_definition: row.edit_definition,
+    })
+}
+
+fn append_exchange(conn: &Connection, decision_id: &str, author: ExchangeAuthor, text: &str) -> Result<()> {
+    let seq: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM hitl_exchanges WHERE decision_id = ?1",
+            params![decision_id],
+            |row| row.get(0),
+        )
+        .with_context(|| format!("next exchange seq for {decision_id}"))?;
+    let now = i64::try_from(now_ms()).context("now out of i64 range")?;
+    conn.execute(
+        "INSERT INTO hitl_exchanges (decision_id, seq, author, text, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![decision_id, seq, author.as_str(), text, now],
+    )
+    .with_context(|| format!("append exchange to {decision_id}"))?;
+    Ok(())
 }

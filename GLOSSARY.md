@@ -137,8 +137,12 @@ The disposition of a **Branch edge**'s target when its condition was never met: 
 _Avoid_: not triggered, dormant, skipped branch
 
 **HITL decision**:
-A blocking decision inside a **Run** that needs a human approval or clarification before it can proceed. In v0.1 it is resolved in the aankh desktop UI.
+A blocking decision inside a **Run** that needs a human approval or clarification before it can proceed: an authored HITL gate, a cascade recovery choice (cancel / re-run / force-proceed / edit), or a **Runtime request**. In v0.1 it is resolved in the aankh desktop UI.
 _Avoid_: approval, prompt, gate
+
+**Runtime request**:
+An unplanned question an **Agent** raises mid-**Run**. It joins the same **HITL decision** queue as an authored gate, so unplanned questions get the same surface; answering or **Reframing** it re-presents the requesting step with the exchange.
+_Avoid_: ad-hoc question, escalation
 
 **Reframing**:
 A human returning an open **HITL decision** to the requesting **Agent** with a note; the decision is re-presented in place, keeping the exchange as cockpit history.

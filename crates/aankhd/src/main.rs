@@ -1,4 +1,5 @@
 mod admin;
+mod hitl;
 mod install;
 mod lab;
 mod run;
@@ -34,6 +35,8 @@ pub enum Command {
     Lab(lab::LabOptions),
     #[command(about = "Submit and inspect workflows on the hub (run on the hub machine)")]
     Workflow(workflow::WorkflowOptions),
+    #[command(about = "List, show, resolve, and reframe HITL decisions on the hub (run on the hub machine)")]
+    Hitl(hitl::HitlOptions),
 }
 
 #[derive(Debug, Subcommand)]
@@ -54,6 +57,7 @@ fn main() -> anyhow::Result<()> {
         Command::Roster(args) => admin::roster(&args),
         Command::Lab(args) => lab::cmd(&args),
         Command::Workflow(args) => workflow::cmd(&args),
+        Command::Hitl(args) => hitl::cmd(&args),
         Command::Service {
             service: ServiceCommand::Install(args),
         } => install::cmd(&args),
