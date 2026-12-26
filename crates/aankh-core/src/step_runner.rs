@@ -1,8 +1,11 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::time::Duration;
+use std::time::Instant;
 
 use adapter::client::AdapterClient;
+use adapter::contract::ModelState;
 use tracing::warn;
 
 use crate::run::StepExecution;
@@ -10,6 +13,9 @@ use crate::run::StepFuture;
 use crate::run::StepRequest;
 use crate::run::StepRunner;
 use crate::supervisor::EngineView;
+
+const LOAD_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const LOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -21,10 +27,14 @@ pub fn engine_runner(views: Arc<Mutex<Vec<EngineView>>>) -> StepRunner {
         Box::pin(async move {
             let view = lock(&views)
                 .iter()
-                .find(|view| view.ready && view.port.is_some() && view.token.is_some())
+                .filter(|view| view.ready && view.port.is_some() && view.token.is_some())
+                .find(|view| request.engine.as_ref().is_none_or(|engine| view.name == *engine))
                 .cloned();
             let Some(view) = view else {
-                return StepExecution::failure("no ready engine to run the step");
+                return match request.engine.as_deref() {
+                    Some(engine) => StepExecution::failure(format!("engine '{engine}' is not ready")),
+                    None => StepExecution::failure("no ready engine to run the step"),
+                };
             };
             let Some(port) = view.port else {
                 return StepExecution::failure("engine view lacks a port");
@@ -36,6 +46,12 @@ pub fn engine_runner(views: Arc<Mutex<Vec<EngineView>>>) -> StepRunner {
                 Ok(client) => client,
                 Err(error) => return StepExecution::failure(format!("adapter client build failed: {error}")),
             };
+            if let Some(model) = request.model.as_deref()
+                && let Err(error) = ensure_loaded(&client, model).await
+            {
+                warn!(%error, engine = %view.name, model = %model, "model load failed");
+                return StepExecution::failure(error);
+            }
             let prompt = match &request.context {
                 Some(context) => format!("{}\n\n{context}", request.prompt),
                 None => request.prompt,
@@ -49,6 +65,32 @@ pub fn engine_runner(views: Arc<Mutex<Vec<EngineView>>>) -> StepRunner {
             }
         })
     })
+}
+
+async fn ensure_loaded(client: &AdapterClient, model: &str) -> Result<(), String> {
+    let deadline = Instant::now() + LOAD_TIMEOUT;
+    loop {
+        let models = client.models().await.map_err(|error| format!("{error:#}"))?;
+        let listed = models.iter().find(|info| info.name == model);
+        match listed {
+            Some(info) if info.state == ModelState::Loaded => return Ok(()),
+            None => return Err(format!("engine does not list model '{model}'")),
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("model '{model}' did not finish loading in time"));
+        }
+        let loading = listed.is_some_and(|info| info.state == ModelState::Loading);
+        if !loading && let Err(error) = client.load_model(model).await {
+            let refreshed = client.models().await.map_err(|error| format!("{error:#}"))?;
+            match refreshed.iter().find(|info| info.name == model) {
+                Some(info) if info.state == ModelState::Loaded => return Ok(()),
+                Some(info) if info.state == ModelState::Loading => {}
+                _ => return Err(error.to_string()),
+            }
+        }
+        tokio::time::sleep(LOAD_POLL_INTERVAL).await;
+    }
 }
 
 fn classify_output(output: String) -> StepExecution {

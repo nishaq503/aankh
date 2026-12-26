@@ -121,6 +121,7 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                         prompt: dispatch.prompt,
                         context: dispatch.context,
                         model: dispatch.model,
+                        engine: dispatch.engine,
                     };
                     let execution = runner(request).await;
                     let mut result = StepResult {

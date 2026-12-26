@@ -30,6 +30,10 @@ pub struct StepDef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_attempts: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<usize>,
@@ -104,11 +108,22 @@ impl Workflow {
             ensure!(index.insert(step.id.as_str(), step).is_none(), "duplicate step id {}", step.id);
             ensure!(!step.prompt.trim().is_empty(), "step {} prompt is empty", step.id);
             match step.kind {
-                StepKind::Inference | StepKind::Hitl => ensure!(step.cap.is_none(), "step {} is not a pool; cap does not apply", step.id),
+                StepKind::Inference => ensure!(step.cap.is_none(), "step {} is not a pool; cap does not apply", step.id),
+                StepKind::Hitl => {
+                    ensure!(step.cap.is_none(), "step {} is not a pool; cap does not apply", step.id);
+                    ensure!(step.role.is_none() && step.pin.is_none(), "gate step {} carries no role or pin", step.id);
+                }
                 StepKind::Pool => {
                     let cap = step.cap.context("pool step must author an instance cap")?;
                     ensure!(cap >= 1, "pool step {} cap must be at least 1", step.id);
                 }
+            }
+            ensure!(step.model.is_none() || step.role.is_none(), "step {} declares both a model and a role", step.id);
+            if let Some(role) = &step.role {
+                ensure!(!role.trim().is_empty(), "step {} has an empty role", step.id);
+            }
+            if let Some(pin) = &step.pin {
+                ensure!(!pin.trim().is_empty(), "step {} has an empty pin", step.id);
             }
         }
         for edge in &self.edges {
@@ -463,6 +478,93 @@ mod tests {
         )?;
         let classified = parsed.validate().context("validate")?;
         ensure!(classified.steps[0].kind == StepKind::Hitl, "assertion failed");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_model_and_role_on_one_step() -> Result<()> {
+        let parsed = workflow(
+            r#"
+            [[step]]
+            id = "alpha"
+            kind = "inference"
+            prompt = "write"
+            model = "m"
+            role = "heavy"
+            "#,
+        )?;
+        ensure!(parsed.validate().is_err(), "assertion failed");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_role_and_pin_on_gate_steps() -> Result<()> {
+        let parsed = workflow(
+            r#"
+            [[step]]
+            id = "ask"
+            kind = "hitl"
+            prompt = "confirm"
+            role = "heavy"
+            "#,
+        )?;
+        ensure!(parsed.validate().is_err(), "assertion failed");
+        let parsed = workflow(
+            r#"
+            [[step]]
+            id = "ask"
+            kind = "hitl"
+            prompt = "confirm"
+            pin = "node-a"
+            "#,
+        )?;
+        ensure!(parsed.validate().is_err(), "assertion failed");
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_blank_role_and_pin() -> Result<()> {
+        let parsed = workflow(
+            r#"
+            [[step]]
+            id = "alpha"
+            kind = "inference"
+            prompt = "write"
+            role = "  "
+            "#,
+        )?;
+        ensure!(parsed.validate().is_err(), "assertion failed");
+        let parsed = workflow(
+            r#"
+            [[step]]
+            id = "alpha"
+            kind = "inference"
+            prompt = "write"
+            pin = ""
+            "#,
+        )?;
+        ensure!(parsed.validate().is_err(), "assertion failed");
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_role_and_pin_steps() -> Result<()> {
+        let parsed = workflow(
+            r#"
+            [[step]]
+            id = "alpha"
+            kind = "inference"
+            prompt = "write"
+            role = "heavy"
+
+            [[step]]
+            id = "beta"
+            kind = "inference"
+            prompt = "write"
+            pin = "node-a"
+            "#,
+        )?;
+        parsed.validate().context("validate")?;
         Ok(())
     }
 }

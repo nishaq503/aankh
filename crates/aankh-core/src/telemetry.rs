@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -305,6 +306,40 @@ pub(crate) fn recent_samples(conn: &Connection, limit: usize) -> Result<Vec<Samp
         })
         .collect();
     Ok(rows)
+}
+
+pub(crate) fn latest_samples(conn: &Connection) -> Result<Vec<SampleRow>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT s.node_id, s.ts_ms, s.os_json, s.engines_json
+             FROM samples s
+             JOIN (SELECT node_id, MAX(ts_ms) AS ts_ms FROM samples WHERE rolled = 0 GROUP BY node_id) latest
+               ON latest.node_id = s.node_id AND latest.ts_ms = s.ts_ms
+             ORDER BY s.node_id",
+        )
+        .context("prepare latest sample scan")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .context("scan latest samples")?;
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut samples = Vec::new();
+    for row in rows {
+        let (node_id, ts_ms, os_json, engines_json) = row.context("read latest sample row")?;
+        if !seen.insert(node_id.clone()) {
+            continue;
+        }
+        let snapshot: OsSnapshot = serde_json::from_str(&os_json).context("parse latest os snapshot")?;
+        let engines: Vec<EngineRecord> = serde_json::from_str(&engines_json).context("parse latest engine records")?;
+        samples.push((node_id, u64::try_from(ts_ms).context("latest sample ts out of u64 range")?, snapshot, engines));
+    }
+    Ok(samples)
 }
 
 fn fold_bucket(conn: &Connection, bucket: i64, bucket_width: i64, metrics: &[(String, String, f64)]) -> Result<()> {

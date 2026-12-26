@@ -60,6 +60,8 @@ pub struct ResolveOptions {
     #[arg(long)]
     pub model: Option<String>,
     #[arg(long)]
+    pub role: Option<String>,
+    #[arg(long)]
     pub definition: Option<PathBuf>,
     #[arg(long, default_value = "/var/lib/aankh")]
     pub data_dir: PathBuf,
@@ -144,6 +146,8 @@ fn resolve(opts: &ResolveOptions) -> Result<()> {
         opts.choice
     );
     ensure!(opts.model.is_none() || resolution == Resolution::Rerun, "--model applies only to re-run");
+    ensure!(opts.role.is_none() || resolution == Resolution::Rerun, "--role applies only to re-run");
+    ensure!(opts.role.is_none() || opts.model.is_none(), "--role and --model cannot combine");
     ensure!(resolution != Resolution::Edit || opts.definition.is_some(), "edit requires --definition");
     ensure!(
         resolution != Resolution::Answer || opts.note.as_deref().is_some_and(|note| !note.trim().is_empty()),
@@ -162,6 +166,7 @@ fn resolve(opts: &ResolveOptions) -> Result<()> {
         resolution,
         note: opts.note.clone(),
         model: opts.model.clone(),
+        role: opts.role.clone(),
         edit_definition,
     };
     let applied = state.resolve_decision(&opts.decision_id, &resolution).context("resolve decision")?;

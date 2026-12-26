@@ -2,6 +2,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use adapter::contract::EngineRecord;
+use adapter::contract::HealthRecord;
+use adapter::contract::ModelInfo;
+use adapter::contract::ModelState;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
@@ -10,7 +14,9 @@ use tokio::task::JoinHandle;
 
 use aankh_core::hub_state::DecisionResolution;
 use aankh_core::hub_state::HubState;
+use aankh_core::hub_state::RoleMappingEntry;
 use aankh_core::hub_state::db_path;
+use aankh_core::probes::OsSnapshot;
 use aankh_core::run::DecisionKind;
 use aankh_core::run::DecisionState;
 use aankh_core::run::ExchangeAuthor;
@@ -21,6 +27,7 @@ use aankh_core::run::RunEngineConfig;
 use aankh_core::run::RunState;
 use aankh_core::run::StepRecord;
 use aankh_core::run::StepState;
+use aankh_core::telemetry::SamplePayload;
 use aankh_core::wire::hub::HubEvent;
 use aankh_core::workflow::EdgeDef;
 use aankh_core::workflow::StepDef;
@@ -58,10 +65,60 @@ fn send(event_tx: &mpsc::UnboundedSender<HubEvent>, result: StepResult) -> Resul
     event_tx.send(HubEvent::StepResult(result)).context("send step result")
 }
 
+fn fake_engine(name: &str, health: HealthRecord, models: Vec<ModelInfo>) -> EngineRecord {
+    EngineRecord {
+        engine: name.to_owned(),
+        profile: "basalt".to_owned(),
+        captured_at_ms: 0,
+        health,
+        requests_running: Some(0),
+        requests_waiting: None,
+        kv: None,
+        decode_tok_per_sec: None,
+        prompt_tok_per_sec: None,
+        models,
+    }
+}
+
+fn seed_telemetry(hub_state: &HubState, node_id: &str, seq: u64, engines: Vec<EngineRecord>) -> Result<()> {
+    let os = OsSnapshot {
+        taken_at_ms: seq,
+        cpu_pct: Some(10.0),
+        mem_total_bytes: Some(64 * 1024 * 1024 * 1024),
+        mem_used_bytes: Some(8 * 1024 * 1024 * 1024),
+        swap_total_bytes: None,
+        swap_used_bytes: None,
+        gpus: vec![],
+    };
+    hub_state
+        .record_telemetry_batch(node_id, &[(seq, SamplePayload { taken_at_ms: seq, os, engines })])
+        .context("seed telemetry")?;
+    Ok(())
+}
+
 impl Harness {
     fn new(name: &str) -> Result<Self> {
         let root = scratch_dir(name).context("create scratch dir")?;
         let hub_state = Arc::new(HubState::open(&db_path(&root)).context("open hub state db")?);
+        seed_telemetry(
+            &hub_state,
+            NODE,
+            1,
+            vec![fake_engine(
+                "fake-engine",
+                HealthRecord::ready(),
+                vec![
+                    ModelInfo {
+                        name: "authored-model".to_owned(),
+                        state: ModelState::NotLoaded,
+                    },
+                    ModelInfo {
+                        name: "pinned-model".to_owned(),
+                        state: ModelState::NotLoaded,
+                    },
+                ],
+            )],
+        )?;
         let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
         Ok(Self {
             hub_state,
@@ -216,6 +273,8 @@ fn step_def(id: &str, prompt: &str) -> StepDef {
         kind: StepKind::Inference,
         prompt: prompt.to_owned(),
         model: None,
+        role: None,
+        pin: None,
         max_attempts: None,
         cap: None,
     }
@@ -227,6 +286,8 @@ fn gate_def(id: &str, prompt: &str) -> StepDef {
         kind: StepKind::Hitl,
         prompt: prompt.to_owned(),
         model: None,
+        role: None,
+        pin: None,
         max_attempts: None,
         cap: None,
     }
@@ -271,6 +332,7 @@ async fn cascade_pauses_for_recovery_and_rerun_resumes() -> Result<()> {
             resolution: Resolution::Rerun,
             note: None,
             model: None,
+            role: None,
             edit_definition: None,
         },
     )?;
@@ -319,6 +381,7 @@ async fn recovery_cancel_terminates_run() -> Result<()> {
             resolution: Resolution::Cancel,
             note: None,
             model: None,
+            role: None,
             edit_definition: None,
         },
     )?;
@@ -353,6 +416,7 @@ async fn recovery_force_proceed_runs_skipped_steps_with_missing_input() -> Resul
             resolution: Resolution::ForceProceed,
             note: None,
             model: None,
+            role: None,
             edit_definition: None,
         },
     )?;
@@ -396,6 +460,7 @@ async fn recovery_edit_resumes_with_replacement_definition() -> Result<()> {
             resolution: Resolution::Edit,
             note: None,
             model: None,
+            role: None,
             edit_definition: Some(edited.to_owned()),
         },
     )?;
@@ -446,6 +511,7 @@ async fn rerun_model_override_applies_to_first_iteration_only() -> Result<()> {
             resolution: Resolution::Rerun,
             note: None,
             model: Some("pinned-model".to_owned()),
+            role: None,
             edit_definition: None,
         },
     )?;
@@ -472,6 +538,99 @@ async fn rerun_model_override_applies_to_first_iteration_only() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn rerun_role_override_swaps_model_for_first_iteration_only() -> Result<()> {
+    let mut harness = Harness::new("role-swap")?;
+    seed_telemetry(
+        &harness.hub_state,
+        NODE,
+        2,
+        vec![fake_engine(
+            "fake-engine",
+            HealthRecord::ready(),
+            vec![
+                ModelInfo {
+                    name: "m-a".to_owned(),
+                    state: ModelState::NotLoaded,
+                },
+                ModelInfo {
+                    name: "m-b".to_owned(),
+                    state: ModelState::NotLoaded,
+                },
+            ],
+        )],
+    )?;
+    harness.hub_state.add_tier("heavy")?;
+    harness.hub_state.set_role_mapping(
+        "heavy",
+        &[RoleMappingEntry {
+            model: "m-a".to_owned(),
+            footprint_bytes: None,
+        }],
+    )?;
+    harness.hub_state.add_tier("light")?;
+    harness.hub_state.set_role_mapping(
+        "light",
+        &[RoleMappingEntry {
+            model: "m-b".to_owned(),
+            footprint_bytes: None,
+        }],
+    )?;
+    let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
+    let mut polish = step_def("polish", "polish");
+    polish.role = Some("heavy".to_owned());
+    polish.max_attempts = Some(1);
+    let workflow = Workflow {
+        steps: vec![polish, step_def("ship", "ship")],
+        edges: vec![
+            dep("polish", "ship"),
+            EdgeDef {
+                from: "polish".to_owned(),
+                to: "polish".to_owned(),
+                port: Some("again".to_owned()),
+                hardness: None,
+                minimum: None,
+                budget: Some(2),
+            },
+        ],
+    };
+    let run_id = engine.submit(&workflow).context("submit")?;
+    connect(&event_tx)?;
+    let first = harness.next_dispatch().await?;
+    ensure!(first.model.as_deref() == Some("m-a"), "first dispatch model was {:?}", first.model);
+    send(&event_tx, crash(&first, "hard down"))?;
+    harness.wait_run_state(&run_id, RunState::AwaitingDecision).await?;
+    let decision = wait_decision(&harness, &run_id, DecisionKind::Recovery).await?;
+
+    let resolved = resolve(
+        &harness,
+        &decision.decision_id,
+        &DecisionResolution {
+            resolution: Resolution::Rerun,
+            note: None,
+            model: None,
+            role: Some("light".to_owned()),
+            edit_definition: None,
+        },
+    )?;
+    ensure!(resolved, "recovery decision was not open");
+    let retried = harness.next_dispatch().await?;
+    ensure!(retried.step_id == "polish", "rerun dispatched {}", retried.step_id);
+    ensure!(retried.model.as_deref() == Some("m-b"), "rerun dispatch model was {:?}", retried.model);
+    send(&event_tx, port(&retried, "again", "iterate"))?;
+
+    let second = harness.next_dispatch().await?;
+    ensure!(second.step_id == "polish", "loopback dispatched {}", second.step_id);
+    ensure!(second.model.as_deref() == Some("m-a"), "second iteration model was {:?}", second.model);
+    send(&event_tx, ok(&second, "clean"))?;
+
+    let ship = harness.next_dispatch().await?;
+    ensure!(ship.step_id == "ship", "ship dispatch was {}", ship.step_id);
+    ensure!(ship.model.is_none(), "ship inherited the override");
+    send(&event_tx, ok(&ship, "done"))?;
+    harness.wait_run_state(&run_id, RunState::Completed).await?;
+    Ok(())
+}
 #[tokio::test]
 async fn hitl_gate_step_blocks_then_approve_completes() -> Result<()> {
     let mut harness = Harness::new("gate-approve")?;
@@ -500,6 +659,7 @@ async fn hitl_gate_step_blocks_then_approve_completes() -> Result<()> {
             resolution: Resolution::Approve,
             note: Some("ship it".to_owned()),
             model: None,
+            role: None,
             edit_definition: None,
         },
     )?;
@@ -539,6 +699,7 @@ async fn hitl_gate_reject_cascades_to_recovery() -> Result<()> {
             resolution: Resolution::Reject,
             note: None,
             model: None,
+            role: None,
             edit_definition: None,
         },
     )?;
@@ -558,6 +719,7 @@ async fn hitl_gate_reject_cascades_to_recovery() -> Result<()> {
             resolution: Resolution::Rerun,
             note: None,
             model: None,
+            role: None,
             edit_definition: None,
         },
     )?;
@@ -571,6 +733,7 @@ async fn hitl_gate_reject_cascades_to_recovery() -> Result<()> {
             resolution: Resolution::Approve,
             note: None,
             model: None,
+            role: None,
             edit_definition: None,
         },
     )?;
@@ -613,6 +776,7 @@ async fn runtime_request_joins_queue_and_answer_continues() -> Result<()> {
             resolution: Resolution::Answer,
             note: Some("use small".to_owned()),
             model: None,
+            role: None,
             edit_definition: None,
         },
     )?;
@@ -680,6 +844,7 @@ async fn reframe_re_presents_with_note_and_history() -> Result<()> {
             resolution: Resolution::Answer,
             note: Some("variant B".to_owned()),
             model: None,
+            role: None,
             edit_definition: None,
         },
     )?;
@@ -725,6 +890,7 @@ async fn restart_preserves_open_decisions() -> Result<()> {
             resolution: Resolution::Approve,
             note: None,
             model: None,
+            role: None,
             edit_definition: None,
         },
     )?;

@@ -28,6 +28,10 @@ pub enum LabCommand {
     RemoveTier(TierOptions),
     #[command(about = "Replace the ordered model list for a role; each model is `name` or `name=footprint_bytes`")]
     SetMapping(SetMappingOptions),
+    #[command(about = "Add an old-to-new role migration applied whenever a role is resolved")]
+    Migrate(MigrateOptions),
+    #[command(about = "Remove a role migration")]
+    Unmigrate(UnmigrateOptions),
 }
 
 #[derive(Debug, Args)]
@@ -47,6 +51,24 @@ pub struct TierOptions {
 pub struct SetMappingOptions {
     pub role: String,
     pub models: Vec<String>,
+    #[arg(long, default_value = "/var/lib/aankh")]
+    pub data_dir: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct MigrateOptions {
+    #[arg(long)]
+    pub from: String,
+    #[arg(long)]
+    pub to: String,
+    #[arg(long, default_value = "/var/lib/aankh")]
+    pub data_dir: PathBuf,
+}
+
+#[derive(Debug, Args)]
+pub struct UnmigrateOptions {
+    #[arg(long)]
+    pub from: String,
     #[arg(long, default_value = "/var/lib/aankh")]
     pub data_dir: PathBuf,
 }
@@ -76,13 +98,31 @@ pub fn cmd(options: &LabOptions) -> Result<()> {
             info!(role = %opts.role, models = entries.len(), "lab role mapping set");
             Ok(())
         }
+        LabCommand::Migrate(opts) => {
+            let state = open(&opts.data_dir)?;
+            state
+                .add_role_migration(&opts.from, &opts.to)
+                .with_context(|| format!("add role migration {} -> {}", opts.from, opts.to))?;
+            info!(from = %opts.from, to = %opts.to, "lab role migration added");
+            Ok(())
+        }
+        LabCommand::Unmigrate(opts) => {
+            let state = open(&opts.data_dir)?;
+            let removed = state
+                .remove_role_migration(&opts.from)
+                .with_context(|| format!("remove role migration {}", opts.from))?;
+            ensure!(removed, "no such role migration: {}", opts.from);
+            info!(from = %opts.from, "lab role migration removed");
+            Ok(())
+        }
     }
 }
 
 fn show(opts: &ShowOptions) -> Result<()> {
     let state = open(&opts.data_dir)?;
     let tiers = state.tiers().context("read tiers")?;
-    if tiers.is_empty() {
+    let migrations = state.role_migrations().context("read role migrations")?;
+    if tiers.is_empty() && migrations.is_empty() {
         info!(path = %db_path(&opts.data_dir).display(), "lab config is empty");
         return Ok(());
     }
@@ -93,6 +133,9 @@ fn show(opts: &ShowOptions) -> Result<()> {
         for entry in &entries {
             info!(role = %role, model = %entry.model, footprint_bytes = ?entry.footprint_bytes, "lab role mapping");
         }
+    }
+    for (from, to) in &migrations {
+        info!(from = %from, to = %to, "lab role migration");
     }
     Ok(())
 }
