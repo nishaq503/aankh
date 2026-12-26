@@ -7,18 +7,23 @@ use std::time::UNIX_EPOCH;
 use anyhow::Context;
 use anyhow::Result;
 use clap::Args;
+use tokio::sync::mpsc;
 use tokio::time::Interval;
 use tokio::time::MissedTickBehavior;
 use tracing::info;
 
 use aankh_core::config;
 use aankh_core::identity::NodeKey;
+use aankh_core::outbox::Outbox;
 use aankh_core::roster::RosterStore;
 use aankh_core::secrets;
 use aankh_core::supervisor::Supervisor;
+use aankh_core::telemetry;
 use aankh_core::telemetry::Store;
 use aankh_core::wire;
 use aankh_protocol::RosterEntry;
+
+const OUTBOX_QUEUE: usize = 8;
 
 #[derive(Debug, Args)]
 pub struct Options {
@@ -39,7 +44,9 @@ pub async fn cmd(args: &Options) -> Result<()> {
 
     std::fs::create_dir_all(&args.data_dir).with_context(|| format!("create data dir {}", args.data_dir.display()))?;
     let db_path = args.data_dir.join("telemetry.sqlite");
-    let store = Store::open(&db_path).with_context(|| format!("open telemetry db {}", db_path.display()))?;
+    let store = Arc::new(Store::open(&db_path, &node_key.node_id()).with_context(|| format!("open telemetry db {}", db_path.display()))?);
+    let outbox_path = args.data_dir.join("outbox.sqlite");
+    let outbox = Arc::new(Outbox::open(&outbox_path, (&config.node.outbox).into()).with_context(|| format!("open outbox db {}", outbox_path.display()))?);
 
     let mut supervisor = Supervisor::new(&config, &env_secrets, config.node.adapter_bin.as_deref());
     info!(
@@ -72,8 +79,9 @@ pub async fn cmd(args: &Options) -> Result<()> {
         };
         let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("bind hub wire {bind}"))?;
         info!(bind = %bind, "hub wire capability enabled");
+        let hub_store = Arc::clone(&store);
         wire_tasks.push(tokio::spawn(async move {
-            if let Err(error) = wire::hub::serve_with_listener(listener, roster, identity).await {
+            if let Err(error) = wire::hub::serve_with_listener(listener, roster, identity, hub_store).await {
                 tracing::error!(%error, "hub wire server stopped");
             }
         }));
@@ -86,8 +94,17 @@ pub async fn cmd(args: &Options) -> Result<()> {
             name: config.node.name.clone(),
             tags: config.node.tags.clone(),
         };
+        let (outgoing_tx, outgoing_rx) = mpsc::channel(OUTBOX_QUEUE);
         info!(hub = %hub_address, "node backbone enabled");
-        wire_tasks.push(tokio::spawn(wire::node::run(client, state)));
+        wire_tasks.push(tokio::spawn(wire::node::run(client, state, Arc::clone(&outbox), outgoing_rx)));
+        let group_commit = Duration::from_millis(config.node.outbox.group_commit_ms.max(1));
+        let push_interval = Duration::from_secs(config.node.telemetry_interval_secs.max(1));
+        wire_tasks.push(tokio::spawn(telemetry::push_loop(
+            Arc::clone(&outbox),
+            outgoing_tx,
+            group_commit,
+            push_interval,
+        )));
     }
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -95,8 +112,9 @@ pub async fn cmd(args: &Options) -> Result<()> {
     let mut maintain = tokio::time::interval(Duration::from_secs(config.node.telemetry_interval_secs.max(1)));
     maintain.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
+    let telemetry_outbox = config.node.hub.is_some().then_some(outbox.as_ref());
     tokio::select! {
-        () = run_loop(&mut supervisor, &store, &mut tick, &mut maintain) => {}
+        () = run_loop(&mut supervisor, &store, telemetry_outbox, &mut tick, &mut maintain) => {}
         () = wait_for_shutdown() => {}
     }
     for task in wire_tasks {
@@ -106,10 +124,10 @@ pub async fn cmd(args: &Options) -> Result<()> {
     Ok(())
 }
 
-async fn run_loop(supervisor: &mut Supervisor, store: &Store, tick: &mut Interval, maintain: &mut Interval) {
+async fn run_loop(supervisor: &mut Supervisor, store: &Store, outbox: Option<&Outbox>, tick: &mut Interval, maintain: &mut Interval) {
     loop {
         tokio::select! {
-            _ = tick.tick() => supervisor.tick(store).await,
+            _ = tick.tick() => supervisor.tick(store, outbox).await,
             _ = maintain.tick() => {
                 if let Err(error) = store.maintain(now_ms()) {
                     tracing::error!(%error, "telemetry maintenance failed");

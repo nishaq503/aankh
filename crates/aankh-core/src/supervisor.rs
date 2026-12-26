@@ -20,7 +20,11 @@ use tokio::process::Command;
 
 use crate::config::Config;
 use crate::config::EngineConfig;
+use crate::outbox::DEST_HUB;
+use crate::outbox::KIND_TELEMETRY;
+use crate::outbox::Outbox;
 use crate::probes::Probes;
+use crate::telemetry::SamplePayload;
 use crate::telemetry::Store;
 
 const EXIT_CLEAN: i32 = 0;
@@ -94,6 +98,7 @@ struct EngineSlot {
     started_at: Option<Instant>,
     restarts_left: usize,
     down_alerted: bool,
+    engine_pid: Option<u32>,
 }
 
 pub struct Supervisor {
@@ -118,6 +123,7 @@ impl Supervisor {
                     started_at: None,
                     restarts_left: MAX_ADAPTER_RESTARTS,
                     down_alerted: false,
+                    engine_pid: None,
                 }
             })
             .collect();
@@ -129,7 +135,7 @@ impl Supervisor {
         }
     }
 
-    pub async fn tick(&mut self, store: &Store) {
+    pub async fn tick(&mut self, store: &Store, outbox: Option<&Outbox>) {
         if self.stopped {
             return;
         }
@@ -141,6 +147,21 @@ impl Supervisor {
         if let Err(error) = store.record_sample(&snapshot, &records) {
             tracing::error!(%error, "telemetry sample not stored");
         }
+        if let Some(outbox) = outbox {
+            let payload = SamplePayload {
+                taken_at_ms: snapshot.taken_at_ms,
+                os: snapshot,
+                engines: records,
+            };
+            match serde_json::to_string(&payload) {
+                Ok(text) => {
+                    if let Err(error) = outbox.push(DEST_HUB, KIND_TELEMETRY, text) {
+                        tracing::error!(%error, "telemetry sample not queued");
+                    }
+                }
+                Err(error) => tracing::error!(%error, "telemetry sample not serializable"),
+            }
+        }
     }
 
     pub async fn shutdown(&mut self) {
@@ -148,6 +169,7 @@ impl Supervisor {
         for slot in &mut self.slots {
             let Some(mut child) = slot.child.take() else {
                 slot.client = None;
+                slot.engine_pid = None;
                 continue;
             };
             if let Some(pid) = child.id()
@@ -171,6 +193,25 @@ impl Supervisor {
             }
             slot.client = None;
             slot.started_at = None;
+            slot.engine_pid = None;
+        }
+    }
+}
+
+impl Drop for Supervisor {
+    fn drop(&mut self) {
+        for slot in &self.slots {
+            if let Some(child) = &slot.child
+                && let Some(pid) = child.id()
+                && let Ok(pid) = i32::try_from(pid)
+            {
+                let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
+            }
+            if let Some(pid) = slot.engine_pid
+                && let Ok(pid) = i32::try_from(pid)
+            {
+                let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), nix::sys::signal::Signal::SIGKILL);
+            }
         }
     }
 }
@@ -274,6 +315,7 @@ async fn start_adapter(adapter_bin: &Path, slot: &mut EngineSlot) -> Result<()> 
 
     let client = AdapterClient::new(handshake.port, &token).context("build adapter client")?;
     slot.child = Some(child);
+    slot.engine_pid = handshake.engine_pid;
     slot.client = Some(client);
     slot.started_at = Some(Instant::now());
     tracing::info!(

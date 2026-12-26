@@ -52,7 +52,7 @@ fn model(path: &str, alias: &str) -> ModelConfig {
 
 fn latest_record(store: &Store, engine: &str) -> Result<Option<EngineRecord>> {
     let samples = store.recent_samples(5)?;
-    let Some((_, _, records)) = samples.first() else {
+    let Some((_, _, _, records)) = samples.first() else {
         return Ok(None);
     };
     Ok(records.iter().find(|record| record.engine == engine).cloned())
@@ -64,7 +64,7 @@ where
 {
     let start = Instant::now();
     loop {
-        supervisor.tick(store).await;
+        supervisor.tick(store, None).await;
         if let Some(value) = latest_record(store, engine)?.as_ref().and_then(&want) {
             return Ok(Some(value));
         }
@@ -96,7 +96,7 @@ async fn attach_engine_death_is_recorded_down_and_never_restarted() -> Result<()
     };
     let mut secrets = BTreeMap::new();
     secrets.insert("AANKH_ENGINE_API_KEY_SUP_ENGINE".to_owned(), "sekret".to_owned());
-    let store = Store::open(Path::new(":memory:"))?;
+    let store = Store::open(Path::new(":memory:"), "test-node")?;
     let mut supervisor = Supervisor::new(&config, &secrets, Some(Path::new(ADAPTER_BIN)));
 
     let ready = tick_until(&mut supervisor, &store, "sup-engine", Duration::from_secs(30), |record| {
@@ -154,7 +154,7 @@ async fn spawn_mode_supervises_end_to_end_and_shuts_down() -> Result<()> {
         storage: Storage::default(),
         engines: vec![engine],
     };
-    let store = Store::open(Path::new(":memory:"))?;
+    let store = Store::open(Path::new(":memory:"), "test-node")?;
     let mut supervisor = Supervisor::new(&config, &BTreeMap::new(), Some(Path::new(ADAPTER_BIN)));
 
     let ready = tick_until(&mut supervisor, &store, "spawned", Duration::from_secs(40), |record| {
@@ -179,7 +179,7 @@ async fn spawn_mode_supervises_end_to_end_and_shuts_down() -> Result<()> {
     ensure!(terminated_seen, "engine received the graceful SIGTERM through shutdown");
 
     for _ in 0..3 {
-        supervisor.tick(&store).await;
+        supervisor.tick(&store, None).await;
     }
     ensure!(store.sample_count()? == samples_before, "ticks after shutdown are no-ops");
     Ok(())

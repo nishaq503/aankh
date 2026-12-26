@@ -69,6 +69,12 @@ impl FakeEngine {
 
 impl Drop for FakeEngine {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        if let Some(pid) = self.child.id() {
+            let _ = self.child.start_kill();
+            std::thread::spawn(move || {
+                let raw = i32::try_from(pid).unwrap_or(i32::MAX);
+                let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(raw), None);
+            });
+        }
     }
 }

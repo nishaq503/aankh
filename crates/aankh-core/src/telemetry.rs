@@ -1,26 +1,39 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::time::Duration;
 
 use adapter::contract::EngineRecord;
 use anyhow::Context;
 use anyhow::Result;
 use rusqlite::Connection;
+use rusqlite::OptionalExtension;
 use rusqlite::params;
 use serde::Deserialize;
 use serde::Serialize;
+use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::time::MissedTickBehavior;
 
+use crate::outbox::DEST_HUB;
+use crate::outbox::KIND_TELEMETRY;
+use crate::outbox::Outbox;
 use crate::probes::OsSnapshot;
+use aankh_protocol::TelemetryBatch;
+use aankh_protocol::TelemetrySample;
 
 pub const RAW_RETENTION_MS: u64 = 6 * 60 * 60 * 1_000;
 pub const ROLLUP_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 pub const ROLLUP_BUCKET_MS: u64 = 60_000;
+pub const MAX_BATCH_SAMPLES: usize = 512;
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
 CREATE TABLE IF NOT EXISTS samples (
     id INTEGER PRIMARY KEY,
+    node_id TEXT NOT NULL DEFAULT '',
     ts_ms INTEGER NOT NULL,
     os_json TEXT NOT NULL,
     engines_json TEXT NOT NULL,
@@ -43,6 +56,10 @@ CREATE TABLE IF NOT EXISTS high_water (
     ts_ms INTEGER NOT NULL,
     PRIMARY KEY (scope, metric)
 );
+CREATE TABLE IF NOT EXISTS telemetry_durable (
+    node_id TEXT PRIMARY KEY,
+    up_to INTEGER NOT NULL
+);
 ";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +68,13 @@ pub struct HighWaterMark {
     pub metric: String,
     pub value: f64,
     pub ts_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SamplePayload {
+    pub taken_at_ms: u64,
+    pub os: OsSnapshot,
+    pub engines: Vec<EngineRecord>,
 }
 
 fn lock(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
@@ -63,17 +87,26 @@ fn to_f64(value: u64) -> f64 {
 
 pub struct Store {
     conn: Mutex<Connection>,
+    node_id: String,
 }
 
-type SampleRow = (u64, OsSnapshot, Vec<EngineRecord>);
+type SampleRow = (String, u64, OsSnapshot, Vec<EngineRecord>);
 type RollupRow = (u64, f64, f64, u64);
 type MetricSample = (String, String, f64);
 type BucketPending = (Vec<i64>, Vec<MetricSample>);
 impl Store {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, node_id: &str) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open telemetry db {}", path.display()))?;
         conn.execute_batch(SCHEMA).context("create telemetry schema")?;
-        Ok(Self { conn: Mutex::new(conn) })
+        let has_node_id = conn.prepare("SELECT node_id FROM samples LIMIT 0").is_ok();
+        if !has_node_id {
+            conn.execute("ALTER TABLE samples ADD COLUMN node_id TEXT NOT NULL DEFAULT ''", [])
+                .context("migrate samples node_id")?;
+        }
+        Ok(Self {
+            conn: Mutex::new(conn),
+            node_id: node_id.to_owned(),
+        })
     }
 
     pub fn record_sample(&self, snapshot: &OsSnapshot, engines: &[EngineRecord]) -> Result<()> {
@@ -82,11 +115,49 @@ impl Store {
         let ts_ms = i64::try_from(snapshot.taken_at_ms).context("sample timestamp out of i64 range")?;
         let conn = lock(&self.conn);
         conn.execute(
-            "INSERT INTO samples (ts_ms, os_json, engines_json) VALUES (?1, ?2, ?3)",
-            params![ts_ms, os_json, engines_json],
+            "INSERT INTO samples (node_id, ts_ms, os_json, engines_json) VALUES (?1, ?2, ?3, ?4)",
+            params![self.node_id, ts_ms, os_json, engines_json],
         )
         .context("insert sample")?;
         Ok(())
+    }
+
+    pub fn record_batch(&self, node_id: &str, samples: &[(u64, SamplePayload)]) -> Result<u64> {
+        let mut conn = lock(&self.conn);
+        let transaction = conn.transaction().context("begin telemetry batch")?;
+        let watermark = transaction
+            .query_row("SELECT up_to FROM telemetry_durable WHERE node_id = ?1", params![node_id], |row| {
+                Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default())
+            })
+            .optional()?
+            .unwrap_or(0);
+        let mut durable = watermark;
+        for (seq, payload) in samples {
+            if *seq <= watermark {
+                continue;
+            }
+            let os_json = serde_json::to_string(&payload.os).context("serialize os snapshot")?;
+            let engines_json = serde_json::to_string(&payload.engines).context("serialize engine records")?;
+            let ts_ms = i64::try_from(payload.taken_at_ms).context("sample timestamp out of i64 range")?;
+            transaction
+                .execute(
+                    "INSERT INTO samples (node_id, ts_ms, os_json, engines_json) VALUES (?1, ?2, ?3, ?4)",
+                    params![node_id, ts_ms, os_json, engines_json],
+                )
+                .context("insert batched sample")?;
+            durable = durable.max(*seq);
+        }
+        if durable > watermark {
+            let durable_seq = i64::try_from(durable).context("durable seq out of i64 range")?;
+            transaction
+                .execute(
+                    "INSERT INTO telemetry_durable (node_id, up_to) VALUES (?1, ?2) ON CONFLICT (node_id) DO UPDATE SET up_to = excluded.up_to",
+                    params![node_id, durable_seq],
+                )
+                .context("upsert telemetry watermark")?;
+        }
+        transaction.commit().context("commit telemetry batch")?;
+        Ok(durable)
     }
 
     pub fn maintain(&self, now_ms: u64) -> Result<()> {
@@ -184,18 +255,23 @@ impl Store {
         let conn = lock(&self.conn);
         let limit = i64::try_from(limit).context("limit out of i64 range")?;
         let mut stmt = conn
-            .prepare("SELECT ts_ms, os_json, engines_json FROM samples ORDER BY ts_ms DESC LIMIT ?1")
+            .prepare("SELECT node_id, ts_ms, os_json, engines_json FROM samples ORDER BY ts_ms DESC LIMIT ?1")
             .context("prepare recent sample scan")?;
         let rows = stmt
             .query_map(params![limit], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
             })
             .context("scan recent samples")?
             .filter_map(Result::ok)
-            .filter_map(|(ts_ms, os_json, engines_json)| {
+            .filter_map(|(node_id, ts_ms, os_json, engines_json)| {
                 let snapshot: OsSnapshot = serde_json::from_str(&os_json).ok()?;
                 let engines: Vec<EngineRecord> = serde_json::from_str(&engines_json).ok()?;
-                Some((u64::try_from(ts_ms).unwrap_or_default(), snapshot, engines))
+                Some((node_id, u64::try_from(ts_ms).unwrap_or_default(), snapshot, engines))
             })
             .collect();
         Ok(rows)
@@ -288,6 +364,38 @@ fn engine_metrics(record: &EngineRecord) -> Vec<(String, String, f64)> {
     metrics
 }
 
+pub async fn push_loop(outbox: Arc<Outbox>, outgoing: mpsc::Sender<TelemetryBatch>, group_commit: Duration, push_interval: Duration) {
+    let group_commit = group_commit.max(Duration::from_millis(1));
+    let push_interval = push_interval.max(Duration::from_millis(1));
+    let mut commit_tick = tokio::time::interval(group_commit);
+    let mut push_tick = tokio::time::interval(push_interval);
+    commit_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    push_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = commit_tick.tick() => {
+                if let Err(error) = outbox.commit() {
+                    tracing::error!(%error, "outbox group commit failed");
+                }
+            }
+            _ = push_tick.tick() => {
+                match outbox.commit().and_then(|_| outbox.pending(DEST_HUB, KIND_TELEMETRY, MAX_BATCH_SAMPLES)) {
+                    Ok(rows) if !rows.is_empty() => {
+                        let batch = TelemetryBatch {
+                            samples: rows.into_iter().map(|(seq, payload)| TelemetrySample { seq, payload }).collect(),
+                        };
+                        match outgoing.try_send(batch) {
+                            Ok(()) | Err(TrySendError::Full(_)) => {}
+                            Err(TrySendError::Closed(_)) => break,
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::error!(%error, "outbox push stage failed"),
+                }
+            }
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,7 +455,7 @@ mod tests {
     }
 
     fn open_store() -> Option<Store> {
-        Store::open(Path::new(":memory:")).ok()
+        Store::open(Path::new(":memory:"), "test-node").ok()
     }
 
     #[test]
@@ -445,5 +553,33 @@ mod tests {
         assert_eq!(counted.ok(), Some(1), "incomplete bucket not folded");
         let rollups = store.rollups_for("os", "cpu_pct", 0);
         assert_eq!(rollups.ok().map(|rows| rows.len()), Some(0), "nothing rolled up yet");
+    }
+
+    #[test]
+    fn batch_dedups_by_watermark_per_node() {
+        let opened = open_store();
+        assert!(opened.is_some(), "open in-memory store");
+        let Some(store) = opened else { return };
+        let payload = |ts: u64| SamplePayload {
+            taken_at_ms: ts,
+            os: snapshot(ts, Some(10.0), None),
+            engines: vec![],
+        };
+        let first = store.record_batch("rig-1", &[(1, payload(BASE_MS)), (2, payload(BASE_MS + 1_000))]);
+        assert_eq!(first.ok(), Some(2), "watermark after first batch");
+        let second = store.record_batch("rig-1", &[(2, payload(BASE_MS + 1_000)), (3, payload(BASE_MS + 2_000))]);
+        assert_eq!(second.ok(), Some(3), "watermark advances past duplicates");
+        let counted = store.sample_count();
+        assert_eq!(counted.ok(), Some(3), "duplicate seq 2 was not re-inserted");
+        let third = store.record_batch("rig-2", &[(1, payload(BASE_MS))]);
+        assert_eq!(third.ok(), Some(1), "watermarks are per node");
+        let counted = store.sample_count();
+        assert_eq!(counted.ok(), Some(4), "rig-2 sample stored");
+        let recent = store.recent_samples(10);
+        let nodes: Vec<String> = match recent {
+            Ok(rows) => rows.into_iter().map(|(node_id, ..)| node_id).collect(),
+            Err(_) => Vec::new(),
+        };
+        assert_eq!(nodes.iter().filter(|id| *id == "rig-1").count(), 3, "attribution survives");
     }
 }

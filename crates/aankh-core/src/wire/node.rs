@@ -8,10 +8,14 @@ use std::time::Duration;
 use anyhow::Context;
 use anyhow::Result;
 use rand_core::RngCore;
+use tokio::sync::mpsc;
 use tracing::error;
 use tracing::info;
 
 use crate::identity::NodeKey;
+use crate::outbox::DEST_HUB;
+use crate::outbox::KIND_TELEMETRY;
+use crate::outbox::Outbox;
 use crate::wire::envelope_for;
 use crate::wire::next_frame;
 use crate::wire::recv_envelope;
@@ -25,6 +29,7 @@ use aankh_protocol::RefusalCode;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::RosterUpdate;
 use aankh_protocol::SeqState;
+use aankh_protocol::TelemetryBatch;
 use aankh_protocol::Welcome;
 use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::hello_sign_bytes;
@@ -88,11 +93,11 @@ fn backoff_delay(attempt: u32) -> Duration {
     base + Duration::from_millis(u64::from(jitter_ms))
 }
 
-pub async fn run(config: NodeClientConfig, state: Arc<NodeState>) {
+pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Outbox>, mut outgoing: mpsc::Receiver<TelemetryBatch>) {
     let mut attempt: u32 = 0;
     loop {
-        match session(&config, &state).await {
-            Ok(SessionOutcome::Established) => attempt = 0,
+        match session(&config, &state, &outbox, &mut outgoing).await {
+            Ok(SessionOutcome::Established | SessionOutcome::StaleAuthority) => attempt = 0,
             Ok(SessionOutcome::Refused(code)) => {
                 state.note_refusal(code);
                 if code == RefusalCode::NotAdmitted {
@@ -111,10 +116,11 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>) {
 
 enum SessionOutcome {
     Established,
+    StaleAuthority,
     Refused(RefusalCode),
 }
 
-async fn session(config: &NodeClientConfig, state: &NodeState) -> Result<SessionOutcome> {
+async fn session(config: &NodeClientConfig, state: &NodeState, outbox: &Outbox, outgoing: &mut mpsc::Receiver<TelemetryBatch>) -> Result<SessionOutcome> {
     let (mut ws, _response) = tokio_tungstenite::connect_async::<&str>(&config.hub_address).await.context("dial hub")?;
     let node_id = config.node_key.node_id();
     let mut seq = SeqState::default();
@@ -152,24 +158,41 @@ async fn session(config: &NodeClientConfig, state: &NodeState) -> Result<Session
     *lock(&state.roster) = roster;
     info!(hub = %config.hub_address, entries, epoch = welcome_epoch, "hub backbone established");
     loop {
-        let Some(frame) = recv_envelope(&mut ws).await.context("read hub frame")? else {
-            return Ok(SessionOutcome::Established);
-        };
-        if is_stale_epoch(frame.epoch, state.epoch()) {
-            state.stale_rejections.fetch_add(1, Ordering::Relaxed);
-            error!(frame_epoch = frame.epoch, known_epoch = state.epoch(), "stale-epoch hub frame rejected");
-            continue;
-        }
-        if !seq.observe(frame.seq) {
-            continue;
-        }
-        match frame.payload {
-            Message::RosterUpdate(update) => {
-                apply_update(state, &update);
-                info!(added = update.added.len(), revoked = update.revoked.len(), "roster update applied");
+        tokio::select! {
+            incoming = recv_envelope(&mut ws) => {
+                let Some(frame) = incoming.context("read hub frame")? else {
+                    return Ok(SessionOutcome::Established);
+                };
+                if is_stale_epoch(frame.epoch, state.epoch()) {
+                    state.stale_rejections.fetch_add(1, Ordering::Relaxed);
+                    error!(frame_epoch = frame.epoch, known_epoch = state.epoch(), "stale-epoch hub frame rejected; dropping the session");
+                    return Ok(SessionOutcome::StaleAuthority);
+                }
+                if !seq.observe(frame.seq) {
+                    continue;
+                }
+                match frame.payload {
+                    Message::RosterUpdate(update) => {
+                        apply_update(state, &update);
+                        info!(added = update.added.len(), revoked = update.revoked.len(), "roster update applied");
+                    }
+                    Message::Ack(ack) => {
+                        let removed = outbox.acknowledge(DEST_HUB, KIND_TELEMETRY, ack.up_to)?;
+                        tracing::debug!(removed, up_to = ack.up_to, "telemetry acked by the hub");
+                    }
+                    Message::Refused(refused) => return Ok(SessionOutcome::Refused(refused.code)),
+                    other => tracing::debug!(?other, "ignoring hub frame"),
+                }
             }
-            Message::Refused(refused) => return Ok(SessionOutcome::Refused(refused.code)),
-            other => tracing::debug!(?other, "ignoring hub frame"),
+            outbound = outgoing.recv() => {
+                match outbound {
+                    Some(batch) => {
+                        let envelope = envelope_for(state.epoch(), &node_id, &mut seq, Message::TelemetryBatch(batch));
+                        send_envelope(&mut ws, &envelope).await?;
+                    }
+                    None => return Ok(SessionOutcome::Established),
+                }
+            }
         }
     }
 }
