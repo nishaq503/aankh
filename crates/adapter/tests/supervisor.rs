@@ -31,6 +31,7 @@ use common::free_port;
 fn node() -> Node {
     Node {
         storage: "sqlite".to_owned(),
+        hub: None,
         name: None,
         tags: vec![],
         telemetry_interval_secs: 1,

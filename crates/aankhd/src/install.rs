@@ -35,6 +35,8 @@ const ENV_FILE_TEMPLATE: &str = "# aankh secrets: one KEY=VALUE per line; read b
 pub struct Options {
     #[arg(long)]
     pub storage: String,
+    #[arg(long, value_name = "PATH")]
+    pub import_key: Option<PathBuf>,
 }
 
 struct Layout {
@@ -73,7 +75,7 @@ pub fn cmd(args: &Options) -> Result<()> {
     let layout = Layout::system(exe);
     ensure_system_user()?;
     ensure_dirs()?;
-    write_service_files(&layout, &args.storage)?;
+    write_service_files(&layout, &args.storage, args.import_key.as_deref())?;
     chown_service_files()?;
     activate()?;
     info!(storage = %args.storage, "aankhd service installed and started");
@@ -152,10 +154,10 @@ fn ensure_dirs() -> Result<()> {
     Ok(())
 }
 
-fn write_service_files(layout: &Layout, storage: &str) -> Result<()> {
+fn write_service_files(layout: &Layout, storage: &str, import_key: Option<&Path>) -> Result<()> {
     write_if_absent(&layout.config_file, &render_config(storage), 0o644)?;
     write_if_absent(&layout.env_file, ENV_FILE_TEMPLATE, 0o600)?;
-    ensure_key(&layout.key_file)?;
+    ensure_key(&layout.key_file, import_key)?;
     write_unit(layout)?;
     Ok(())
 }
@@ -177,16 +179,22 @@ fn write_if_absent(path: &Path, contents: &str, mode: u32) -> Result<()> {
     set_mode(path, mode)
 }
 
-fn ensure_key(path: &Path) -> Result<()> {
+fn ensure_key(path: &Path, import_key: Option<&Path>) -> Result<()> {
     if path.exists() {
         let key = NodeKey::load(path).with_context(|| format!("load existing node key {}", path.display()))?;
         info!(public_key = %key.public_hex(), "node key already present");
         return Ok(());
     }
     ensure_parent(path)?;
-    let key = NodeKey::generate();
-    key.save(path).with_context(|| format!("write node key {}", path.display()))?;
-    info!(public_key = %key.public_hex(), "generated node key");
+    if let Some(source) = import_key {
+        let imported = NodeKey::load(source).with_context(|| format!("load imported node key {}", source.display()))?;
+        imported.save(path).with_context(|| format!("write node key {}", path.display()))?;
+        info!(public_key = %imported.public_hex(), source = %source.display(), "imported node key");
+    } else {
+        let generated = NodeKey::generate();
+        generated.save(path).with_context(|| format!("write node key {}", path.display()))?;
+        info!(public_key = %generated.public_hex(), "generated node key");
+    }
     Ok(())
 }
 
@@ -359,7 +367,7 @@ mod tests {
     fn file_phase_writes_config_env_key_and_unit() {
         let root = scratch_dir("file-phase");
         let layout = staged_layout(&root);
-        let installed = write_service_files(&layout, "ws://storage.internal:8420");
+        let installed = write_service_files(&layout, "ws://storage.internal:8420", None);
         assert!(installed.is_ok(), "{installed:?}");
 
         let loaded = aankh_core::config::load(&layout.config_file);
@@ -383,14 +391,14 @@ mod tests {
     fn reinstall_preserves_existing_config_key_and_env() {
         let root = scratch_dir("reinstall");
         let layout = staged_layout(&root);
-        let first = write_service_files(&layout, "ws://first:8420");
+        let first = write_service_files(&layout, "ws://first:8420", None);
         assert!(first.is_ok(), "{first:?}");
         let key_bytes = std::fs::read(&layout.key_file);
         assert!(key_bytes.is_ok(), "{key_bytes:?}");
         let key_bytes = key_bytes.unwrap_or_default();
         let env_before = read_string(&layout.env_file);
 
-        let second = write_service_files(&layout, "ws://second:8420");
+        let second = write_service_files(&layout, "ws://second:8420", None);
         assert!(second.is_ok(), "{second:?}");
 
         let loaded = aankh_core::config::load(&layout.config_file);
@@ -454,7 +462,7 @@ mod tests {
             crate::Command::Service {
                 service: crate::ServiceCommand::Install(args),
             } => Some(args.storage),
-            crate::Command::Run(_) => None,
+            _ => None,
         };
         assert_eq!(selected.as_deref(), Some("ws://hub.internal:8420"));
     }
@@ -463,5 +471,24 @@ mod tests {
     fn cli_rejects_install_without_storage() {
         let parsed = crate::Cli::try_parse_from(["aankhd", "service", "install"]);
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn import_key_installs_an_existing_node_key() {
+        let root = scratch_dir("import-key");
+        let layout = staged_layout(&root);
+        let source = root.join("source-node-key");
+        let generated = NodeKey::generate();
+        let saved = generated.save(&source);
+        assert!(saved.is_ok(), "{saved:?}");
+
+        let installed = write_service_files(&layout, "ws://storage.internal:8420", Some(&source));
+        assert!(installed.is_ok(), "{installed:?}");
+
+        let imported = NodeKey::load(&layout.key_file);
+        assert!(imported.is_ok(), "{imported:?}");
+        let Ok(imported) = imported else { return };
+        assert_eq!(imported.public_hex(), generated.public_hex());
+        assert_eq!(mode_of(&layout.key_file), 0o600);
     }
 }

@@ -1,0 +1,438 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::time::Duration;
+
+use anyhow::Context;
+use anyhow::Result;
+use tokio::io::AsyncRead;
+use tokio::io::AsyncWrite;
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tokio::sync::mpsc;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::accept_async;
+use tracing::debug;
+use tracing::error;
+use tracing::info;
+use tracing::warn;
+
+use crate::identity::derive_node_id;
+use crate::roster::RosterStore;
+use crate::wire::decode_hex_array;
+use crate::wire::envelope_for;
+use crate::wire::random_nonce_hex;
+use crate::wire::recv_envelope;
+use crate::wire::send_envelope;
+use crate::wire::verify_signature;
+
+use aankh_protocol::Admit;
+use aankh_protocol::Challenge;
+use aankh_protocol::Envelope;
+use aankh_protocol::Hello;
+use aankh_protocol::Message;
+use aankh_protocol::PROTOCOL_VERSION;
+use aankh_protocol::RefusalCode;
+use aankh_protocol::Refused;
+use aankh_protocol::RosterEntry;
+use aankh_protocol::RosterUpdate;
+use aankh_protocol::SeqState;
+use aankh_protocol::Welcome;
+use aankh_protocol::challenge_sign_bytes;
+use aankh_protocol::hello_sign_bytes;
+use aankh_protocol::version_major;
+
+pub const INITIAL_EPOCH: u64 = 1;
+
+const ROSTER_POLL: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone)]
+pub struct HubIdentity {
+    pub node_id: String,
+    pub epoch: u64,
+}
+
+enum Outgoing {
+    Frame(Message),
+    Shutdown(Message),
+}
+
+struct ConnHandle {
+    conn_id: usize,
+    node_id: String,
+    tx: mpsc::UnboundedSender<Outgoing>,
+}
+
+type Handles = Arc<Mutex<Vec<ConnHandle>>>;
+
+fn lock(handles: &Handles) -> MutexGuard<'_, Vec<ConnHandle>> {
+    handles.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct ConnContext {
+    identity: HubIdentity,
+    roster: Arc<RosterStore>,
+    handles: Handles,
+    changed: Arc<Notify>,
+}
+
+struct BroadcastState {
+    version: u64,
+    sent: Vec<RosterEntry>,
+}
+
+pub async fn serve(bind_addr: &str, roster: Arc<RosterStore>, identity: HubIdentity) -> Result<()> {
+    let listener = TcpListener::bind(bind_addr).await.with_context(|| format!("bind hub wire {bind_addr}"))?;
+    let addr = listener.local_addr().context("hub wire local address")?;
+    info!(addr = %addr, "hub wire server listening");
+    serve_with_listener(listener, roster, identity).await
+}
+
+pub async fn serve_with_listener(listener: TcpListener, roster: Arc<RosterStore>, identity: HubIdentity) -> Result<()> {
+    let handles: Handles = Arc::new(Mutex::new(Vec::new()));
+    let changed = Arc::new(Notify::new());
+    let state = BroadcastState {
+        version: roster.version().context("read initial roster version")?,
+        sent: roster.entries().context("read initial roster")?,
+    };
+    serve_loop(listener, roster, handles, changed, state, identity).await;
+    Ok(())
+}
+
+async fn serve_loop(listener: TcpListener, roster: Arc<RosterStore>, handles: Handles, changed: Arc<Notify>, mut state: BroadcastState, identity: HubIdentity) {
+    let mut tick = tokio::time::interval(ROSTER_POLL);
+    let mut next_conn_id = 0usize;
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, peer)) => {
+                        next_conn_id += 1;
+                        let (tx, rx) = mpsc::unbounded_channel();
+                        let ctx = ConnContext {
+                            identity: identity.clone(),
+                            roster: Arc::clone(&roster),
+                            handles: Arc::clone(&handles),
+                            changed: Arc::clone(&changed),
+                        };
+                        tokio::spawn(handle_connection(stream, peer, ctx, next_conn_id, tx, rx));
+                    }
+                    Err(err) => error!(%err, "hub wire accept failed"),
+                }
+            }
+            _ = tick.tick() => broadcast_if_changed(&roster, &handles, &mut state),
+            () = changed.notified() => broadcast_if_changed(&roster, &handles, &mut state),
+        }
+    }
+}
+
+async fn handle_connection<S>(
+    stream: S,
+    peer: SocketAddr,
+    ctx: ConnContext,
+    conn_id: usize,
+    tx: mpsc::UnboundedSender<Outgoing>,
+    rx: mpsc::UnboundedReceiver<Outgoing>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + 'static,
+{
+    if let Err(err) = session(stream, peer, ctx, conn_id, tx, rx).await {
+        warn!(%err, %peer, "hub wire connection ended");
+    }
+}
+
+async fn session<S>(
+    stream: S,
+    peer: SocketAddr,
+    ctx: ConnContext,
+    conn_id: usize,
+    tx: mpsc::UnboundedSender<Outgoing>,
+    rx: mpsc::UnboundedReceiver<Outgoing>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + 'static,
+{
+    let mut ws = accept_async(stream).await.context("websocket accept")?;
+    let mut seq = SeqState::default();
+    let Some(hello_envelope) = recv_envelope(&mut ws).await.context("read hello")? else {
+        refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
+        return Ok(());
+    };
+    if !seq.observe(hello_envelope.seq) {
+        refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
+        return Ok(());
+    }
+    let Message::Hello(hello) = hello_envelope.payload else {
+        refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
+        return Ok(());
+    };
+    let entries = ctx.roster.entries().context("read roster")?;
+    if let Err(code) = authenticate_hello(&hello, &entries) {
+        refuse_frame(&mut ws, &ctx.identity, &mut seq, code).await;
+        return Ok(());
+    }
+    let nonce = random_nonce_hex();
+    let challenge = Message::Challenge(Challenge { nonce: nonce.clone() });
+    send_envelope(&mut ws, &envelope_for(ctx.identity.epoch, &ctx.identity.node_id, &mut seq, challenge)).await?;
+    let Some(auth_envelope) = recv_envelope(&mut ws).await.context("read auth")? else {
+        refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
+        return Ok(());
+    };
+    if !seq.observe(auth_envelope.seq) {
+        refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
+        return Ok(());
+    }
+    let Message::Auth(auth) = auth_envelope.payload else {
+        refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
+        return Ok(());
+    };
+    let challenge_bytes = challenge_sign_bytes(&hello.node_id, &nonce);
+    match verify_signature(&hello.public_key, &challenge_bytes, &auth.signature) {
+        Ok(true) => {}
+        Ok(false) => {
+            refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::AuthFailed).await;
+            return Ok(());
+        }
+        Err(code) => {
+            refuse_frame(&mut ws, &ctx.identity, &mut seq, code).await;
+            return Ok(());
+        }
+    }
+    send_envelope(
+        &mut ws,
+        &envelope_for(
+            ctx.identity.epoch,
+            &ctx.identity.node_id,
+            &mut seq,
+            Message::Welcome(Welcome { roster: entries }),
+        ),
+    )
+    .await?;
+    info!(node_id = %hello.node_id, %peer, name = ?hello.name, "node connected");
+    let node_id = hello.node_id;
+    lock(&ctx.handles).push(ConnHandle {
+        conn_id,
+        node_id: node_id.clone(),
+        tx,
+    });
+    let channel = Channel {
+        ws,
+        peer,
+        ctx,
+        conn_id,
+        node_id,
+        seq,
+        rx,
+    };
+    channel.run().await;
+    Ok(())
+}
+
+struct Channel<S> {
+    ws: WebSocketStream<S>,
+    peer: SocketAddr,
+    ctx: ConnContext,
+    conn_id: usize,
+    node_id: String,
+    seq: SeqState,
+    rx: mpsc::UnboundedReceiver<Outgoing>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
+    async fn run(self) {
+        let Channel {
+            mut ws,
+            peer,
+            ctx,
+            conn_id,
+            node_id,
+            mut seq,
+            rx: mut inbox,
+        } = self;
+        let admin = node_id == ctx.identity.node_id;
+        loop {
+            tokio::select! {
+                incoming = recv_envelope(&mut ws) => {
+                    match incoming {
+                        Ok(Some(frame)) => {
+                            if !handle_frame(&mut ws, &ctx, &mut seq, admin, peer, frame).await {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(err) => {
+                            debug!(%err, %peer, "hub wire frame error");
+                            break;
+                        }
+                    }
+                }
+                outgoing = inbox.recv() => {
+                    match outgoing {
+                        Some(Outgoing::Frame(message)) => {
+                            let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, &mut seq, message);
+                            if send_envelope(&mut ws, &envelope).await.is_err() {
+                                break;
+                            }
+                        }
+                        Some(Outgoing::Shutdown(message)) => {
+                            let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, &mut seq, message);
+                            let _ = send_envelope(&mut ws, &envelope).await;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+        lock(&ctx.handles).retain(|handle| handle.conn_id != conn_id);
+    }
+}
+
+async fn handle_frame<S>(ws: &mut WebSocketStream<S>, ctx: &ConnContext, seq: &mut SeqState, admin: bool, peer: SocketAddr, frame: Envelope) -> bool
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !seq.observe(frame.seq) {
+        return true;
+    }
+    match frame.payload {
+        Message::Admit(admit) if admin => {
+            match admit_entry(&admit, &ctx.roster) {
+                Ok(entry) => {
+                    ctx.changed.notify_waiters();
+                    info!(node_id = %entry.node_id, name = ?entry.name, "roster admission");
+                }
+                Err(code) => {
+                    refuse_frame(ws, &ctx.identity, seq, code).await;
+                    return false;
+                }
+            }
+            true
+        }
+        Message::Revoke(revoke) if admin => {
+            match ctx.roster.revoke(&revoke.node_id) {
+                Ok(true) => {
+                    ctx.changed.notify_waiters();
+                    info!(node_id = %revoke.node_id, "roster revocation");
+                }
+                Ok(false) => {
+                    refuse_frame(ws, &ctx.identity, seq, RefusalCode::UnknownNode).await;
+                    return false;
+                }
+                Err(err) => {
+                    error!(%err, "roster revoke failed");
+                    refuse_frame(ws, &ctx.identity, seq, RefusalCode::BadAdmission).await;
+                    return false;
+                }
+            }
+            true
+        }
+        Message::Admit(_) | Message::Revoke(_) => {
+            refuse_frame(ws, &ctx.identity, seq, RefusalCode::NotAuthorized).await;
+            false
+        }
+        other => {
+            debug!(?other, %peer, "ignoring node frame");
+            true
+        }
+    }
+}
+
+fn authenticate_hello(hello: &Hello, roster: &[RosterEntry]) -> std::result::Result<(), RefusalCode> {
+    if version_major(hello.protocol_version) != version_major(PROTOCOL_VERSION) {
+        return Err(RefusalCode::VersionMismatch);
+    }
+    let key_bytes = decode_hex_array::<32>(&hello.public_key)?;
+    if derive_node_id(&key_bytes) != hello.node_id {
+        return Err(RefusalCode::KeyMismatch);
+    }
+    let entry = roster
+        .iter()
+        .find(|candidate| candidate.node_id == hello.node_id)
+        .ok_or(RefusalCode::NotAdmitted)?;
+    if entry.public_key != hello.public_key {
+        return Err(RefusalCode::KeyMismatch);
+    }
+    match verify_signature(&hello.public_key, &hello_sign_bytes(hello), &hello.signature) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(RefusalCode::BadSignature),
+        Err(code) => Err(code),
+    }
+}
+
+fn admit_entry(admit: &Admit, roster: &RosterStore) -> std::result::Result<RosterEntry, RefusalCode> {
+    let key_bytes = decode_hex_array::<32>(&admit.public_key)?;
+    let entry = RosterEntry {
+        node_id: derive_node_id(&key_bytes),
+        public_key: aankh_protocol::hex::encode(&key_bytes),
+        name: admit.name.clone(),
+        tags: admit.tags.clone(),
+    };
+    match roster.admit(&entry) {
+        Ok(_) => Ok(entry),
+        Err(err) => {
+            error!(%err, "roster admit store failed");
+            Err(RefusalCode::BadAdmission)
+        }
+    }
+}
+
+async fn refuse_frame<S>(ws: &mut WebSocketStream<S>, identity: &HubIdentity, seq: &mut SeqState, code: RefusalCode)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let envelope = envelope_for(identity.epoch, &identity.node_id, seq, Message::Refused(Refused { code }));
+    if send_envelope(ws, &envelope).await.is_err() {
+        return;
+    }
+    let _ = ws.close(None).await;
+}
+
+fn broadcast_if_changed(roster: &RosterStore, handles: &Handles, state: &mut BroadcastState) {
+    let version = match roster.version() {
+        Ok(version) => version,
+        Err(err) => {
+            error!(%err, "roster version read failed");
+            return;
+        }
+    };
+    if version == state.version {
+        return;
+    }
+    state.version = version;
+    let current = match roster.entries() {
+        Ok(entries) => entries,
+        Err(err) => {
+            error!(%err, "roster read failed");
+            return;
+        }
+    };
+    let (added, revoked) = diff_roster(&state.sent, &current);
+    state.sent = current;
+    if added.is_empty() && revoked.is_empty() {
+        return;
+    }
+    let update = RosterUpdate { added, revoked };
+    for handle in lock(handles).iter() {
+        let _ = handle.tx.send(Outgoing::Frame(Message::RosterUpdate(update.clone())));
+    }
+    for node_id in &update.revoked {
+        for handle in lock(handles).iter() {
+            if handle.node_id == *node_id {
+                let _ = handle.tx.send(Outgoing::Shutdown(Message::Refused(Refused { code: RefusalCode::Revoked })));
+            }
+        }
+    }
+    info!(added = update.added.len(), revoked = update.revoked.len(), "roster update broadcast");
+}
+
+fn diff_roster(previous: &[RosterEntry], current: &[RosterEntry]) -> (Vec<RosterEntry>, Vec<String>) {
+    let added: Vec<RosterEntry> = current.iter().filter(|entry| !previous.contains(entry)).cloned().collect();
+    let revoked: Vec<String> = previous
+        .iter()
+        .filter(|old| !current.iter().any(|entry| entry.node_id == old.node_id))
+        .map(|old| old.node_id.clone())
+        .collect();
+    (added, revoked)
+}
