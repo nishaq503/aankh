@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>aankh — cockpit</title>
+    <link rel="stylesheet" href="tokens.css" />
+    <link rel="stylesheet" href="app.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">aankh <span class="brand-sub">cockpit</span></div>
+      <div class="topbar-spacer"></div>
+      <div class="chip-group">
+        <input
+          id="hub-url"
+          class="hub-input"
+          type="text"
+          value="ws://127.0.0.1:8443/ws"
+          spellcheck="false"
+        />
+        <button id="connect-btn" class="btn btn-primary">Connect</button>
+        <span id="conn-chip" class="chip chip-muted">disconnected</span>
+        <span id="epoch-chip" class="chip chip-muted hidden">epoch —</span>
+        <span id="nodes-chip" class="chip chip-muted hidden">nodes —</span>
+      </div>
+    </header>
+    <main id="main">
+      <section id="empty" class="empty">
+        <h1>Cluster health at a glance</h1>
+        <p>
+          Connect to an aankh hub. The cockpit joins as a viewer; admit its key
+          with <code>aankhd admit &lt;key&gt; --name cockpit</code>.
+        </p>
+        <p class="empty-key">
+          Cockpit key: <code id="cockpit-key">loading…</code>
+        </p>
+      </section>
+      <section id="nodes" class="nodes hidden"></section>
+    </main>
+    <footer id="statusbar" class="statusbar">
+      <span id="status-text">idle</span>
+      <span class="statusbar-spacer"></span>
+      <span class="statusbar-note"
+        >1 s probes · 5 s push · 1-min rollups · white tick = high-water
+        mark</span
+      >
+    </footer>
+    <script src="app.js"></script>
+  </body>
+</html>
