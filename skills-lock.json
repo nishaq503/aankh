@@ -119,6 +119,13 @@
       "source": "nishaq503/agents-skills",
       "sourceType": "github"
     },
+    "to-spec": {
+      "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
+      "computedHash": "eb934b5eda9523c7853a2741544bd4721ee1bea471f5a04f8397827f67bdbdda",
+      "skillPath": "skills/to-spec/SKILL.md",
+      "source": "nishaq503/agents-skills",
+      "sourceType": "github"
+    },
     "ultracave": {
       "commit": "50d0240fd2da9365cf85df07cde9813293a9cd1e",
       "computedHash": "b9814ef35fbc9f4359f682c7f2e4944b30428f8c8d79463efa070f99fffaa453",
