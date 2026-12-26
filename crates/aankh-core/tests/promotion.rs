@@ -168,6 +168,7 @@ fn start_capability(root: &Path, name: &str, storage_address: &str) -> Result<Ca
         storage_address: storage_address.to_owned(),
         data_dir: data_dir.clone(),
         engine_config: RunEngineConfig::default(),
+        outbox: Arc::new(Outbox::open(&data_dir.join("outbox.sqlite"), (&aankh_core::config::Outbox::default()).into()).context("open test outbox")?),
     };
     let task = tokio::spawn(capability.run());
     Ok(CapabilityRig {
@@ -196,6 +197,7 @@ fn spawn_probe_node(
         node_key: key,
         name: Some("probe".to_owned()),
         tags: vec!["test".to_owned()],
+        weights: None,
     };
     let (outgoing_tx, outgoing_rx) = mpsc::channel(8);
     let runner: StepRunner = Arc::new(|_request: StepRequest| -> StepFuture { Box::pin(async { StepExecution::success("unused") }) });
@@ -273,6 +275,7 @@ async fn direct_promotion_moves_state_and_reforms_the_cluster() -> Result<()> {
             &[aankh_core::hub_state::RoleMappingEntry {
                 model: "qwen3:32b".to_owned(),
                 footprint_bytes: Some(64 << 30),
+                source: None,
             }],
         )
         .context("set role mapping")?;

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::future::Future;
@@ -13,6 +14,7 @@ use anyhow::Result;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::mpsc;
+use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
@@ -33,8 +35,15 @@ use crate::workflow::StepKind;
 use crate::workflow::Workflow;
 
 use aankh_protocol::Message;
+use aankh_protocol::ProvenanceEvent;
+use aankh_protocol::RunArtifact;
+use aankh_protocol::RunProvenance;
+use aankh_protocol::RunTranscript;
+use aankh_protocol::SourceSpec;
 use aankh_protocol::StepDispatch;
 use aankh_protocol::StepResult;
+use aankh_protocol::WeightFetch;
+use aankh_protocol::WeightUse;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -446,6 +455,7 @@ struct StepRuntime {
     retry_at: Option<SystemTime>,
     orphan_deadline: Option<SystemTime>,
     in_flight: bool,
+    last_prompt: Option<String>,
 }
 
 impl StepRuntime {
@@ -458,6 +468,7 @@ impl StepRuntime {
             retry_at: None,
             orphan_deadline: None,
             in_flight,
+            last_prompt: None,
         }
     }
 }
@@ -475,12 +486,14 @@ struct RunRuntime {
     budgets: HashMap<usize, u32>,
     decisions: HashMap<String, OpenDecision>,
     retry_overrides: HashMap<String, RetryOverride>,
+    pinned: BTreeMap<String, String>,
 }
 
 struct EngineInner {
     runs: HashMap<String, RunRuntime>,
     connected: BTreeSet<String>,
     in_flight_by_node: HashMap<String, Vec<(String, String)>>,
+    prefetched: BTreeSet<(String, String)>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -499,6 +512,7 @@ pub struct RunEngine {
     hub_state: Arc<HubState>,
     config: RunEngineConfig,
     dispatch_tx: mpsc::UnboundedSender<(String, Message)>,
+    provenance_tx: Option<mpsc::UnboundedSender<Message>>,
     inner: Mutex<EngineInner>,
 }
 
@@ -508,6 +522,7 @@ impl RunEngine {
             runs: HashMap::new(),
             connected: BTreeSet::new(),
             in_flight_by_node: HashMap::new(),
+            prefetched: BTreeSet::new(),
         };
         for loaded in hub_state.open_runs().context("load open runs for reconcile")? {
             match load_runtime(&loaded) {
@@ -542,8 +557,15 @@ impl RunEngine {
             hub_state,
             config,
             dispatch_tx,
+            provenance_tx: None,
             inner: Mutex::new(inner),
         })
+    }
+
+    #[must_use]
+    pub fn with_provenance(mut self, provenance_tx: mpsc::UnboundedSender<Message>) -> Self {
+        self.provenance_tx = Some(provenance_tx);
+        self
     }
 
     pub fn submit(&self, workflow: &Workflow) -> Result<String> {
@@ -555,6 +577,7 @@ impl RunEngine {
         self.hub_state.insert_run(&run_id, &definition, RunState::Queued)?;
         self.hub_state.insert_steps(&run_id, &records)?;
         self.hub_state.save_budgets(&run_id, &budgets)?;
+        let step_count = classified.steps.len();
         let runtime = RunRuntime {
             workflow: classified,
             state: RunState::Queued,
@@ -565,9 +588,11 @@ impl RunEngine {
             budgets: budgets.into_iter().collect(),
             decisions: HashMap::new(),
             retry_overrides: HashMap::new(),
+            pinned: BTreeMap::new(),
         };
         lock(&self.inner).runs.insert(run_id.clone(), runtime);
         info!(run_id = %run_id, "run submitted");
+        self.emit(&run_id, "run.submitted", format!("run submitted with {step_count} steps"));
         Ok(run_id)
     }
 
@@ -581,6 +606,13 @@ impl RunEngine {
                         Some(crate::wire::hub::HubEvent::StepResult(result)) => self.apply_result(&result),
                         Some(crate::wire::hub::HubEvent::NodeConnected(node_id)) => self.node_connected(&node_id),
                         Some(crate::wire::hub::HubEvent::NodeDisconnected(node_id)) => self.node_disconnected(&node_id),
+                        Some(crate::wire::hub::HubEvent::WeightFetchResult(result)) => {
+                            if let Some(error) = &result.error {
+                                warn!(model = %result.model, %error, "hub-instructed weight fetch failed");
+                            } else {
+                                debug!(model = %result.model, "hub-instructed weight fetch completed");
+                            }
+                        }
                         None => break,
                     }
                 }
@@ -830,13 +862,15 @@ impl RunEngine {
                 false
             }
         };
-        if !retry {
+        if retry {
+            self.emit(run_id, "step.retryable_failure", format!("step {step_id} scheduled for retry"));
+        } else {
             self.crystallize(inner, run_id, step_id, None);
         }
     }
 
     fn record_success(&self, inner: &mut EngineInner, run_id: &str, step_id: &str, output: &str) {
-        let (pool_id, origin) = {
+        let (pool_id, origin, transcript) = {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
             let Some(step) = run.steps.get_mut(step_id) else { return };
             step.record.state = StepState::Completed;
@@ -845,8 +879,13 @@ impl RunEngine {
             step.record.node_id = None;
             step.retry_at = None;
             let _ = self.hub_state.upsert_step(run_id, &step.record);
-            (step.record.pool_id.clone(), step.record.origin)
+            let transcript = (step.record.attempts, step.last_prompt.clone());
+            (step.record.pool_id.clone(), step.record.origin, transcript)
         };
+        let (attempts, last_prompt) = transcript;
+        self.emit(run_id, "step.completed", format!("step {step_id} completed on attempt {attempts}"));
+        self.emit_transcript(run_id, step_id, attempts, last_prompt.as_deref(), output);
+        self.emit_artifact(run_id, step_id, output);
         {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
             for (index, edge) in run.workflow.edges.iter().enumerate() {
@@ -924,7 +963,7 @@ impl RunEngine {
     }
 
     fn crystallize(&self, inner: &mut EngineInner, run_id: &str, step_id: &str, port: Option<&str>) {
-        let (pool_id, origin) = {
+        let (pool_id, origin, transcript) = {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
             let Some(step) = run.steps.get_mut(step_id) else { return };
             step.record.state = StepState::Failed;
@@ -935,9 +974,25 @@ impl RunEngine {
             step.orphan_deadline = None;
             step.record.port = port.map(str::to_owned);
             let _ = self.hub_state.upsert_step(run_id, &step.record);
-            (step.record.pool_id.clone(), step.record.origin)
+            let transcript = step
+                .record
+                .output
+                .clone()
+                .map(|output| (step.record.attempts, step.last_prompt.clone(), output));
+            (step.record.pool_id.clone(), step.record.origin, transcript)
         };
         info!(run_id = %run_id, step_id = %step_id, ?port, "crystallized into a work failure carried by the step");
+        self.emit(
+            run_id,
+            "step.failed",
+            format!(
+                "step {step_id} crystallized as failed{}",
+                port.map_or(String::new(), |port| format!(" on port {port}"))
+            ),
+        );
+        if let Some((attempts, last_prompt, output)) = transcript {
+            self.emit_transcript(run_id, step_id, attempts, last_prompt.as_deref(), &output);
+        }
         if origin == StepOrigin::Worker
             && let Some(pool_id) = pool_id
         {
@@ -1064,6 +1119,7 @@ impl RunEngine {
             return;
         }
         info!(run_id = %run_id, step_id = %step_id, "step skipped: dependency minimum unmet");
+        self.emit(run_id, "step.skipped", format!("step {step_id} skipped: dependency minimum unmet"));
         {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
             if run.state == RunState::Running || run.state == RunState::Queued {
@@ -1224,28 +1280,14 @@ impl RunEngine {
             });
             let prompt = def.map_or(String::new(), |def| def.prompt.clone());
             let context = run.steps.get(step_id).and_then(|step| step.record.injected.clone());
-            let retry_override = run.retry_overrides.get(step_id).or_else(|| {
-                run.steps
-                    .get(step_id)
-                    .and_then(|step| step.record.pool_id.as_deref())
-                    .and_then(|pool_id| run.retry_overrides.get(pool_id))
-            });
-            let requirement = match retry_override {
-                Some(RetryOverride::Role(role)) => Requirement::Role(role.clone()),
-                Some(RetryOverride::Model(model)) => Requirement::Model(model.clone()),
-                None => match (def.and_then(|def| def.model.clone()), def.and_then(|def| def.role.clone())) {
-                    (Some(model), _) => Requirement::Model(model),
-                    (None, Some(role)) => Requirement::Role(role),
-                    (None, None) => Requirement::Unspecified,
-                },
-            };
+            let requirement = Self::requirement_for(run, step_id);
             let pin = def.and_then(|def| def.pin.clone());
             (prompt, context, requirement, pin)
         };
         let Some(routed) = self.route_step(inner, run_id, step_id, &requirement, pin.as_deref()) else {
             return;
         };
-        let (placement, model) = routed;
+        let (placement, model, source) = routed;
         let attempt = {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
             let Some(step) = run.steps.get_mut(step_id) else { return };
@@ -1256,6 +1298,7 @@ impl RunEngine {
             step.retry_at = None;
             step.orphan_deadline = None;
             step.in_flight = true;
+            step.last_prompt = Some(prompt.clone());
             let _ = self.hub_state.upsert_step(run_id, &step.record);
             step.record.attempts
         };
@@ -1271,6 +1314,36 @@ impl RunEngine {
             .entry(placement.node_id.clone())
             .or_default()
             .push((run_id.to_owned(), step_id.to_owned()));
+        self.prefetch_weights(inner, run_id, step_id, &placement.node_id);
+        if let Some(model_name) = model.as_deref() {
+            let newly = {
+                let Some(run) = inner.runs.get_mut(run_id) else { return };
+                if run.pinned.contains_key(model_name) {
+                    false
+                } else {
+                    run.pinned.insert(model_name.to_owned(), placement.node_id.clone());
+                    true
+                }
+            };
+            if newly {
+                let message = Message::WeightUse(WeightUse {
+                    model: model_name.to_owned(),
+                    in_use: true,
+                });
+                if self.dispatch_tx.send((placement.node_id.clone(), message)).is_err() {
+                    warn!(run_id = %run_id, "dispatch channel closed; weight pin dropped");
+                }
+            }
+        }
+        self.emit(
+            run_id,
+            "step.dispatched",
+            format!(
+                "step {step_id} dispatched to {} (attempt {attempt}, model {})",
+                placement.node_id,
+                model.as_deref().unwrap_or("unspecified")
+            ),
+        );
         let dispatch = StepDispatch {
             run_id: run_id.to_owned(),
             step_id: step_id.to_owned(),
@@ -1279,6 +1352,7 @@ impl RunEngine {
             context,
             model,
             engine: Some(placement.engine),
+            source,
         };
         if self.dispatch_tx.send((placement.node_id, Message::StepDispatch(dispatch))).is_err() {
             warn!(run_id = %run_id, step_id = %step_id, "dispatch channel closed");
@@ -1292,7 +1366,7 @@ impl RunEngine {
         step_id: &str,
         requirement: &Requirement,
         pin: Option<&str>,
-    ) -> Option<(Placement, Option<String>)> {
+    ) -> Option<(Placement, Option<String>, Option<SourceSpec>)> {
         let lab = match self.hub_state.lab_snapshot() {
             Ok(lab) => lab,
             Err(error) => {
@@ -1339,7 +1413,7 @@ impl RunEngine {
             telemetry: &telemetry,
         });
         match outcome {
-            RouteOutcome::Placed(placement) => Some((placement, resolved.model)),
+            RouteOutcome::Placed(placement) => Some((placement, resolved.model, resolved.source)),
             RouteOutcome::Queued(reason) => {
                 self.note_queued(inner, run_id, step_id, &reason);
                 None
@@ -1428,7 +1502,12 @@ impl RunEngine {
         };
         info!(run_id = %run_id, state = ?run.state, "run settled");
         let _ = self.hub_state.update_run_state(run_id, run.state);
-        if run.state == RunState::AwaitingDecision {
+        let settled = run.state;
+        if settled.is_terminal() {
+            self.emit(run_id, "run.settled", format!("run settled as {settled:?}"));
+            self.unpin_models(inner, run_id);
+        }
+        if settled == RunState::AwaitingDecision {
             self.ensure_recovery_decision(inner, run_id);
         }
     }
@@ -1446,6 +1525,7 @@ impl RunEngine {
         match self.hub_state.open_decision(run_id, None, DecisionKind::Recovery, prompt) {
             Ok(decision_id) => {
                 info!(run_id = %run_id, decision_id = %decision_id, "recovery decision opened");
+                self.emit(run_id, "decision.opened", format!("recovery decision {decision_id} opened"));
                 if let Some(run) = inner.runs.get_mut(run_id) {
                     run.decisions.insert(
                         decision_id,
@@ -1493,6 +1573,7 @@ impl RunEngine {
             );
         }
         info!(run_id = %run_id, step_id = %step_id, decision_id = %decision_id, "hitl gate opened a decision");
+        self.emit(run_id, "decision.opened", format!("gate decision {decision_id} opened for step {step_id}"));
     }
 
     fn park_for_request(&self, inner: &mut EngineInner, run_id: &str, step_id: &str, question: &str) {
@@ -1551,6 +1632,7 @@ impl RunEngine {
             }
         }
         info!(run_id = %run_id, step_id = %step_id, decision_id = %decision_id, "agent request parked the step for a human answer");
+        self.emit(run_id, "decision.opened", format!("request decision {decision_id} opened for step {step_id}"));
     }
 
     fn poll_decisions(&self, inner: &mut EngineInner) {
@@ -1648,6 +1730,11 @@ impl RunEngine {
             };
             if parked {
                 info!(run_id = %run_id, decision_id = %decision_id, step_id = %step_id, "decision reframed; re-presented to the requesting agent");
+                self.emit(
+                    run_id,
+                    "decision.reframed",
+                    format!("decision {decision_id} reframed; re-presented to the requesting agent"),
+                );
                 self.resume_parked_step(inner, run_id, step_id, format_thread(exchanges));
             }
         }
@@ -1659,6 +1746,13 @@ impl RunEngine {
     }
 
     fn apply_resolution(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {
+        if let Some(resolution) = decision.resolution {
+            self.emit(
+                run_id,
+                "decision.resolved",
+                format!("decision {} resolved as {resolution:?}", decision.decision_id),
+            );
+        }
         match (decision.kind, decision.resolution) {
             (DecisionKind::Recovery, Some(Resolution::Cancel)) => self.cancel_run(inner, run_id),
             (DecisionKind::Recovery, Some(Resolution::Rerun)) => self.rerun_run(inner, run_id, decision),
@@ -1701,6 +1795,8 @@ impl RunEngine {
             }
             run.decisions.clear();
         }
+        self.emit(run_id, "run.cancelled", "run cancelled by its recovery decision".to_owned());
+        self.unpin_models(inner, run_id);
         for assignments in inner.in_flight_by_node.values_mut() {
             assignments.retain(|(rid, _)| rid != run_id);
         }
@@ -1760,6 +1856,7 @@ impl RunEngine {
             let _ = self.hub_state.update_run_state(run_id, run.state);
         }
         info!(run_id = %run_id, steps = reset.len(), "run re-running after its recovery decision");
+        self.emit(run_id, "run.rerun", format!("run re-running with {} steps reset", reset.len()));
     }
 
     fn force_proceed(&self, inner: &mut EngineInner, run_id: &str) {
@@ -1791,6 +1888,7 @@ impl RunEngine {
             let _ = self.hub_state.update_run_state(run_id, run.state);
         }
         info!(run_id = %run_id, steps = forced.len(), "run force-proceeding skipped steps with missing input");
+        self.emit(run_id, "run.force_proceeded", format!("force-proceed re-queued {} skipped steps", forced.len()));
     }
 
     fn edit_run(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {
@@ -1822,6 +1920,11 @@ impl RunEngine {
                 .map(|(step_id, _)| step_id.clone())
                 .collect();
             for step_id in stale {
+                self.emit(
+                    run_id,
+                    "step.dropped",
+                    format!("step {step_id} dropped by the edit; its history belongs to run provenance"),
+                );
                 run.steps.remove(&step_id);
                 if let Err(error) = self.hub_state.delete_step(run_id, &step_id) {
                     warn!(run_id = %run_id, step_id = %step_id, %error, "step row delete failed");
@@ -1867,6 +1970,7 @@ impl RunEngine {
             run.retry_overrides.clear();
             run.state = RunState::Running;
             let _ = self.hub_state.update_run_state(run_id, run.state);
+            self.emit(run_id, "run.edited", "run definition edited; resuming on the edited definition".to_owned());
         }
         for assignments in inner.in_flight_by_node.values_mut() {
             assignments.retain(|(rid, _)| rid != run_id);
@@ -1887,6 +1991,7 @@ impl RunEngine {
             let _ = self.hub_state.upsert_step(run_id, &step.record);
         }
         info!(run_id = %run_id, step_id = %step_id, "hitl gate approved");
+        self.emit(run_id, "gate.approved", format!("hitl gate approved for step {step_id}"));
         self.evaluate_outgoing(inner, run_id, step_id);
     }
 
@@ -1953,6 +2058,133 @@ impl RunEngine {
             self.settle_check(inner, run_id);
         }
     }
+
+    fn emit(&self, run_id: &str, kind: &str, detail: String) {
+        let Some(tx) = &self.provenance_tx else {
+            return;
+        };
+        let event = ProvenanceEvent {
+            at_ms: now_ms(),
+            kind: kind.to_owned(),
+            detail,
+        };
+        let message = Message::RunProvenance(RunProvenance {
+            run_id: run_id.to_owned(),
+            events: vec![event],
+        });
+        if tx.send(message).is_err() {
+            debug!(run_id = %run_id, %kind, "provenance channel closed; event dropped");
+        }
+    }
+
+    fn emit_transcript(&self, run_id: &str, step_id: &str, attempt: u32, prompt: Option<&str>, output: &str) {
+        let Some(tx) = &self.provenance_tx else {
+            return;
+        };
+        let content = match prompt {
+            Some(prompt) => format!("prompt:\n{prompt}\n\noutput:\n{output}"),
+            None => output.to_owned(),
+        };
+        let message = Message::RunTranscript(RunTranscript {
+            run_id: run_id.to_owned(),
+            step_id: step_id.to_owned(),
+            attempt,
+            content,
+        });
+        if tx.send(message).is_err() {
+            debug!(run_id = %run_id, step_id = %step_id, "provenance channel closed; transcript dropped");
+        }
+    }
+
+    fn emit_artifact(&self, run_id: &str, step_id: &str, output: &str) {
+        let Some(tx) = &self.provenance_tx else {
+            return;
+        };
+        let message = Message::RunArtifact(RunArtifact {
+            run_id: run_id.to_owned(),
+            path: format!("steps/{step_id}.txt"),
+            bytes: aankh_protocol::hex::encode(output.as_bytes()),
+        });
+        if tx.send(message).is_err() {
+            debug!(run_id = %run_id, step_id = %step_id, "provenance channel closed; artifact dropped");
+        }
+    }
+
+    fn unpin_models(&self, inner: &mut EngineInner, run_id: &str) {
+        let pinned: Vec<(String, String)> = {
+            let Some(run) = inner.runs.get_mut(run_id) else {
+                return;
+            };
+            std::mem::take(&mut run.pinned).into_iter().collect()
+        };
+        for (model, node_id) in pinned {
+            let message = Message::WeightUse(WeightUse { model, in_use: false });
+            if self.dispatch_tx.send((node_id, message)).is_err() {
+                debug!(run_id = %run_id, "dispatch channel closed; weight unpin dropped");
+            }
+        }
+    }
+
+    fn requirement_for(run: &RunRuntime, step_id: &str) -> Requirement {
+        let def = run.workflow.step(step_id).or_else(|| {
+            run.steps
+                .get(step_id)
+                .and_then(|step| step.record.pool_id.as_deref())
+                .and_then(|pool_id| run.workflow.step(pool_id))
+        });
+        let retry_override = run.retry_overrides.get(step_id).or_else(|| {
+            run.steps
+                .get(step_id)
+                .and_then(|step| step.record.pool_id.as_deref())
+                .and_then(|pool_id| run.retry_overrides.get(pool_id))
+        });
+        match retry_override {
+            Some(RetryOverride::Role(role)) => Requirement::Role(role.clone()),
+            Some(RetryOverride::Model(model)) => Requirement::Model(model.clone()),
+            None => match (def.and_then(|def| def.model.clone()), def.and_then(|def| def.role.clone())) {
+                (Some(model), _) => Requirement::Model(model),
+                (None, Some(role)) => Requirement::Role(role),
+                (None, None) => Requirement::Unspecified,
+            },
+        }
+    }
+
+    fn prefetch_weights(&self, inner: &mut EngineInner, run_id: &str, step_id: &str, node_id: &str) {
+        let lab = match self.hub_state.lab_snapshot() {
+            Ok(lab) => lab,
+            Err(error) => {
+                debug!(run_id = %run_id, step_id = %step_id, %error, "lab config unavailable for weight prefetch");
+                return;
+            }
+        };
+        let wanted: Vec<(String, Option<SourceSpec>)> = {
+            let Some(run) = inner.runs.get(run_id) else {
+                return;
+            };
+            let mut targets = vec![step_id.to_owned()];
+            targets.extend(run.workflow.outgoing_dependencies(step_id).into_iter().map(|edge| edge.to.clone()));
+            let mut wanted = Vec::new();
+            for target in targets {
+                let requirement = Self::requirement_for(run, &target);
+                if let Ok(resolved) = resolve_model(&lab, &requirement)
+                    && let Some(model) = resolved.model
+                {
+                    wanted.push((model, resolved.source));
+                }
+            }
+            wanted
+        };
+        for (model, source) in wanted {
+            if inner.prefetched.insert((node_id.to_owned(), model.clone())) {
+                let message = Message::WeightFetch(WeightFetch { model: model.clone(), source });
+                if self.dispatch_tx.send((node_id.to_owned(), message)).is_err() {
+                    warn!(run_id = %run_id, step_id = %step_id, "dispatch channel closed; weight prefetch dropped");
+                } else {
+                    debug!(run_id = %run_id, node_id = %node_id, model = %model, "hub instructed a weight prefetch");
+                }
+            }
+        }
+    }
 }
 
 pub fn initial_budgets(classified: &ClassifiedWorkflow) -> Vec<(usize, u32)> {
@@ -1983,6 +2215,7 @@ fn load_runtime(loaded: &LoadedRun) -> Result<RunRuntime> {
         budgets,
         decisions: HashMap::new(),
         retry_overrides: HashMap::new(),
+        pinned: BTreeMap::new(),
     })
 }
 
@@ -1992,4 +2225,11 @@ fn format_thread(exchanges: &[HitlExchange]) -> String {
         .map(|turn| format!("{}: {}", turn.author.as_str(), turn.text))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn now_ms() -> u64 {
+    match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(duration) => u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+        Err(_) => 0,
+    }
 }

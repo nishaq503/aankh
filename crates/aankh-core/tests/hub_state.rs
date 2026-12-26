@@ -239,7 +239,8 @@ fn lab_config_crud_round_trips() -> Result<()> {
                 "worker",
                 &[RoleMappingEntry {
                     model: "  ".to_owned(),
-                    footprint_bytes: None
+                    footprint_bytes: None,
+                    source: None,
                 }]
             )
             .is_err(),
@@ -250,10 +251,12 @@ fn lab_config_crud_round_trips() -> Result<()> {
         RoleMappingEntry {
             model: "fast-model".to_owned(),
             footprint_bytes: Some(8 << 30),
+            source: None,
         },
         RoleMappingEntry {
             model: "slow-model".to_owned(),
             footprint_bytes: None,
+            source: None,
         },
     ];
     hub_state.set_role_mapping("worker", &mapping)?;
@@ -262,6 +265,7 @@ fn lab_config_crud_round_trips() -> Result<()> {
     let replaced = vec![RoleMappingEntry {
         model: "only-model".to_owned(),
         footprint_bytes: None,
+        source: None,
     }];
     hub_state.set_role_mapping("worker", &replaced)?;
     ensure!(hub_state.role_mapping("worker")? == replaced, "role mapping replace drifted");
@@ -293,6 +297,7 @@ async fn snapshot_restore_round_trips_hub_state() -> Result<()> {
             &[RoleMappingEntry {
                 model: "qwen3:32b".to_owned(),
                 footprint_bytes: Some(64 << 30),
+                source: None,
             }],
         )
         .context("set role mapping")?;

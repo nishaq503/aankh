@@ -71,6 +71,16 @@ pub enum Message {
     HubStateSnapshot(HubStateSnapshot),
     HubRecordCas(HubRecordCas),
     HubRecordSwapped(HubRecordSwapped),
+    WeightFetch(WeightFetch),
+    WeightFetchResult(WeightFetchResult),
+    WeightGet(WeightGet),
+    WeightData(WeightData),
+    WeightPut(WeightPut),
+    WeightUse(WeightUse),
+    Stored(Stored),
+    RunProvenance(RunProvenance),
+    RunTranscript(RunTranscript),
+    RunArtifact(RunArtifact),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +193,88 @@ pub struct HubRecordSwapped {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSpec {
+    pub registry: String,
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quant: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightFetch {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightFetchResult {
+    pub model: String,
+    pub fetched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightGet {
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightData {
+    pub model: String,
+    pub bytes: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightPut {
+    pub model: String,
+    pub bytes: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WeightUse {
+    pub model: String,
+    pub in_use: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stored {
+    pub kind: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceEvent {
+    pub at_ms: u64,
+    pub kind: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunProvenance {
+    pub run_id: String,
+    pub events: Vec<ProvenanceEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTranscript {
+    pub run_id: String,
+    pub step_id: String,
+    pub attempt: u32,
+    pub content: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunArtifact {
+    pub run_id: String,
+    pub path: String,
+    pub bytes: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetrySample {
     pub seq: u64,
     pub payload: String,
@@ -216,6 +308,8 @@ pub struct StepDispatch {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +344,7 @@ pub enum RefusalCode {
     Revoked,
     ProtocolViolation,
     StaleAuthority,
+    WeightNotFound,
 }
 
 impl std::fmt::Display for RefusalCode {
@@ -267,6 +362,7 @@ impl std::fmt::Display for RefusalCode {
             Self::Revoked => "node revoked",
             Self::ProtocolViolation => "protocol violation",
             Self::StaleAuthority => "stale hub authority; superseded by a newer epoch",
+            Self::WeightNotFound => "weight not found in the storage cache",
         };
         f.write_str(description)
     }
@@ -567,6 +663,57 @@ mod tests {
                 record: record.clone(),
             }),
             Message::HubRecordSwapped(HubRecordSwapped { epoch: 2 }),
+            Message::WeightFetch(WeightFetch {
+                model: "m".to_owned(),
+                source: Some(SourceSpec {
+                    registry: "http://reg".to_owned(),
+                    repo: "org/model".to_owned(),
+                    tag: Some("v1".to_owned()),
+                    quant: None,
+                }),
+            }),
+            Message::WeightFetchResult(WeightFetchResult {
+                model: "m".to_owned(),
+                fetched: true,
+                error: None,
+            }),
+            Message::WeightGet(WeightGet { model: "m".to_owned() }),
+            Message::WeightData(WeightData {
+                model: "m".to_owned(),
+                bytes: "00ff".to_owned(),
+            }),
+            Message::WeightPut(WeightPut {
+                model: "m".to_owned(),
+                bytes: "00ff".to_owned(),
+                size_bytes: 2,
+            }),
+            Message::WeightUse(WeightUse {
+                model: "m".to_owned(),
+                in_use: true,
+            }),
+            Message::Stored(Stored {
+                kind: "weight".to_owned(),
+                name: "m".to_owned(),
+            }),
+            Message::RunProvenance(RunProvenance {
+                run_id: "r".to_owned(),
+                events: vec![ProvenanceEvent {
+                    at_ms: 1,
+                    kind: "step.completed".to_owned(),
+                    detail: "{}".to_owned(),
+                }],
+            }),
+            Message::RunTranscript(RunTranscript {
+                run_id: "r".to_owned(),
+                step_id: "s".to_owned(),
+                attempt: 1,
+                content: "hi".to_owned(),
+            }),
+            Message::RunArtifact(RunArtifact {
+                run_id: "r".to_owned(),
+                path: "out/a.txt".to_owned(),
+                bytes: "00".to_owned(),
+            }),
         ];
         for (index, payload) in messages.into_iter().enumerate() {
             let envelope = Envelope {
@@ -588,5 +735,26 @@ mod tests {
         let json = serde_json::to_string(&RefusalCode::StaleAuthority);
         assert_eq!(json.ok().as_deref(), Some("\"stale_authority\""));
         assert!(RefusalCode::StaleAuthority.to_string().contains("stale hub authority"));
+    }
+
+    #[test]
+    fn source_spec_omits_absent_tag_and_quant() {
+        let spec = SourceSpec {
+            registry: "http://reg".to_owned(),
+            repo: "org/model".to_owned(),
+            tag: None,
+            quant: None,
+        };
+        let json = serde_json::to_string(&spec);
+        assert_eq!(json.ok().as_deref(), Some("{\"registry\":\"http://reg\",\"repo\":\"org/model\"}"));
+        let parsed: Result<SourceSpec, _> = serde_json::from_str("{\"registry\":\"http://reg\",\"repo\":\"org/model\"}");
+        assert_eq!(parsed.ok(), Some(spec));
+    }
+
+    #[test]
+    fn weight_not_found_refusal_has_a_description() {
+        let json = serde_json::to_string(&RefusalCode::WeightNotFound);
+        assert_eq!(json.ok().as_deref(), Some("\"weight_not_found\""));
+        assert!(RefusalCode::WeightNotFound.to_string().contains("weight not found"));
     }
 }

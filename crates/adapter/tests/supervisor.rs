@@ -36,6 +36,7 @@ fn node() -> Node {
         tags: vec![],
         telemetry_interval_secs: 1,
         outbox: Outbox::default(),
+        weights: aankh_core::config::Weights::default(),
         adapter_bin: None,
     }
 }

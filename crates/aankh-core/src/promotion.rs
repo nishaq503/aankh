@@ -20,6 +20,9 @@ use tracing::warn;
 use crate::hub_state::HubSnapshot;
 use crate::hub_state::HubState;
 use crate::identity::NodeKey;
+use crate::outbox::DEST_STORAGE;
+use crate::outbox::KIND_PROVENANCE;
+use crate::outbox::Outbox;
 use crate::roster::RosterStore;
 use crate::run::RunEngine;
 use crate::run::RunEngineConfig;
@@ -274,6 +277,7 @@ pub struct HubCapability {
     pub storage_address: String,
     pub data_dir: PathBuf,
     pub engine_config: RunEngineConfig,
+    pub outbox: Arc<Outbox>,
 }
 
 struct Serving {
@@ -345,10 +349,16 @@ impl HubCapability {
         };
         let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let engine = Arc::new(RunEngine::new(Arc::clone(&self.hub_state), self.engine_config, dispatch_tx).context("build the run engine")?);
+        let (provenance_tx, provenance_rx) = mpsc::unbounded_channel::<Message>();
+        let engine = Arc::new(
+            RunEngine::new(Arc::clone(&self.hub_state), self.engine_config, dispatch_tx)
+                .context("build the run engine")?
+                .with_provenance(provenance_tx),
+        );
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::new();
         tasks.push(tokio::spawn(engine.run(event_rx)));
+        tasks.push(tokio::spawn(drain_provenance(provenance_rx, Arc::clone(&self.outbox))));
         let roster = Arc::clone(&self.roster);
         let hub_state = Arc::clone(&self.hub_state);
         tasks.push(tokio::spawn(async move {
@@ -389,6 +399,19 @@ impl HubCapability {
                 debug!(%error, epoch, "storage unreachable; replication deferred");
                 false
             }
+        }
+    }
+}
+
+async fn drain_provenance(mut provenance_rx: mpsc::UnboundedReceiver<Message>, outbox: Arc<Outbox>) {
+    while let Some(message) = provenance_rx.recv().await {
+        match serde_json::to_string(&message) {
+            Ok(text) => {
+                if let Err(error) = outbox.push(DEST_STORAGE, KIND_PROVENANCE, text).and_then(|id| outbox.commit().map(|_| id)) {
+                    error!(%error, "provenance row not queued");
+                }
+            }
+            Err(error) => error!(%error, "provenance message not serializable"),
         }
     }
 }

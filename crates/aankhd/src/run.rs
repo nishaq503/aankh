@@ -52,6 +52,11 @@ pub async fn cmd(args: &Options) -> Result<()> {
     let store = Arc::new(Store::open(&db_path, &node_key.node_id()).with_context(|| format!("open telemetry db {}", db_path.display()))?);
     let outbox_path = args.data_dir.join("outbox.sqlite");
     let outbox = Arc::new(Outbox::open(&outbox_path, (&config.node.outbox).into()).with_context(|| format!("open outbox db {}", outbox_path.display()))?);
+    let weights_dir = config.node.weights.cache_dir.clone().unwrap_or_else(|| args.data_dir.join("weights"));
+    let weights = Arc::new(
+        aankh_core::weights::WeightCache::open(&weights_dir, config.node.weights.free_floor_bytes)
+            .with_context(|| format!("open weight cache {}", weights_dir.display()))?,
+    );
 
     let mut supervisor = Supervisor::new(&config, &env_secrets, config.node.adapter_bin.as_deref());
     info!(
@@ -72,11 +77,23 @@ pub async fn cmd(args: &Options) -> Result<()> {
     let engine_views: Arc<std::sync::Mutex<Vec<EngineView>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let mut wire_tasks = Vec::new();
+    let mut storage_store: Option<Arc<wire::storage::StorageStore>> = None;
     if let Some(bind) = config.storage.bind.as_deref() {
         let storage_dir = config.storage.data_dir.as_deref().map_or_else(|| args.data_dir.clone(), PathBuf::from);
         std::fs::create_dir_all(&storage_dir).with_context(|| format!("create storage dir {}", storage_dir.display()))?;
         let store_path = wire::storage::db_path(&storage_dir);
         let store = Arc::new(wire::storage::StorageStore::open(&store_path).with_context(|| format!("open storage db {}", store_path.display()))?);
+        if let Some(floor) = config.storage.weight_floor_bytes {
+            store
+                .set_eviction_floor(floor)
+                .with_context(|| format!("set the weight eviction floor to {floor}"))?;
+        }
+        if let Some(pressure) = config.storage.pressure_bytes {
+            store
+                .set_pressure_threshold(pressure)
+                .with_context(|| format!("set the disk pressure threshold to {pressure}"))?;
+        }
+        storage_store = Some(Arc::clone(&store));
         let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("bind storage wire {bind}"))?;
         info!(bind = %bind, "storage wire capability enabled");
         wire_tasks.push(tokio::spawn(async move {
@@ -112,6 +129,7 @@ pub async fn cmd(args: &Options) -> Result<()> {
                 node_step_cap: config.hub.step_cap.unwrap_or(2),
                 ..RunEngineConfig::default()
             },
+            outbox: Arc::clone(&outbox),
         };
         info!(bind = %bind, "hub capability enabled; serving follows the current-hub record");
         wire_tasks.push(tokio::spawn(capability.run()));
@@ -126,6 +144,7 @@ pub async fn cmd(args: &Options) -> Result<()> {
             node_key: node_key.clone(),
             name: config.node.name.clone(),
             tags: config.node.tags.clone(),
+            weights: Some(Arc::clone(&weights)),
         };
         let (outgoing_tx, outgoing_rx) = mpsc::channel(OUTBOX_QUEUE);
         info!(hub = ?config.node.hub, storage = %config.node.storage, "node backbone enabled");
@@ -139,6 +158,21 @@ pub async fn cmd(args: &Options) -> Result<()> {
             group_commit,
             push_interval,
         )));
+    }
+    if let Some(storage_store) = storage_store {
+        let pressure_interval = Duration::from_secs(config.node.telemetry_interval_secs.max(1));
+        wire_tasks.push(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(pressure_interval);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                interval.tick().await;
+                match storage_store.under_pressure() {
+                    Ok(true) => tracing::warn!("storage disk pressure: free space is below the configured threshold"),
+                    Ok(false) => {}
+                    Err(error) => tracing::debug!(%error, "storage pressure probe failed"),
+                }
+            }
+        }));
     }
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));

@@ -159,6 +159,7 @@ fn spawn_node(hub_address: &str, key: NodeKey, name: &str, outbox: Arc<Outbox>, 
         node_key: key,
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
+        weights: None,
     };
     let runner: StepRunner = Arc::new(|_request: StepRequest| -> StepFuture { Box::pin(async { StepExecution::success("unused") }) });
     tokio::spawn(node::run(config, Arc::clone(&state), outbox, outgoing, runner));

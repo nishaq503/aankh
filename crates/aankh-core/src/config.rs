@@ -61,6 +61,8 @@ pub struct Node {
     #[serde(default)]
     pub outbox: Outbox,
     #[serde(default)]
+    pub weights: Weights,
+    #[serde(default)]
     pub adapter_bin: Option<PathBuf>,
 }
 
@@ -158,11 +160,24 @@ impl Default for Outbox {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct Weights {
+    #[serde(default)]
+    pub free_floor_bytes: u64,
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Storage {
     #[serde(default)]
     pub bind: Option<String>,
     #[serde(default)]
     pub data_dir: Option<String>,
+    #[serde(default)]
+    pub weight_floor_bytes: Option<u64>,
+    #[serde(default)]
+    pub pressure_bytes: Option<u64>,
 }
 
 fn default_telemetry_interval_secs() -> u64 {

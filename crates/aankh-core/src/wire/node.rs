@@ -20,12 +20,15 @@ use tracing::info;
 
 use crate::identity::NodeKey;
 use crate::outbox::DEST_HUB;
+use crate::outbox::DEST_STORAGE;
 use crate::outbox::KIND_STEP;
 use crate::outbox::KIND_TELEMETRY;
+use crate::outbox::KIND_WEIGHTS;
 use crate::outbox::Outbox;
 use crate::promotion::write_last_epoch;
 use crate::run::StepRequest;
 use crate::run::StepRunner;
+use crate::weights;
 use crate::wire::envelope_for;
 use crate::wire::next_frame;
 use crate::wire::recv_envelope;
@@ -44,6 +47,7 @@ use aankh_protocol::SeqState;
 use aankh_protocol::StepDispatch;
 use aankh_protocol::StepResult;
 use aankh_protocol::TelemetryBatch;
+use aankh_protocol::WeightFetchResult;
 use aankh_protocol::Welcome;
 use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::hello_sign_bytes;
@@ -56,6 +60,7 @@ pub struct NodeClientConfig {
     pub node_key: NodeKey,
     pub name: Option<String>,
     pub tags: Vec<String>,
+    pub weights: Option<Arc<crate::weights::WeightCache>>,
 }
 
 #[derive(Debug, Default)]
@@ -111,7 +116,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 const BACKOFF_MAX_SECS: u64 = 30;
 
-fn backoff_delay(attempt: u32) -> Duration {
+pub(crate) fn backoff_delay(attempt: u32) -> Duration {
     let base_secs = 2u64.saturating_pow(attempt).min(BACKOFF_MAX_SECS);
     let base = Duration::from_secs(base_secs);
     let jitter_cap_ms = u32::try_from(base.as_millis() / 2).unwrap_or(u32::MAX);
@@ -125,17 +130,65 @@ const STEP_RESULT_CHANNEL: usize = 256;
 const MAX_STEP_REDIVERIES: usize = 64;
 
 pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Outbox>, mut outgoing: mpsc::Receiver<TelemetryBatch>, runner: StepRunner) {
+    if let Some(storage_address) = config.storage_address.as_ref() {
+        let push_outbox = Arc::clone(&outbox);
+        let push_key = config.node_key.clone();
+        let address = storage_address.clone();
+        tokio::spawn(async move {
+            storage::push_loop(&address, &push_key, push_outbox).await;
+        });
+    }
     let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<StepDispatch>();
     let (result_tx, _result_rx) = broadcast::channel::<StepResult>(STEP_RESULT_CHANNEL);
+    let (fetch_tx, _fetch_rx) = broadcast::channel::<WeightFetchResult>(STEP_RESULT_CHANNEL);
     {
         let exec_outbox = Arc::clone(&outbox);
         let exec_result_tx = result_tx.clone();
+        let weights = config.weights.clone();
+        let storage_address = config.storage_address.clone();
+        let node_key = config.node_key.clone();
         tokio::spawn(async move {
             while let Some(dispatch) = dispatch_rx.recv().await {
                 let result_tx = exec_result_tx.clone();
                 let exec_outbox = Arc::clone(&exec_outbox);
                 let runner = Arc::clone(&runner);
+                let weights = weights.clone();
+                let storage_address = storage_address.clone();
+                let node_key = node_key.clone();
+                let model = dispatch.model.clone();
                 tokio::spawn(async move {
+                    let ensure = match (&weights, model.as_deref()) {
+                        (Some(cache), Some(model_name)) => {
+                            cache.pin(model_name);
+                            let outcome = weights::ensure_weight(
+                                cache,
+                                Some(&exec_outbox),
+                                storage_address.as_deref(),
+                                &node_key,
+                                dispatch.source.as_ref(),
+                                model_name,
+                            )
+                            .await;
+                            Some((Arc::clone(cache), model_name.to_owned(), outcome))
+                        }
+                        _ => None,
+                    };
+                    if let Some((cache, model_name, Err(error))) = ensure {
+                        error!(%error, model = %model_name, "weight acquisition failed before step execution");
+                        let result = StepResult {
+                            run_id: dispatch.run_id,
+                            step_id: dispatch.step_id,
+                            attempt: dispatch.attempt,
+                            output: None,
+                            port: None,
+                            error: Some(format!("weight acquisition failed: {error:#}")),
+                            request: None,
+                            outbox_id: 0,
+                        };
+                        publish_step_result(&exec_outbox, &result_tx, result);
+                        cache.unpin(&model_name);
+                        return;
+                    }
                     let request = StepRequest {
                         prompt: dispatch.prompt,
                         context: dispatch.context,
@@ -143,7 +196,7 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                         engine: dispatch.engine,
                     };
                     let execution = runner(request).await;
-                    let mut result = StepResult {
+                    let result = StepResult {
                         run_id: dispatch.run_id,
                         step_id: dispatch.step_id,
                         attempt: dispatch.attempt,
@@ -153,17 +206,9 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                         request: execution.request,
                         outbox_id: 0,
                     };
-                    match serde_json::to_string(&result) {
-                        Ok(text) => match exec_outbox.push(DEST_HUB, KIND_STEP, text).and_then(|id| exec_outbox.commit().map(|_| id)) {
-                            Ok(id) => {
-                                result.outbox_id = id;
-                                if let Err(error) = result_tx.send(result) {
-                                    tracing::debug!(%error, "no live session for the step result; pending redelivery covers it");
-                                }
-                            }
-                            Err(error) => error!(%error, "step result not queued"),
-                        },
-                        Err(error) => error!(%error, "step result not serializable"),
+                    publish_step_result(&exec_outbox, &result_tx, result);
+                    if let Some((cache, model_name, _)) = ensure {
+                        cache.unpin(&model_name);
                     }
                 });
             }
@@ -191,7 +236,21 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
             tokio::time::sleep(delay).await;
             continue;
         }
-        match session(&hub_address, &config, &state, &outbox, &mut outgoing, &dispatch_tx, result_tx.subscribe()).await {
+        match session(
+            &hub_address,
+            &config,
+            &state,
+            &outbox,
+            &mut outgoing,
+            &dispatch_tx,
+            SessionChannels {
+                result_rx: result_tx.subscribe(),
+                fetch_tx: fetch_tx.clone(),
+                fetch_rx: fetch_tx.subscribe(),
+            },
+        )
+        .await
+        {
             Ok(SessionOutcome::Established | SessionOutcome::StaleAuthority) => attempt = 0,
             Ok(SessionOutcome::Refused(code)) => {
                 state.note_refusal(code);
@@ -242,15 +301,26 @@ enum SessionOutcome {
     Refused(RefusalCode),
 }
 
+struct SessionChannels {
+    result_rx: broadcast::Receiver<StepResult>,
+    fetch_tx: broadcast::Sender<WeightFetchResult>,
+    fetch_rx: broadcast::Receiver<WeightFetchResult>,
+}
+
 async fn session(
     hub_address: &str,
     config: &NodeClientConfig,
     state: &NodeState,
-    outbox: &Outbox,
+    outbox: &Arc<Outbox>,
     outgoing: &mut mpsc::Receiver<TelemetryBatch>,
     dispatch_tx: &mpsc::UnboundedSender<StepDispatch>,
-    mut result_rx: broadcast::Receiver<StepResult>,
+    channels: SessionChannels,
 ) -> Result<SessionOutcome> {
+    let SessionChannels {
+        mut result_rx,
+        fetch_tx,
+        mut fetch_rx,
+    } = channels;
     let (mut ws, _response) = tokio_tungstenite::connect_async::<&str>(hub_address).await.context("dial hub")?;
     let node_id = config.node_key.node_id();
     let mut seq = SeqState::default();
@@ -321,6 +391,54 @@ async fn session(
                             return Ok(SessionOutcome::Established);
                         }
                     }
+                    Message::WeightFetch(fetch) => {
+                        if let Some(cache) = &config.weights {
+                            let cache = Arc::clone(cache);
+                            let push_outbox = Arc::clone(outbox);
+                            let fetch_key = config.node_key.clone();
+                            let storage_address = config.storage_address.clone();
+                            let fetch_tx = fetch_tx.clone();
+                            tokio::spawn(async move {
+                                let outcome =
+                                    weights::ensure_weight(&cache, Some(&push_outbox), storage_address.as_deref(), &fetch_key, fetch.source.as_ref(), &fetch.model).await;
+                                let result = match outcome {
+                                    Ok(_) => WeightFetchResult {
+                                        model: fetch.model,
+                                        fetched: true,
+                                        error: None,
+                                    },
+                                    Err(error) => WeightFetchResult {
+                                        model: fetch.model,
+                                        fetched: false,
+                                        error: Some(format!("{error:#}")),
+                                    },
+                                };
+                                if let Err(error) = fetch_tx.send(result) {
+                                    debug!(%error, "no live session for the weight fetch result");
+                                }
+                            });
+                        } else {
+                            let result = WeightFetchResult {
+                                model: fetch.model,
+                                fetched: false,
+                                error: Some("this node has no weight cache configured".to_owned()),
+                            };
+                            if let Err(error) = fetch_tx.send(result) {
+                                debug!(%error, "no live session for the weight fetch result");
+                            }
+                        }
+                    }
+                    Message::WeightUse(use_request) => {
+                        let message = Message::WeightUse(use_request);
+                        match serde_json::to_string(&message) {
+                            Ok(text) => {
+                                if let Err(error) = outbox.push(DEST_STORAGE, KIND_WEIGHTS, text).and_then(|id| outbox.commit().map(|_| id)) {
+                                    debug!(%error, "weight pin row not queued");
+                                }
+                            }
+                            Err(error) => debug!(%error, "weight pin not serializable"),
+                        }
+                    }
                     Message::Refused(refused) => return Ok(SessionOutcome::Refused(refused.code)),
                     other => tracing::debug!(?other, "ignoring hub frame"),
                 }
@@ -343,6 +461,18 @@ async fn session(
                     Err(broadcast::error::RecvError::Lagged(count)) => {
                         tracing::debug!(count, "step result stream lagged; pending rows redeliver on the next session");
                     },
+                    Err(broadcast::error::RecvError::Closed) => return Ok(SessionOutcome::Established),
+                }
+            }
+            fetch_result = fetch_rx.recv() => {
+                match fetch_result {
+                    Ok(result) => {
+                        let envelope = envelope_for(state.epoch(), &node_id, &mut seq, Message::WeightFetchResult(result));
+                        send_envelope(&mut ws, &envelope).await?;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(count)) => {
+                        debug!(count, "weight fetch result stream lagged");
+                    }
                     Err(broadcast::error::RecvError::Closed) => return Ok(SessionOutcome::Established),
                 }
             }
@@ -381,5 +511,20 @@ fn apply_update(state: &NodeState, update: &RosterUpdate) {
     }
     for node_id in &update.revoked {
         roster.retain(|entry| entry.node_id != *node_id);
+    }
+}
+
+fn publish_step_result(outbox: &Outbox, result_tx: &broadcast::Sender<StepResult>, mut result: StepResult) {
+    match serde_json::to_string(&result) {
+        Ok(text) => match outbox.push(DEST_HUB, KIND_STEP, text).and_then(|id| outbox.commit().map(|_| id)) {
+            Ok(id) => {
+                result.outbox_id = id;
+                if let Err(error) = result_tx.send(result) {
+                    tracing::debug!(%error, "no live session for the step result; pending redelivery covers it");
+                }
+            }
+            Err(error) => error!(%error, "step result not queued"),
+        },
+        Err(error) => error!(%error, "step result not serializable"),
     }
 }
