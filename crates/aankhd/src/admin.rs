@@ -10,6 +10,7 @@ use tracing::info;
 use aankh_core::config;
 use aankh_core::identity::NodeKey;
 use aankh_core::identity::derive_node_id;
+use aankh_core::promotion;
 use aankh_core::roster::RosterStore;
 use aankh_core::roster::db_path;
 use aankh_core::wire::admin::AdminOutcome;
@@ -118,11 +119,5 @@ fn resolve_hub_address(explicit: Option<&str>, config_path: &Path) -> Result<Str
     }
     let config = config::load(config_path).with_context(|| format!("load {}", config_path.display()))?;
     let bind = config.hub.bind.as_deref().context("pass --hub, or configure [hub] bind on the hub machine")?;
-    let (host, port) = bind.rsplit_once(':').context("hub bind must be host:port")?;
-    let host = if host.is_empty() || host == "0.0.0.0" || host == "::" || host == "[::]" {
-        "127.0.0.1"
-    } else {
-        host
-    };
-    Ok(format!("ws://{host}:{port}"))
+    promotion::wire_address_for(bind)
 }

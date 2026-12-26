@@ -142,9 +142,11 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
     };
     let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let _dispatch_tx = dispatch_tx;
-        let _ = hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx).await;
+        let _shutdown_tx = shutdown_tx;
+        let _ = hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx, shutdown_rx).await;
     });
     Ok(format!("ws://127.0.0.1:{port}"))
 }
@@ -153,6 +155,7 @@ fn spawn_node(hub_address: &str, key: NodeKey, name: &str, outbox: Arc<Outbox>, 
     let state = Arc::new(node::NodeState::default());
     let config = node::NodeClientConfig {
         hub_address: hub_address.to_owned(),
+        storage_address: None,
         node_key: key,
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
@@ -548,9 +551,11 @@ async fn telemetry_backfills_after_reconnect_without_losing_history() -> Result<
     let hub_store = Arc::clone(&hub_state);
     let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let _dispatch_tx = dispatch_tx;
-        let _ = hub::serve_with_listener(listener, hub_roster, identity, hub_store, dispatch_rx, event_tx).await;
+        let _shutdown_tx = shutdown_tx;
+        let _ = hub::serve_with_listener(listener, hub_roster, identity, hub_store, dispatch_rx, event_tx, shutdown_rx).await;
     });
 
     let connected = wait_until(|| state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;

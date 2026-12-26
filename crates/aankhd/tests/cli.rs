@@ -50,6 +50,12 @@ impl HubRig {
         let hub_key = NodeKey::generate();
         hub_key.save(&hub_key_path).context("save hub key")?;
         let port = free_port()?;
+        let claim = aankh_core::promotion::HubClaim {
+            node_id: hub_key.node_id(),
+            address: format!("ws://127.0.0.1:{port}"),
+            epoch: 1,
+        };
+        aankh_core::promotion::save_claim(&data_dir, &claim).context("write the hub claim")?;
         let config_path = root.join("aankh.toml");
         let config = format!("[node]\nstorage = \"ws://storage.internal:8420\"\nname = \"hub-rig\"\n\n[hub]\nbind = \"127.0.0.1:{port}\"\n");
         std::fs::write(&config_path, config).context("write config")?;

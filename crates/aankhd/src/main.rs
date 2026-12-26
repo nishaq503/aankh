@@ -2,6 +2,7 @@ mod admin;
 mod hitl;
 mod install;
 mod lab;
+mod promote;
 mod run;
 mod workflow;
 
@@ -37,6 +38,8 @@ pub enum Command {
     Workflow(workflow::WorkflowOptions),
     #[command(about = "List, show, resolve, and reframe HITL decisions on the hub (run on the hub machine)")]
     Hitl(hitl::HitlOptions),
+    #[command(about = "Promote this machine to hub: acquire state, claim the current-hub record, and prepare serving (run on the target machine)")]
+    Promote(promote::PromoteOptions),
 }
 
 #[derive(Debug, Subcommand)]
@@ -58,6 +61,7 @@ fn main() -> anyhow::Result<()> {
         Command::Lab(args) => lab::cmd(&args),
         Command::Workflow(args) => workflow::cmd(&args),
         Command::Hitl(args) => hitl::cmd(&args),
+        Command::Promote(args) => runtime()?.block_on(promote::cmd(&args)),
         Command::Service {
             service: ServiceCommand::Install(args),
         } => install::cmd(&args),

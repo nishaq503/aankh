@@ -3,6 +3,7 @@ pub mod hub_state;
 pub mod identity;
 pub mod outbox;
 pub mod probes;
+pub mod promotion;
 pub mod roster;
 pub mod routing;
 pub mod run;

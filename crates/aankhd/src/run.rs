@@ -16,8 +16,8 @@ use aankh_core::config;
 use aankh_core::hub_state::HubState;
 use aankh_core::identity::NodeKey;
 use aankh_core::outbox::Outbox;
+use aankh_core::promotion;
 use aankh_core::roster::RosterStore;
-use aankh_core::run::RunEngine;
 use aankh_core::run::RunEngineConfig;
 use aankh_core::secrets;
 use aankh_core::step_runner;
@@ -72,6 +72,19 @@ pub async fn cmd(args: &Options) -> Result<()> {
     let engine_views: Arc<std::sync::Mutex<Vec<EngineView>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
 
     let mut wire_tasks = Vec::new();
+    if let Some(bind) = config.storage.bind.as_deref() {
+        let storage_dir = config.storage.data_dir.as_deref().map_or_else(|| args.data_dir.clone(), PathBuf::from);
+        std::fs::create_dir_all(&storage_dir).with_context(|| format!("create storage dir {}", storage_dir.display()))?;
+        let store_path = wire::storage::db_path(&storage_dir);
+        let store = Arc::new(wire::storage::StorageStore::open(&store_path).with_context(|| format!("open storage db {}", store_path.display()))?);
+        let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("bind storage wire {bind}"))?;
+        info!(bind = %bind, "storage wire capability enabled");
+        wire_tasks.push(tokio::spawn(async move {
+            if let Err(error) = wire::storage::serve(listener, store).await {
+                tracing::error!(%error, "storage wire server stopped");
+            }
+        }));
+    }
     if let Some(bind) = config.hub.bind.as_deref() {
         let self_entry = RosterEntry {
             node_id: node_key.node_id(),
@@ -86,38 +99,36 @@ pub async fn cmd(args: &Options) -> Result<()> {
         let opened = Arc::new(HubState::open(&state_path).with_context(|| format!("open hub state db {}", state_path.display()))?);
         opened.record_admission(&self_entry).context("record hub self-admission in the registry")?;
         info!(path = %state_path.display(), "hub state db ready");
-        let identity = wire::hub::HubIdentity {
-            node_id: node_key.node_id(),
-            epoch: wire::hub::INITIAL_EPOCH,
+        let hub_address = promotion::wire_address_for(bind).with_context(|| format!("resolve the hub wire address for {bind}"))?;
+        let capability = promotion::HubCapability {
+            bind: bind.to_owned(),
+            hub_address,
+            hub_state: Arc::clone(&opened),
+            roster: Arc::clone(&roster),
+            node_key: node_key.clone(),
+            storage_address: config.node.storage.clone(),
+            data_dir: args.data_dir.clone(),
+            engine_config: RunEngineConfig {
+                node_step_cap: config.hub.step_cap.unwrap_or(2),
+                ..RunEngineConfig::default()
+            },
         };
-        let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("bind hub wire {bind}"))?;
-        info!(bind = %bind, "hub wire capability enabled");
-        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let engine_config = RunEngineConfig {
-            node_step_cap: config.hub.step_cap.unwrap_or(2),
-            ..RunEngineConfig::default()
-        };
-        let engine = Arc::new(RunEngine::new(Arc::clone(&opened), engine_config, dispatch_tx).context("build run engine")?);
-        wire_tasks.push(tokio::spawn(engine.run(event_rx)));
-        let hub_for_wire = Arc::clone(&opened);
-        wire_tasks.push(tokio::spawn(async move {
-            if let Err(error) = wire::hub::serve_with_listener(listener, roster, identity, hub_for_wire, dispatch_rx, event_tx).await {
-                tracing::error!(%error, "hub wire server stopped");
-            }
-        }));
+        info!(bind = %bind, "hub capability enabled; serving follows the current-hub record");
+        wire_tasks.push(tokio::spawn(capability.run()));
         hub_state = Some(opened);
     }
-    if let Some(hub_address) = config.node.hub.as_deref() {
+    {
         let state = Arc::new(wire::node::NodeState::default());
+        state.set_epoch_file(promotion::epoch_path(&args.data_dir));
         let client = wire::node::NodeClientConfig {
-            hub_address: hub_address.to_owned(),
+            hub_address: config.node.hub.clone().unwrap_or_default(),
+            storage_address: Some(config.node.storage.clone()),
             node_key: node_key.clone(),
             name: config.node.name.clone(),
             tags: config.node.tags.clone(),
         };
         let (outgoing_tx, outgoing_rx) = mpsc::channel(OUTBOX_QUEUE);
-        info!(hub = %hub_address, "node backbone enabled");
+        info!(hub = ?config.node.hub, storage = %config.node.storage, "node backbone enabled");
         let runner = step_runner::engine_runner(Arc::clone(&engine_views));
         wire_tasks.push(tokio::spawn(wire::node::run(client, state, Arc::clone(&outbox), outgoing_rx, runner)));
         let group_commit = Duration::from_millis(config.node.outbox.group_commit_ms.max(1));
@@ -135,7 +146,7 @@ pub async fn cmd(args: &Options) -> Result<()> {
     let mut maintain = tokio::time::interval(Duration::from_secs(config.node.telemetry_interval_secs.max(1)));
     maintain.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-    let telemetry_outbox = config.node.hub.is_some().then_some(outbox.as_ref());
+    let telemetry_outbox = Some(outbox.as_ref());
     tokio::select! {
         () = run_loop(&mut supervisor, &store, telemetry_outbox, hub_state.as_deref(), &engine_views, &mut tick, &mut maintain) => {}
         () = wait_for_shutdown() => {}

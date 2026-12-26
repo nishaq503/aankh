@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
@@ -13,6 +14,7 @@ use tokio::io::AsyncWrite;
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
+use tracing::debug;
 use tracing::error;
 use tracing::info;
 
@@ -21,15 +23,18 @@ use crate::outbox::DEST_HUB;
 use crate::outbox::KIND_STEP;
 use crate::outbox::KIND_TELEMETRY;
 use crate::outbox::Outbox;
+use crate::promotion::write_last_epoch;
 use crate::run::StepRequest;
 use crate::run::StepRunner;
 use crate::wire::envelope_for;
 use crate::wire::next_frame;
 use crate::wire::recv_envelope;
 use crate::wire::send_envelope;
+use crate::wire::storage;
 
 use aankh_protocol::Auth;
 use aankh_protocol::Hello;
+use aankh_protocol::HubRecord;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::RefusalCode;
@@ -47,6 +52,7 @@ use aankh_protocol::is_stale_epoch;
 #[derive(Debug, Clone)]
 pub struct NodeClientConfig {
     pub hub_address: String,
+    pub storage_address: Option<String>,
     pub node_key: NodeKey,
     pub name: Option<String>,
     pub tags: Vec<String>,
@@ -55,6 +61,7 @@ pub struct NodeClientConfig {
 #[derive(Debug, Default)]
 pub struct NodeState {
     epoch: AtomicU64,
+    epoch_file: Mutex<Option<PathBuf>>,
     roster: Mutex<Vec<RosterEntry>>,
     stale_rejections: AtomicU64,
     last_refusal: Mutex<Option<RefusalCode>>,
@@ -63,6 +70,10 @@ pub struct NodeState {
 impl NodeState {
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Relaxed)
+    }
+
+    pub fn set_epoch_file(&self, path: PathBuf) {
+        *lock(&self.epoch_file) = Some(path);
     }
 
     pub fn roster(&self) -> Vec<RosterEntry> {
@@ -78,7 +89,15 @@ impl NodeState {
     }
 
     fn note_epoch(&self, epoch: u64) {
-        self.epoch.fetch_max(epoch, Ordering::Relaxed);
+        let previous = self.epoch.fetch_max(epoch, Ordering::Relaxed);
+        if epoch <= previous {
+            return;
+        }
+        if let Some(path) = lock(&self.epoch_file).clone()
+            && let Err(error) = write_last_epoch(&path, epoch)
+        {
+            debug!(%error, "last hub epoch not persisted");
+        }
     }
 
     fn note_refusal(&self, code: RefusalCode) {
@@ -150,24 +169,71 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
             }
         });
     }
+    let mut hub_address = config.hub_address.clone();
     let mut attempt: u32 = 0;
     loop {
-        match session(&config, &state, &outbox, &mut outgoing, &dispatch_tx, result_tx.subscribe()).await {
+        if hub_address.is_empty() {
+            let discovered = match discover_hub(&config).await {
+                Ok(record) => record.filter(|record| !record.address.is_empty()),
+                Err(err) => {
+                    debug!(%err, "storage discovery found no hub yet");
+                    None
+                }
+            };
+            if let Some(record) = discovered {
+                info!(hub = %record.address, epoch = record.epoch, "hub address from storage discovery");
+                hub_address = record.address;
+                attempt = 0;
+                continue;
+            }
+            let delay = backoff_delay(attempt);
+            attempt = attempt.saturating_add(1);
+            tokio::time::sleep(delay).await;
+            continue;
+        }
+        match session(&hub_address, &config, &state, &outbox, &mut outgoing, &dispatch_tx, result_tx.subscribe()).await {
             Ok(SessionOutcome::Established | SessionOutcome::StaleAuthority) => attempt = 0,
             Ok(SessionOutcome::Refused(code)) => {
                 state.note_refusal(code);
                 if code == RefusalCode::NotAdmitted {
-                    info!(hub = %config.hub_address, "not admitted — discovery-only; retrying");
+                    info!(hub = %hub_address, "not admitted — discovery-only; retrying");
                 } else {
-                    error!(hub = %config.hub_address, code = %code, "hub refused the node");
+                    error!(hub = %hub_address, code = %code, "hub refused the node");
                 }
             }
-            Err(err) => error!(%err, hub = %config.hub_address, "hub wire session failed"),
+            Err(err) => error!(%err, hub = %hub_address, "hub wire session failed"),
+        }
+        if let Some(record) = discover_after_session(&config, &hub_address).await {
+            info!(previous = %hub_address, hub = %record.address, epoch = record.epoch, "hub address from storage discovery");
+            hub_address = record.address;
+            attempt = 0;
         }
         let delay = backoff_delay(attempt);
         attempt = attempt.saturating_add(1);
         tokio::time::sleep(delay).await;
     }
+}
+
+async fn discover_hub(config: &NodeClientConfig) -> Result<Option<HubRecord>> {
+    match &config.storage_address {
+        Some(storage_address) => storage::discover(storage_address, &config.node_key, storage::CLIENT_TIMEOUT).await,
+        None => Ok(None),
+    }
+}
+
+async fn discover_after_session(config: &NodeClientConfig, hub_address: &str) -> Option<HubRecord> {
+    let record = match discover_hub(config).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return None,
+        Err(err) => {
+            debug!(%err, "storage discovery failed after the hub session");
+            return None;
+        }
+    };
+    if record.address.is_empty() || record.address == hub_address {
+        return None;
+    }
+    Some(record)
 }
 
 enum SessionOutcome {
@@ -177,6 +243,7 @@ enum SessionOutcome {
 }
 
 async fn session(
+    hub_address: &str,
     config: &NodeClientConfig,
     state: &NodeState,
     outbox: &Outbox,
@@ -184,7 +251,7 @@ async fn session(
     dispatch_tx: &mpsc::UnboundedSender<StepDispatch>,
     mut result_rx: broadcast::Receiver<StepResult>,
 ) -> Result<SessionOutcome> {
-    let (mut ws, _response) = tokio_tungstenite::connect_async::<&str>(&config.hub_address).await.context("dial hub")?;
+    let (mut ws, _response) = tokio_tungstenite::connect_async::<&str>(hub_address).await.context("dial hub")?;
     let node_id = config.node_key.node_id();
     let mut seq = SeqState::default();
     let mut hello = Hello {
@@ -219,7 +286,7 @@ async fn session(
     state.note_epoch(welcome_epoch);
     let entries = roster.len();
     *lock(&state.roster) = roster;
-    info!(hub = %config.hub_address, entries, epoch = welcome_epoch, "hub backbone established");
+    info!(hub = %hub_address, entries, epoch = welcome_epoch, "hub backbone established");
     drain_step_results(&mut ws, welcome_epoch, &node_id, &mut seq, outbox).await?;
     loop {
         tokio::select! {

@@ -11,6 +11,7 @@ use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
+use tokio::sync::watch;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::accept_async;
 use tracing::debug;
@@ -34,6 +35,7 @@ use aankh_protocol::Admit;
 use aankh_protocol::Challenge;
 use aankh_protocol::Envelope;
 use aankh_protocol::Hello;
+use aankh_protocol::HubHandoff;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::RefusalCode;
@@ -88,6 +90,7 @@ struct ConnContext {
     handles: Handles,
     changed: Arc<Notify>,
     event_tx: mpsc::UnboundedSender<HubEvent>,
+    shutdown: watch::Receiver<bool>,
 }
 
 struct BroadcastState {
@@ -101,20 +104,6 @@ struct RosterBroadcast {
     state: BroadcastState,
 }
 
-pub async fn serve(
-    bind_addr: &str,
-    roster: Arc<RosterStore>,
-    identity: HubIdentity,
-    hub_state: Arc<HubState>,
-    dispatch_rx: mpsc::UnboundedReceiver<(String, Message)>,
-    event_tx: mpsc::UnboundedSender<HubEvent>,
-) -> Result<()> {
-    let listener = TcpListener::bind(bind_addr).await.with_context(|| format!("bind hub wire {bind_addr}"))?;
-    let addr = listener.local_addr().context("hub wire local address")?;
-    info!(addr = %addr, "hub wire server listening");
-    serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx).await
-}
-
 pub async fn serve_with_listener(
     listener: TcpListener,
     roster: Arc<RosterStore>,
@@ -122,6 +111,7 @@ pub async fn serve_with_listener(
     hub_state: Arc<HubState>,
     dispatch_rx: mpsc::UnboundedReceiver<(String, Message)>,
     event_tx: mpsc::UnboundedSender<HubEvent>,
+    shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
     let broadcast = RosterBroadcast {
         handles: Arc::new(Mutex::new(Vec::new())),
@@ -131,19 +121,39 @@ pub async fn serve_with_listener(
             sent: roster.entries().context("read initial roster")?,
         },
     };
-    serve_loop(listener, roster, broadcast, identity, hub_state, dispatch_rx, event_tx).await;
+    let wire = HubWire {
+        roster: Arc::clone(&roster),
+        broadcast,
+        identity,
+        hub_state: Arc::clone(&hub_state),
+        dispatch_rx,
+        event_tx,
+        shutdown,
+    };
+    serve_loop(listener, wire).await;
     Ok(())
 }
 
-async fn serve_loop(
-    listener: TcpListener,
+struct HubWire {
     roster: Arc<RosterStore>,
     broadcast: RosterBroadcast,
     identity: HubIdentity,
     hub_state: Arc<HubState>,
-    mut dispatch_rx: mpsc::UnboundedReceiver<(String, Message)>,
+    dispatch_rx: mpsc::UnboundedReceiver<(String, Message)>,
     event_tx: mpsc::UnboundedSender<HubEvent>,
-) {
+    shutdown: watch::Receiver<bool>,
+}
+
+async fn serve_loop(listener: TcpListener, wire: HubWire) {
+    let HubWire {
+        roster,
+        broadcast,
+        identity,
+        hub_state,
+        mut dispatch_rx,
+        event_tx,
+        mut shutdown,
+    } = wire;
     let RosterBroadcast { handles, changed, mut state } = broadcast;
     let mut tick = tokio::time::interval(ROSTER_POLL);
     let mut next_conn_id = 0usize;
@@ -161,6 +171,7 @@ async fn serve_loop(
                             handles: Arc::clone(&handles),
                             changed: Arc::clone(&changed),
                             event_tx: event_tx.clone(),
+                            shutdown: shutdown.clone(),
                         };
                         tokio::spawn(handle_connection(stream, peer, ctx, next_conn_id, tx, rx));
                     }
@@ -184,6 +195,10 @@ async fn serve_loop(
             }
             _ = tick.tick() => broadcast_if_changed(&roster, &handles, &mut state),
             () = changed.notified() => broadcast_if_changed(&roster, &handles, &mut state),
+            _ = shutdown.changed() => {
+                info!("hub demoted; stopping the hub wire server");
+                break;
+            }
         }
     }
 }
@@ -313,7 +328,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
             rx: mut inbox,
         } = self;
         let admin = node_id == ctx.identity.node_id;
+        let mut shutdown = ctx.shutdown.clone();
         loop {
+            if *shutdown.borrow() {
+                break;
+            }
             tokio::select! {
                 incoming = recv_envelope(&mut ws) => {
                     match incoming {
@@ -345,6 +364,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                         None => break,
                     }
                 }
+                _ = shutdown.changed() => break,
             }
         }
         lock(&ctx.handles).retain(|handle| handle.conn_id != conn_id);
@@ -458,6 +478,29 @@ where
             );
             send_envelope(ws, &envelope).await.is_ok()
         }
+        Message::HubHandoffRequest => match ctx.hub_state.snapshot() {
+            Ok(snapshot) => match serde_json::to_string(&snapshot) {
+                Ok(snapshot_json) => {
+                    let handoff = Message::HubHandoff(HubHandoff {
+                        epoch: ctx.identity.epoch,
+                        snapshot_json,
+                    });
+                    let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, handoff);
+                    info!(node_id, "hub state handoff served");
+                    send_envelope(ws, &envelope).await.is_ok()
+                }
+                Err(error) => {
+                    error!(%error, "hub snapshot not serializable");
+                    refuse_frame(ws, &ctx.identity, seq, RefusalCode::Malformed).await;
+                    false
+                }
+            },
+            Err(error) => {
+                error!(%error, "hub snapshot failed");
+                refuse_frame(ws, &ctx.identity, seq, RefusalCode::ProtocolViolation).await;
+                false
+            }
+        },
         other => {
             debug!(?other, %peer, "ignoring node frame");
             true

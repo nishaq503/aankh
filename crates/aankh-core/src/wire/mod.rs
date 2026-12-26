@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod hub;
 pub mod node;
+pub mod storage;
 
 use anyhow::Context;
 use anyhow::Result;
