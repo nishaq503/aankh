@@ -13,6 +13,7 @@ use tokio::time::MissedTickBehavior;
 use tracing::info;
 
 use aankh_core::config;
+use aankh_core::hub_state::HubState;
 use aankh_core::identity::NodeKey;
 use aankh_core::outbox::Outbox;
 use aankh_core::roster::RosterStore;
@@ -62,6 +63,8 @@ pub async fn cmd(args: &Options) -> Result<()> {
     let roster_path = aankh_core::roster::db_path(&args.data_dir);
     let roster = Arc::new(RosterStore::open(&roster_path).with_context(|| format!("open roster db {}", roster_path.display()))?);
 
+    let mut hub_state: Option<Arc<HubState>> = None;
+
     let mut wire_tasks = Vec::new();
     if let Some(bind) = config.hub.bind.as_deref() {
         let self_entry = RosterEntry {
@@ -73,18 +76,23 @@ pub async fn cmd(args: &Options) -> Result<()> {
         if roster.admit(&self_entry).context("self-admit the hub node")? {
             info!("hub self-admitted to the roster");
         }
+        let state_path = aankh_core::hub_state::db_path(&args.data_dir);
+        let opened = Arc::new(HubState::open(&state_path).with_context(|| format!("open hub state db {}", state_path.display()))?);
+        opened.record_admission(&self_entry).context("record hub self-admission in the registry")?;
+        info!(path = %state_path.display(), "hub state db ready");
         let identity = wire::hub::HubIdentity {
             node_id: node_key.node_id(),
             epoch: wire::hub::INITIAL_EPOCH,
         };
         let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("bind hub wire {bind}"))?;
         info!(bind = %bind, "hub wire capability enabled");
-        let hub_store = Arc::clone(&store);
+        let hub_for_wire = Arc::clone(&opened);
         wire_tasks.push(tokio::spawn(async move {
-            if let Err(error) = wire::hub::serve_with_listener(listener, roster, identity, hub_store).await {
+            if let Err(error) = wire::hub::serve_with_listener(listener, roster, identity, hub_for_wire).await {
                 tracing::error!(%error, "hub wire server stopped");
             }
         }));
+        hub_state = Some(opened);
     }
     if let Some(hub_address) = config.node.hub.as_deref() {
         let state = Arc::new(wire::node::NodeState::default());
@@ -114,7 +122,7 @@ pub async fn cmd(args: &Options) -> Result<()> {
 
     let telemetry_outbox = config.node.hub.is_some().then_some(outbox.as_ref());
     tokio::select! {
-        () = run_loop(&mut supervisor, &store, telemetry_outbox, &mut tick, &mut maintain) => {}
+        () = run_loop(&mut supervisor, &store, telemetry_outbox, hub_state.as_deref(), &mut tick, &mut maintain) => {}
         () = wait_for_shutdown() => {}
     }
     for task in wire_tasks {
@@ -124,13 +132,25 @@ pub async fn cmd(args: &Options) -> Result<()> {
     Ok(())
 }
 
-async fn run_loop(supervisor: &mut Supervisor, store: &Store, outbox: Option<&Outbox>, tick: &mut Interval, maintain: &mut Interval) {
+async fn run_loop(
+    supervisor: &mut Supervisor,
+    store: &Store,
+    outbox: Option<&Outbox>,
+    hub_state: Option<&HubState>,
+    tick: &mut Interval,
+    maintain: &mut Interval,
+) {
     loop {
         tokio::select! {
             _ = tick.tick() => supervisor.tick(store, outbox).await,
             _ = maintain.tick() => {
                 if let Err(error) = store.maintain(now_ms()) {
                     tracing::error!(%error, "telemetry maintenance failed");
+                }
+                if let Some(hub_state) = hub_state
+                    && let Err(error) = hub_state.maintain_telemetry(now_ms())
+                {
+                    tracing::error!(%error, "hub telemetry maintenance failed");
                 }
             }
         }

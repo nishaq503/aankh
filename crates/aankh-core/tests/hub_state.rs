@@ -1,0 +1,267 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
+use tokio::net::TcpListener;
+
+use aankh_core::hub_state::HubState;
+use aankh_core::hub_state::RoleMappingEntry;
+use aankh_core::hub_state::db_path;
+use aankh_core::identity::NodeKey;
+use aankh_core::probes::OsSnapshot;
+use aankh_core::roster::RosterStore;
+use aankh_core::telemetry::RAW_RETENTION_MS;
+use aankh_core::telemetry::ROLLUP_RETENTION_MS;
+use aankh_core::telemetry::SamplePayload;
+use aankh_core::wire::admin;
+use aankh_core::wire::hub;
+
+use aankh_protocol::Admit;
+use aankh_protocol::Message;
+use aankh_protocol::Revoke;
+use aankh_protocol::RosterEntry;
+
+const TEST_TIMEOUT: Duration = Duration::from_secs(20);
+const BASE_MS: u64 = 1_700_000_000_000;
+
+fn scratch_dir(name: &str) -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("aankh-hub-state-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    Ok(dir)
+}
+
+fn free_port() -> Result<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind probe port")?;
+    let port = listener.local_addr().context("probe address")?.port();
+    drop(listener);
+    Ok(port)
+}
+
+fn entry(key: &NodeKey, name: &str) -> RosterEntry {
+    RosterEntry {
+        node_id: key.node_id(),
+        public_key: key.public_hex(),
+        name: Some(name.to_owned()),
+        tags: vec!["test".to_owned()],
+    }
+}
+
+async fn wait_until(mut probe: impl FnMut() -> bool, timeout: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while tokio::time::Instant::now() < deadline {
+        if probe() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    probe()
+}
+
+fn open_roster(root: &std::path::Path) -> Result<Arc<RosterStore>> {
+    let path = aankh_core::roster::db_path(root);
+    let store = RosterStore::open(&path).with_context(|| format!("open roster db {}", path.display()))?;
+    Ok(Arc::new(store))
+}
+
+fn open_hub_state(root: &std::path::Path) -> Result<Arc<HubState>> {
+    let path = db_path(root);
+    let state = HubState::open(&path).with_context(|| format!("open hub state db {}", path.display()))?;
+    Ok(Arc::new(state))
+}
+
+fn sample_payload(ts_ms: u64, cpu_pct: f64) -> SamplePayload {
+    SamplePayload {
+        taken_at_ms: ts_ms,
+        os: OsSnapshot {
+            taken_at_ms: ts_ms,
+            cpu_pct: Some(cpu_pct),
+            mem_total_bytes: None,
+            mem_used_bytes: None,
+            swap_total_bytes: None,
+            swap_used_bytes: None,
+            gpus: vec![],
+        },
+        engines: vec![],
+    }
+}
+
+async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<HubState>) -> Result<String> {
+    let port = free_port()?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind hub listener")?;
+    let identity = hub::HubIdentity {
+        node_id: hub_key.node_id(),
+        epoch: hub::INITIAL_EPOCH,
+    };
+    tokio::spawn(async move {
+        let _ = hub::serve_with_listener(listener, roster, identity, hub_state).await;
+    });
+    Ok(format!("ws://127.0.0.1:{port}"))
+}
+
+#[tokio::test]
+async fn registry_reflects_admissions_and_revocations() -> Result<()> {
+    let root = scratch_dir("registry")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    roster.admit(&entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    let hub_address = start_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
+
+    let newcomer = NodeKey::generate();
+    let newcomer_id = newcomer.node_id();
+    let admit = Message::Admit(Admit {
+        public_key: newcomer.public_hex(),
+        name: Some("rig-2".to_owned()),
+        tags: vec!["gpu".to_owned()],
+    });
+    let outcome = admin::run_admin(&hub_address, &hub_key, admit, &newcomer_id, TEST_TIMEOUT)
+        .await
+        .context("run admit")?;
+    ensure!(matches!(outcome, admin::AdminOutcome::Confirmed(_)), "admission not confirmed: {outcome:?}");
+    let admitted = wait_until(
+        || {
+            hub_state
+                .registry_entries()
+                .is_ok_and(|entries| entries.iter().any(|candidate| candidate.node_id == newcomer_id))
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+    ensure!(admitted, "registry never reflected the admission");
+    let entries = hub_state.registry_entries()?;
+    let found = entries
+        .iter()
+        .find(|candidate| candidate.node_id == newcomer_id)
+        .context("registry entry vanished")?;
+    ensure!(found.public_key == newcomer.public_hex(), "registry key mismatch: {found:?}");
+    ensure!(found.name.as_deref() == Some("rig-2"), "registry name mismatch: {found:?}");
+    ensure!(found.tags == vec!["gpu".to_owned()], "registry tags mismatch: {found:?}");
+
+    let revoke = Message::Revoke(Revoke { node_id: newcomer_id.clone() });
+    let outcome = admin::run_admin(&hub_address, &hub_key, revoke, &newcomer_id, TEST_TIMEOUT)
+        .await
+        .context("run revoke")?;
+    ensure!(matches!(outcome, admin::AdminOutcome::Confirmed(_)), "revocation not confirmed: {outcome:?}");
+    let revoked = wait_until(
+        || {
+            hub_state
+                .registry_entries()
+                .is_ok_and(|entries| !entries.iter().any(|candidate| candidate.node_id == newcomer_id))
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+    ensure!(revoked, "registry never reflected the revocation");
+    Ok(())
+}
+
+#[test]
+fn telemetry_tiers_roll_up_and_expire() -> Result<()> {
+    let root = scratch_dir("tiers")?;
+    let hub_state = open_hub_state(&root)?;
+    let samples = vec![
+        (1u64, sample_payload(BASE_MS, 10.0)),
+        (2, sample_payload(BASE_MS + 1, 20.0)),
+        (3, sample_payload(BASE_MS + 2, 30.0)),
+    ];
+    let up_to = hub_state.record_telemetry_batch("node-a", &samples)?;
+    ensure!(up_to == 3, "watermark did not advance: {up_to}");
+    ensure!(hub_state.sample_count()? == 3, "raw samples missing after ingest");
+
+    hub_state.maintain_telemetry(BASE_MS + 60_000)?;
+    let rollups = hub_state.telemetry_rollups("os", "cpu_pct", 0)?;
+    ensure!(!rollups.is_empty(), "no rollups folded from complete buckets");
+
+    hub_state.maintain_telemetry(BASE_MS + RAW_RETENTION_MS + 1_000)?;
+    ensure!(hub_state.sample_count()? == 0, "raw samples did not expire at the 6h retention");
+    let rollups = hub_state.telemetry_rollups("os", "cpu_pct", 0)?;
+    ensure!(!rollups.is_empty(), "rollups expired inside the 30d retention");
+
+    hub_state.maintain_telemetry(BASE_MS + ROLLUP_RETENTION_MS + 120_000)?;
+    let rollups = hub_state.telemetry_rollups("os", "cpu_pct", 0)?;
+    ensure!(rollups.is_empty(), "rollups did not expire at the 30d retention");
+    let marks = hub_state.high_water_marks()?;
+    ensure!(!marks.is_empty(), "high-water marks vanished with history truncation");
+    Ok(())
+}
+
+#[test]
+fn high_water_marks_survive_reopen_and_raw_truncation() -> Result<()> {
+    let root = scratch_dir("high-water")?;
+    {
+        let hub_state = open_hub_state(&root)?;
+        let samples = vec![(1u64, sample_payload(BASE_MS, 42.0))];
+        hub_state.record_telemetry_batch("node-a", &samples)?;
+        hub_state.maintain_telemetry(BASE_MS + 60_000)?;
+        hub_state.maintain_telemetry(BASE_MS + RAW_RETENTION_MS + 1_000)?;
+        ensure!(!hub_state.high_water_marks()?.is_empty(), "marks missing before restart");
+        ensure!(hub_state.sample_count()? == 0, "raw history not truncated");
+    }
+    let reopened = open_hub_state(&root)?;
+    let marks = reopened.high_water_marks()?;
+    let cpu = marks
+        .iter()
+        .find(|mark| mark.metric == "cpu_pct")
+        .context("cpu high-water missing after reopen")?;
+    ensure!((cpu.value - 42.0).abs() < f64::EPSILON, "high-water value drifted: {}", cpu.value);
+    Ok(())
+}
+
+#[test]
+fn lab_config_crud_round_trips() -> Result<()> {
+    let root = scratch_dir("lab")?;
+    let hub_state = open_hub_state(&root)?;
+    ensure!(hub_state.tiers()?.is_empty(), "fresh tier set not empty");
+    ensure!(hub_state.add_tier("   ").is_err(), "blank tier accepted");
+    hub_state.add_tier("orchestrator")?;
+    hub_state.add_tier("worker")?;
+    hub_state.add_tier("orchestrator")?;
+    ensure!(hub_state.tiers()? == vec!["orchestrator".to_owned(), "worker".to_owned()], "tier set drifted");
+    ensure!(hub_state.set_role_mapping("ghost", &[]).is_err(), "mapping for an unknown role accepted");
+    ensure!(
+        hub_state
+            .set_role_mapping(
+                "worker",
+                &[RoleMappingEntry {
+                    model: "  ".to_owned(),
+                    footprint_bytes: None
+                }]
+            )
+            .is_err(),
+        "blank model accepted"
+    );
+
+    let mapping = vec![
+        RoleMappingEntry {
+            model: "fast-model".to_owned(),
+            footprint_bytes: Some(8 << 30),
+        },
+        RoleMappingEntry {
+            model: "slow-model".to_owned(),
+            footprint_bytes: None,
+        },
+    ];
+    hub_state.set_role_mapping("worker", &mapping)?;
+    ensure!(hub_state.role_mapping("worker")? == mapping, "role mapping round-trip drifted");
+
+    let replaced = vec![RoleMappingEntry {
+        model: "only-model".to_owned(),
+        footprint_bytes: None,
+    }];
+    hub_state.set_role_mapping("worker", &replaced)?;
+    ensure!(hub_state.role_mapping("worker")? == replaced, "role mapping replace drifted");
+
+    hub_state.remove_tier("worker")?;
+    ensure!(hub_state.tiers()? == vec!["orchestrator".to_owned()], "tier removal drifted");
+    ensure!(hub_state.role_mapping("worker")?.is_empty(), "tier removal left orphan mappings");
+    ensure!(!hub_state.remove_tier("worker")?, "removing an absent tier must report false");
+
+    drop(hub_state);
+    let reopened = open_hub_state(&root)?;
+    ensure!(reopened.tiers()? == vec!["orchestrator".to_owned()], "tier set did not persist across reopen");
+    Ok(())
+}

@@ -9,6 +9,8 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 
+use aankh_core::hub_state::HubState;
+use aankh_core::hub_state::db_path;
 use aankh_core::identity::NodeKey;
 
 const AANKHD_BIN: &str = env!("CARGO_BIN_EXE_aankhd");
@@ -116,6 +118,21 @@ impl HubRig {
         }
         Ok(text)
     }
+
+    fn lab(&self, args: &[&str]) -> Result<String> {
+        let output = Command::new(AANKHD_BIN)
+            .args(args)
+            .arg("--data-dir")
+            .arg(&self.data_dir)
+            .output()
+            .context("run lab")?;
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        if !output.status.success() {
+            anyhow::bail!("lab {args:?} failed ({}): {text}", output.status);
+        }
+        Ok(text)
+    }
 }
 
 impl Drop for HubRig {
@@ -168,5 +185,48 @@ fn admit_against_a_dead_hub_fails() -> Result<()> {
         .status()
         .context("run admit")?;
     ensure!(!status.success(), "admit against a dead hub must fail");
+    Ok(())
+}
+
+#[test]
+fn hub_registry_holds_self_admission() -> Result<()> {
+    let rig = HubRig::start("registry")?;
+    let hub_key = NodeKey::load(&rig.hub_key_path).context("load hub key")?;
+    let hub_id = hub_key.node_id();
+    let path = db_path(&rig.data_dir);
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    let mut admitted = false;
+    while Instant::now() < deadline && !admitted {
+        if let Ok(state) = HubState::open(&path) {
+            admitted = state
+                .registry_entries()
+                .is_ok_and(|entries| entries.iter().any(|entry| entry.node_id == hub_id));
+        }
+        if !admitted {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    ensure!(admitted, "hub registry never held the self-admission");
+    Ok(())
+}
+
+#[test]
+fn lab_config_cli_round_trip() -> Result<()> {
+    let rig = HubRig::start("lab")?;
+    rig.lab(&["lab", "add-tier", "orchestrator"])?;
+    rig.lab(&["lab", "set-mapping", "orchestrator", "qwen3:32b=68719476736", "llama3:70b"])?;
+    let output = rig.lab(&["lab", "show"])?;
+    ensure!(output.contains("orchestrator"), "show missing the tier: {output}");
+    ensure!(output.contains("qwen3:32b"), "show missing the model: {output}");
+    ensure!(output.contains("68719476736"), "show missing the footprint: {output}");
+    let data_dir = rig.data_dir.to_str().context("data dir is not valid UTF-8")?;
+    let status = Command::new(AANKHD_BIN)
+        .args(["lab", "set-mapping", "ghost", "some-model", "--data-dir", data_dir])
+        .status()
+        .context("run lab set-mapping")?;
+    ensure!(!status.success(), "mapping for an unknown tier must fail");
+    rig.lab(&["lab", "remove-tier", "orchestrator"])?;
+    let output = rig.lab(&["lab", "show"])?;
+    ensure!(!output.contains("orchestrator"), "tier survived removal: {output}");
     Ok(())
 }
