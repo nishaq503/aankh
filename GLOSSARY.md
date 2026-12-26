@@ -193,5 +193,9 @@ The aankh desktop application: a Tauri-based pure UI client that connects direct
 _Avoid_: dashboard, GUI daemon
 
 **Viewer**:
-An admitted hub peer flagged `viewer` in its hello: it receives **Telemetry** fanout and connection status but is excluded from roster events and compute placement. The cockpit is the only viewer in v0.1.
+An admitted hub peer flagged `viewer` in its hello: it receives **Telemetry** fanout, connection status, and **Roster** updates; since M14 it may drive **Introduction**, revocation, and **Lab config** from the cockpit — v0.1 has no human auth, the tailnet and the machine key are the trust boundary. Compute placement stays excluded. The cockpit is the only viewer in v0.1.
 _Avoid_: observer, read-only node
+
+**Disk pressure**:
+The storage-health state in which a storage node's free space falls below its configured threshold. **Nodes** sample and report it on the wire; the **Hub** caches the latest report into the cockpit snapshot and the cockpit raises a purge prompt — resolution is always a human-decided purge.
+_Avoid_: low-disk warning, threshold alert

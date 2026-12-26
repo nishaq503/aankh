@@ -1,5 +1,5 @@
 [package]
-name = "adapter"
+name = "aankh-adapter"
 description = "aankh engine adapter — one bundled binary serving engine profiles over the adapter contract"
 version.workspace = true
 edition.workspace = true

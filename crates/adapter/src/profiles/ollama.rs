@@ -1,6 +1,6 @@
+use crate::contract::EngineSpec;
 use aankh_protocol::telemetry::ModelInfo;
 use aankh_protocol::telemetry::ModelState;
-use adapter::contract::EngineSpec;
 use anyhow::Context;
 use anyhow::Result;
 
@@ -118,9 +118,9 @@ mod tests {
 
     fn test_spec(executable: Option<&str>) -> EngineSpec {
         EngineSpec {
-            contract: adapter::contract::CONTRACT_VERSION,
+            contract: crate::contract::CONTRACT_VERSION,
             profile: "ollama".to_owned(),
-            mode: adapter::contract::EngineMode::Spawn,
+            mode: crate::contract::EngineMode::Spawn,
             engine: "ollama-test".to_owned(),
             executable: executable.map(str::to_owned),
             args: vec!["--extra".to_owned()],

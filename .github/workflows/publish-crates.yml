@@ -1,0 +1,55 @@
+name: Publish crates
+
+on:
+  push:
+    tags:
+      - "**[0-9]+.[0-9]+.[0-9]+*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  publish:
+    name: crates.io (dependency order)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100"
+
+      - name: Publish aankh-protocol, aankh-core, aankh-adapter, aankhd
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          crates=(aankh-protocol aankh-core aankh-adapter aankhd)
+          last=$(( ${#crates[@]} - 1 ))
+          for index in "${!crates[@]}"; do
+            crate="${crates[$index]}"
+            cargo publish -p "$crate" --no-verify
+            if [ "$index" -eq "$last" ]; then
+              continue
+            fi
+            echo "waiting for $crate $version to appear in the crates.io index"
+            published=0
+            for _ in $(seq 1 90); do
+              if curl -sf "https://crates.io/api/v1/crates/$crate/$version" > /dev/null; then
+                published=1
+                break
+              fi
+              sleep 10
+            done
+            if [ "$published" != 1 ]; then
+              echo "::error::crates.io index still missing $crate $version after 15 minutes"
+              exit 1
+            fi
+          done

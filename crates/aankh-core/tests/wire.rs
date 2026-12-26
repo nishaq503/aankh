@@ -43,15 +43,22 @@ use aankh_protocol::Hello;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::RefusalCode;
+use aankh_protocol::Revoke;
 use aankh_protocol::RosterEntry;
+use aankh_protocol::RosterOutcome;
 use aankh_protocol::RosterUpdate;
 use aankh_protocol::SeqState;
+use aankh_protocol::StoragePressure;
 use aankh_protocol::TelemetryBatch;
 use aankh_protocol::TelemetrySample;
 use aankh_protocol::Welcome;
 use aankh_protocol::WorkflowSubmit;
 use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::cockpit::CockpitTelemetry;
+use aankh_protocol::cockpit::LabMapping;
+use aankh_protocol::cockpit::LabMappingEntry;
+use aankh_protocol::cockpit::LabMigration;
+use aankh_protocol::cockpit::LabUpdate;
 use aankh_protocol::hello_sign_bytes;
 use adapter::contract::now_ms;
 
@@ -165,6 +172,7 @@ fn spawn_node(hub_address: &str, key: NodeKey, name: &str, outbox: Arc<Outbox>, 
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
         weights: None,
+        pressure: None,
     };
     let runner: StepRunner = Arc::new(|_request: StepRequest| -> StepFuture { Box::pin(async { StepExecution::success("unused") }) });
     tokio::spawn(node::run(config, Arc::clone(&state), outbox, outgoing, runner));
@@ -925,5 +933,231 @@ async fn viewer_workflow_submit_is_stored_and_validated() -> Result<()> {
     ensure!(rejected.name == "broken", "rejected under {}", rejected.name);
     ensure!(rejected.reason.contains("no steps"), "reason: {}", rejected.reason);
     ensure!(hub_state.load_workflow_def("broken")?.is_none(), "rejected definition must not be stored");
+    Ok(())
+}
+
+async fn connect_peer(
+    hub_address: &str,
+    key: &NodeKey,
+    viewer: bool,
+) -> Result<(WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, SeqState)> {
+    let (mut ws, _response) = connect_async::<&str>(hub_address).await.context("peer connect")?;
+    let mut seq = SeqState::default();
+    let node_id = key.node_id();
+    let mut hello = Hello {
+        protocol_version: PROTOCOL_VERSION,
+        node_id: node_id.clone(),
+        public_key: key.public_hex(),
+        name: Some("peer".to_owned()),
+        tags: vec![],
+        viewer,
+        signature: String::new(),
+    };
+    let signature = key.sign(&hello_sign_bytes(&hello));
+    hello.signature = aankh_protocol::hex::encode(&signature.to_bytes());
+    send_frame(&mut ws, &mut seq, &node_id, Message::Hello(hello)).await?;
+    let Message::Challenge(challenge) = recv_frame(&mut ws).await? else {
+        anyhow::bail!("peer handshake: expected a challenge");
+    };
+    let challenge_signature = key.sign(&challenge_sign_bytes(&node_id, &challenge.nonce));
+    let auth = Auth {
+        signature: aankh_protocol::hex::encode(&challenge_signature.to_bytes()),
+    };
+    send_frame(&mut ws, &mut seq, &node_id, Message::Auth(auth)).await?;
+    let Message::Welcome(_) = recv_frame(&mut ws).await? else {
+        anyhow::bail!("peer handshake: expected a welcome");
+    };
+    Ok((ws, seq))
+}
+
+#[tokio::test]
+async fn viewer_edits_lab_config_over_the_wire() -> Result<()> {
+    let root = scratch_dir("viewer-lab")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let cockpit_key = NodeKey::generate();
+    roster.admit(&entry(&hub_key, "hub-rig"))?;
+    roster.admit(&entry(&cockpit_key, "cockpit"))?;
+    let hub_address = start_hub(roster, &hub_key, hub_state.clone()).await?;
+    let (mut ws, mut seq) = connect_peer(&hub_address, &cockpit_key, true).await?;
+    let cockpit_id = cockpit_key.node_id();
+
+    let update = LabUpdate {
+        tiers: vec!["large".to_owned(), "small".to_owned()],
+        mappings: vec![LabMapping {
+            role: "large".to_owned(),
+            entries: vec![LabMappingEntry {
+                model: "m1".to_owned(),
+                footprint_bytes: Some(8 << 30),
+                source: None,
+            }],
+        }],
+        migrations: vec![LabMigration {
+            from: "retired".to_owned(),
+            to: "large".to_owned(),
+        }],
+    };
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::LabUpdate(update)).await?;
+    let outcome = loop {
+        if let Message::LabOutcome(outcome) = recv_frame(&mut ws).await? {
+            break outcome;
+        }
+    };
+    ensure!(outcome.applied, "lab update rejected: {:?}", outcome.reason);
+
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::LabRequest).await?;
+    let snapshot = loop {
+        if let Message::LabSnapshot(snapshot) = recv_frame(&mut ws).await? {
+            break snapshot;
+        }
+    };
+    ensure!(snapshot.tiers == vec!["large".to_owned(), "small".to_owned()], "tiers: {:?}", snapshot.tiers);
+    ensure!(
+        snapshot.mappings.len() == 1 && snapshot.mappings[0].role == "large",
+        "mappings: {:?}",
+        snapshot.mappings
+    );
+    ensure!(
+        snapshot.mappings[0].entries[0].footprint_bytes == Some(8 << 30),
+        "footprint lost: {:?}",
+        snapshot.mappings
+    );
+    ensure!(
+        snapshot.migrations
+            == vec![LabMigration {
+                from: "retired".to_owned(),
+                to: "large".to_owned()
+            }],
+        "migrations: {:?}",
+        snapshot.migrations
+    );
+
+    let invalid = LabUpdate {
+        tiers: vec!["large".to_owned()],
+        mappings: vec![LabMapping {
+            role: "ghost".to_owned(),
+            entries: vec![],
+        }],
+        migrations: vec![],
+    };
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::LabUpdate(invalid)).await?;
+    let outcome = loop {
+        if let Message::LabOutcome(outcome) = recv_frame(&mut ws).await? {
+            break outcome;
+        }
+    };
+    ensure!(!outcome.applied, "a mapping for a role outside the tier set must be rejected");
+    ensure!(
+        outcome.reason.as_deref().is_some_and(|reason| reason.contains("tier set")),
+        "reason: {:?}",
+        outcome.reason
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn viewer_introduction_and_revocation_get_roster_acks() -> Result<()> {
+    let root = scratch_dir("viewer-roster")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let cockpit_key = NodeKey::generate();
+    let rig_key = NodeKey::generate();
+    let rig_id = rig_key.node_id();
+    roster.admit(&entry(&hub_key, "hub-rig"))?;
+    roster.admit(&entry(&cockpit_key, "cockpit"))?;
+    let hub_address = start_hub(roster, &hub_key, hub_state).await?;
+    let (mut ws, mut seq) = connect_peer(&hub_address, &cockpit_key, true).await?;
+    let cockpit_id = cockpit_key.node_id();
+
+    let admit = Admit {
+        public_key: rig_key.public_hex(),
+        name: Some("rig-b".to_owned()),
+        tags: vec!["gpu".to_owned()],
+    };
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::Admit(admit)).await?;
+    let ack = loop {
+        if let Message::RosterAck(ack) = recv_frame(&mut ws).await? {
+            break ack;
+        }
+    };
+    ensure!(ack.outcome == RosterOutcome::Admitted(rig_id.clone()), "ack: {:?}", ack.outcome);
+
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::CockpitRequest).await?;
+    let snapshot = loop {
+        if let Message::CockpitSnapshot(snapshot) = recv_frame(&mut ws).await? {
+            break snapshot;
+        }
+    };
+    ensure!(
+        snapshot.nodes.iter().any(|node| node.entry.node_id == rig_id),
+        "admitted node missing from the snapshot"
+    );
+
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::Revoke(Revoke { node_id: rig_id.clone() })).await?;
+    let ack = loop {
+        if let Message::RosterAck(ack) = recv_frame(&mut ws).await? {
+            break ack;
+        }
+    };
+    ensure!(ack.outcome == RosterOutcome::Revoked(rig_id.clone()), "ack: {:?}", ack.outcome);
+
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::Revoke(Revoke { node_id: "missing".to_owned() })).await?;
+    let ack = loop {
+        if let Message::RosterAck(ack) = recv_frame(&mut ws).await? {
+            break ack;
+        }
+    };
+    ensure!(ack.outcome == RosterOutcome::Refused(RefusalCode::UnknownNode), "ack: {:?}", ack.outcome);
+
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::CockpitRequest).await?;
+    let Message::CockpitSnapshot(_) = recv_frame(&mut ws).await? else {
+        anyhow::bail!("the viewer session must survive refusals");
+    };
+    Ok(())
+}
+
+#[tokio::test]
+async fn storage_pressure_surfaces_in_the_cockpit_snapshot() -> Result<()> {
+    let root = scratch_dir("viewer-pressure")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let storage_key = NodeKey::generate();
+    let storage_id = storage_key.node_id();
+    let cockpit_key = NodeKey::generate();
+    roster.admit(&entry(&hub_key, "hub-rig"))?;
+    roster.admit(&entry(&storage_key, "storage-rig"))?;
+    roster.admit(&entry(&cockpit_key, "cockpit"))?;
+    let hub_address = start_hub(roster, &hub_key, hub_state).await?;
+
+    let (mut node_ws, mut node_seq) = connect_peer(&hub_address, &storage_key, false).await?;
+    let pressure = StoragePressure {
+        free_bytes: 1024,
+        threshold_bytes: 4096,
+        under_pressure: true,
+    };
+    send_frame(&mut node_ws, &mut node_seq, &storage_id, Message::StoragePressure(pressure)).await?;
+
+    let (mut ws, mut seq) = connect_peer(&hub_address, &cockpit_key, true).await?;
+    let cockpit_id = cockpit_key.node_id();
+    let mut storage = None;
+    for _ in 0..20 {
+        send_frame(&mut ws, &mut seq, &cockpit_id, Message::CockpitRequest).await?;
+        if let Message::CockpitSnapshot(snapshot) = recv_frame(&mut ws).await? {
+            ensure!(snapshot.hub_node_id == hub_key.node_id(), "hub identity: {}", snapshot.hub_node_id);
+            if let Some(state) = snapshot.storage {
+                storage = Some(state);
+                break;
+            }
+        }
+    }
+    let storage = storage.context("storage pressure never surfaced")?;
+    ensure!(storage.node_id == storage_id, "storage node: {}", storage.node_id);
+    ensure!(
+        storage.under_pressure && storage.free_bytes == 1024 && storage.threshold_bytes == 4096,
+        "storage: {storage:?}"
+    );
     Ok(())
 }

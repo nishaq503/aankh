@@ -30,6 +30,10 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::contract::AdapterEvent;
+use crate::contract::DiagnosticsReport;
+use crate::contract::OperationAccepted;
+use crate::contract::REQUEST_ID_HEADER;
 use crate::profiles;
 use crate::shared::EngineHealth;
 use crate::shared::Shared;
@@ -45,10 +49,6 @@ use crate::shared::record_wall_clock;
 use aankh_protocol::telemetry::EngineRecord;
 use aankh_protocol::telemetry::HealthRecord;
 use aankh_protocol::telemetry::ModelState;
-use adapter::contract::AdapterEvent;
-use adapter::contract::DiagnosticsReport;
-use adapter::contract::OperationAccepted;
-use adapter::contract::REQUEST_ID_HEADER;
 
 pub async fn serve(shared: Arc<Shared>, listener: tokio::net::TcpListener, mut shutdown: watch::Receiver<bool>) -> ExitCode {
     let app = Router::new()
@@ -428,7 +428,7 @@ async fn handle_sse_line(shared: &Arc<Shared>, tx: &tokio::sync::mpsc::Sender<Re
         return true;
     }
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) {
-        let now = adapter::contract::now_ms();
+        let now = crate::contract::now_ms();
         if let Some(timing) = profiles::extract_timing(shared.profile, &value, now) {
             shared.stats.record(timing);
             stats.native_recorded = true;

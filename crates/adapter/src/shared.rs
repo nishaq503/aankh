@@ -17,6 +17,15 @@ use anyhow::Result;
 use tokio::sync::broadcast;
 use tokio::sync::watch;
 
+use crate::contract;
+use crate::contract::AdapterEvent;
+use crate::contract::CONTRACT_VERSION;
+use crate::contract::EngineMode;
+use crate::contract::EngineProfile;
+use crate::contract::EngineSpec;
+use crate::contract::ExitInfo;
+use crate::contract::Handshake;
+use crate::contract::ModelSpec;
 use aankh_protocol::telemetry::EngineRecord;
 use aankh_protocol::telemetry::HealthRecord;
 use aankh_protocol::telemetry::ModelInfo;
@@ -26,15 +35,6 @@ use aankh_protocol::telemetry::REASON_ENGINE_UNREACHABLE;
 use aankh_protocol::telemetry::REASON_READY_TIMEOUT;
 use aankh_protocol::telemetry::REASON_SPAWN_FAILED_PERMANENT;
 use aankh_protocol::telemetry::Readiness;
-use adapter::contract;
-use adapter::contract::AdapterEvent;
-use adapter::contract::CONTRACT_VERSION;
-use adapter::contract::EngineMode;
-use adapter::contract::EngineProfile;
-use adapter::contract::EngineSpec;
-use adapter::contract::ExitInfo;
-use adapter::contract::Handshake;
-use adapter::contract::ModelSpec;
 
 use crate::profiles;
 

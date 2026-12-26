@@ -2,11 +2,11 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+use crate::contract::EngineSpec;
+use crate::contract::ModelSpec;
 use aankh_protocol::telemetry::KvUsage;
 use aankh_protocol::telemetry::ModelInfo;
 use aankh_protocol::telemetry::ModelState;
-use adapter::contract::EngineSpec;
-use adapter::contract::ModelSpec;
 use anyhow::Context;
 use anyhow::Result;
 

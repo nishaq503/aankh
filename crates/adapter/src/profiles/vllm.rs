@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
+use crate::contract::EngineSpec;
 use aankh_protocol::telemetry::KvUsage;
 use aankh_protocol::telemetry::ModelInfo;
 use aankh_protocol::telemetry::ModelState;
-use adapter::contract::EngineSpec;
 use anyhow::Context;
 use anyhow::Result;
 
@@ -102,13 +102,13 @@ mod tests {
 
     fn test_spec() -> EngineSpec {
         EngineSpec {
-            contract: adapter::contract::CONTRACT_VERSION,
+            contract: crate::contract::CONTRACT_VERSION,
             profile: "vllm".to_owned(),
-            mode: adapter::contract::EngineMode::Spawn,
+            mode: crate::contract::EngineMode::Spawn,
             engine: "vllm-test".to_owned(),
             executable: None,
             args: vec!["--tensor-parallel-size".to_owned(), "2".to_owned()],
-            models: vec![adapter::contract::ModelSpec {
+            models: vec![crate::contract::ModelSpec {
                 path: "/models/qwen.gguf".to_owned(),
                 alias: None,
                 gpu: None,

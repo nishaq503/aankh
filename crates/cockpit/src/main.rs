@@ -55,6 +55,10 @@ fn main() {
             run_definition,
             hitl_resolve,
             hitl_reframe,
+            lab_refresh,
+            lab_apply,
+            admit_node,
+            revoke_node,
         ])
         .run(tauri::generate_context!())
     {
@@ -136,6 +140,9 @@ async fn forward_events(app: tauri::AppHandle, url: String, mut events: mpsc::Un
             WireEvent::HitlRejected { decision_id, reason } => {
                 serde_json::json!({ "outcome": "rejected", "decision_id": decision_id, "reason": reason })
             }
+            WireEvent::Lab(snapshot) => serde_json::to_value(&snapshot).unwrap_or_default(),
+            WireEvent::LabOutcome { applied, reason } => serde_json::json!({ "applied": applied, "reason": reason }),
+            WireEvent::Roster(outcome) => serde_json::to_value(&outcome).unwrap_or_default(),
         };
         let _ = app.emit(name, &payload);
     }
@@ -150,6 +157,9 @@ fn event_name(event: &WireEvent) -> &'static str {
         WireEvent::WorkflowStored { .. } | WireEvent::WorkflowRejected { .. } => "cockpit://workflow",
         WireEvent::Runs(_) => "cockpit://runs",
         WireEvent::HitlResolved { .. } | WireEvent::HitlReframed { .. } | WireEvent::HitlRejected { .. } => "cockpit://hitl-outcome",
+        WireEvent::Lab(_) => "cockpit://lab",
+        WireEvent::LabOutcome { .. } => "cockpit://lab-outcome",
+        WireEvent::Roster(_) => "cockpit://roster-outcome",
     }
 }
 
@@ -249,5 +259,42 @@ async fn hitl_reframe(connection: tauri::State<'_, Connection>, decision_id: Str
     let sender = commands.as_ref().ok_or("not connected to a hub")?;
     sender
         .send(wire::WireCommand::ReframeHitl { decision_id, note })
+        .map_err(|_| "hub link is closed".to_owned())
+}
+
+#[tauri::command]
+async fn lab_refresh(connection: tauri::State<'_, Connection>) -> Result<(), String> {
+    let commands = connection.commands.lock().await;
+    let sender = commands.as_ref().ok_or("not connected to a hub")?;
+    sender.send(wire::WireCommand::RequestLab).map_err(|_| "hub link is closed".to_owned())
+}
+
+#[tauri::command]
+async fn lab_apply(connection: tauri::State<'_, Connection>, update: String) -> Result<(), String> {
+    let update: aankh_protocol::cockpit::LabUpdate = serde_json::from_str(&update).map_err(|error| error.to_string())?;
+    let commands = connection.commands.lock().await;
+    let sender = commands.as_ref().ok_or("not connected to a hub")?;
+    sender.send(wire::WireCommand::UpdateLab(update)).map_err(|_| "hub link is closed".to_owned())
+}
+
+#[tauri::command]
+async fn admit_node(connection: tauri::State<'_, Connection>, public_key: String, name: Option<String>, tags: Vec<String>) -> Result<(), String> {
+    let public_key = public_key.trim().to_owned();
+    if public_key.is_empty() {
+        return Err("public key is empty".to_owned());
+    }
+    let commands = connection.commands.lock().await;
+    let sender = commands.as_ref().ok_or("not connected to a hub")?;
+    sender
+        .send(wire::WireCommand::AdmitNode { public_key, name, tags })
+        .map_err(|_| "hub link is closed".to_owned())
+}
+
+#[tauri::command]
+async fn revoke_node(connection: tauri::State<'_, Connection>, node_id: String) -> Result<(), String> {
+    let commands = connection.commands.lock().await;
+    let sender = commands.as_ref().ok_or("not connected to a hub")?;
+    sender
+        .send(wire::WireCommand::RevokeNode { node_id })
         .map_err(|_| "hub link is closed".to_owned())
 }

@@ -1,6 +1,6 @@
+use crate::contract::EngineSpec;
 use aankh_protocol::telemetry::ModelInfo;
 use aankh_protocol::telemetry::ModelState;
-use adapter::contract::EngineSpec;
 use anyhow::Context;
 use anyhow::Result;
 
@@ -72,13 +72,13 @@ mod tests {
 
     fn test_spec() -> EngineSpec {
         EngineSpec {
-            contract: adapter::contract::CONTRACT_VERSION,
+            contract: crate::contract::CONTRACT_VERSION,
             profile: "mlx".to_owned(),
-            mode: adapter::contract::EngineMode::Spawn,
+            mode: crate::contract::EngineMode::Spawn,
             engine: "mlx-test".to_owned(),
             executable: None,
             args: vec!["--decode-concurrency".to_owned(), "2".to_owned()],
-            models: vec![adapter::contract::ModelSpec {
+            models: vec![crate::contract::ModelSpec {
                 path: "mlx-community/Qwen2.5-7B-4bit".to_owned(),
                 alias: None,
                 gpu: None,

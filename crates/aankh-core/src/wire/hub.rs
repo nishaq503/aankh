@@ -22,6 +22,7 @@ use tracing::warn;
 
 use crate::hub_state::DecisionResolution;
 use crate::hub_state::HubState;
+use crate::hub_state::RoleMappingEntry;
 use crate::roster::RosterStore;
 use crate::run::DecisionState;
 use crate::run::ExchangeAuthor;
@@ -46,12 +47,19 @@ use aankh_protocol::cockpit::HitlReframed;
 use aankh_protocol::cockpit::HitlRejected;
 use aankh_protocol::cockpit::HitlResolve;
 use aankh_protocol::cockpit::HitlResolved;
+use aankh_protocol::cockpit::LabMapping;
+use aankh_protocol::cockpit::LabMappingEntry;
+use aankh_protocol::cockpit::LabMigration;
+use aankh_protocol::cockpit::LabOutcome;
+use aankh_protocol::cockpit::LabSnapshot;
+use aankh_protocol::cockpit::LabUpdate;
 use aankh_protocol::cockpit::LoopBudget;
 use aankh_protocol::cockpit::MetricSeries;
 use aankh_protocol::cockpit::RunSnapshot;
 use aankh_protocol::cockpit::RunsSnapshot;
 use aankh_protocol::cockpit::SeriesPoint;
 use aankh_protocol::cockpit::StepSnapshot;
+use aankh_protocol::cockpit::StorageState;
 use aankh_protocol::derive_node_id;
 use aankh_protocol::telemetry::SamplePayload;
 use adapter::contract::now_ms;
@@ -66,10 +74,13 @@ use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::RefusalCode;
 use aankh_protocol::Refused;
+use aankh_protocol::RosterAck;
 use aankh_protocol::RosterEntry;
+use aankh_protocol::RosterOutcome;
 use aankh_protocol::RosterUpdate;
 use aankh_protocol::SeqState;
 use aankh_protocol::StepResult;
+use aankh_protocol::StoragePressure;
 use aankh_protocol::WeightFetchResult;
 use aankh_protocol::Welcome;
 use aankh_protocol::WorkflowRejected;
@@ -134,6 +145,7 @@ struct ConnContext {
     changed: Arc<Notify>,
     event_tx: mpsc::UnboundedSender<HubEvent>,
     shutdown: watch::Receiver<bool>,
+    pressure: Arc<Mutex<Option<(String, StoragePressure)>>>,
 }
 
 struct BroadcastState {
@@ -172,6 +184,7 @@ pub async fn serve_with_listener(
         dispatch_rx,
         event_tx,
         shutdown,
+        pressure: Arc::new(Mutex::new(None)),
     };
     serve_loop(listener, wire).await;
     Ok(())
@@ -185,6 +198,7 @@ struct HubWire {
     dispatch_rx: mpsc::UnboundedReceiver<(String, Message)>,
     event_tx: mpsc::UnboundedSender<HubEvent>,
     shutdown: watch::Receiver<bool>,
+    pressure: Arc<Mutex<Option<(String, StoragePressure)>>>,
 }
 
 async fn serve_loop(listener: TcpListener, wire: HubWire) {
@@ -196,6 +210,7 @@ async fn serve_loop(listener: TcpListener, wire: HubWire) {
         mut dispatch_rx,
         event_tx,
         mut shutdown,
+        pressure,
     } = wire;
     let RosterBroadcast { handles, changed, mut state } = broadcast;
     let mut tick = tokio::time::interval(ROSTER_POLL);
@@ -216,6 +231,7 @@ async fn serve_loop(listener: TcpListener, wire: HubWire) {
                             changed: Arc::clone(&changed),
                             event_tx: event_tx.clone(),
                             shutdown: shutdown.clone(),
+                            pressure: Arc::clone(&pressure),
                         };
                         tokio::spawn(handle_connection(stream, peer, ctx, next_conn_id, tx, rx));
                     }
@@ -448,7 +464,7 @@ where
     let admin = node_id == ctx.identity.node_id;
 
     match frame.payload {
-        Message::Admit(admit) if admin => {
+        Message::Admit(admit) if admin || viewer => {
             match admit_entry(&admit, &ctx.roster) {
                 Ok(entry) => {
                     if let Err(error) = ctx.hub_state.record_admission(&entry) {
@@ -456,15 +472,21 @@ where
                     }
                     ctx.changed.notify_waiters();
                     info!(node_id = %entry.node_id, name = ?entry.name, "roster admission");
+                    let admitted = entry.node_id.clone();
+                    send_roster_ack(ws, &ctx.identity, seq, RosterOutcome::Admitted(admitted)).await;
                 }
                 Err(code) => {
-                    refuse_frame(ws, &ctx.identity, seq, code).await;
-                    return false;
+                    if admin {
+                        refuse_frame(ws, &ctx.identity, seq, code).await;
+                        return false;
+                    }
+                    warn!(%code, "viewer admission refused");
+                    send_roster_ack(ws, &ctx.identity, seq, RosterOutcome::Refused(code)).await;
                 }
             }
             true
         }
-        Message::Revoke(revoke) if admin => {
+        Message::Revoke(revoke) if admin || viewer => {
             match ctx.roster.revoke(&revoke.node_id) {
                 Ok(true) => {
                     if let Err(error) = ctx.hub_state.record_revocation(&revoke.node_id) {
@@ -472,15 +494,23 @@ where
                     }
                     ctx.changed.notify_waiters();
                     info!(node_id = %revoke.node_id, "roster revocation");
+                    let revoked = revoke.node_id.clone();
+                    send_roster_ack(ws, &ctx.identity, seq, RosterOutcome::Revoked(revoked)).await;
                 }
                 Ok(false) => {
-                    refuse_frame(ws, &ctx.identity, seq, RefusalCode::UnknownNode).await;
-                    return false;
+                    if admin {
+                        refuse_frame(ws, &ctx.identity, seq, RefusalCode::UnknownNode).await;
+                        return false;
+                    }
+                    send_roster_ack(ws, &ctx.identity, seq, RosterOutcome::Refused(RefusalCode::UnknownNode)).await;
                 }
                 Err(err) => {
                     error!(%err, "roster revoke failed");
-                    refuse_frame(ws, &ctx.identity, seq, RefusalCode::BadAdmission).await;
-                    return false;
+                    if admin {
+                        refuse_frame(ws, &ctx.identity, seq, RefusalCode::BadAdmission).await;
+                        return false;
+                    }
+                    send_roster_ack(ws, &ctx.identity, seq, RosterOutcome::Refused(RefusalCode::BadAdmission)).await;
                 }
             }
             true
@@ -563,13 +593,69 @@ where
             let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, outcome);
             send_envelope(ws, &envelope).await.is_ok()
         }
+        Message::LabRequest if admin || viewer => {
+            match ctx.hub_state.lab_snapshot() {
+                Ok(lab) => {
+                    let snapshot = LabSnapshot {
+                        tiers: lab.tiers.into_iter().collect(),
+                        mappings: lab
+                            .mappings
+                            .into_iter()
+                            .map(|(role, entries)| LabMapping {
+                                role,
+                                entries: entries
+                                    .into_iter()
+                                    .map(|entry| LabMappingEntry {
+                                        model: entry.model,
+                                        footprint_bytes: entry.footprint_bytes,
+                                        source: entry.source,
+                                    })
+                                    .collect(),
+                            })
+                            .collect(),
+                        migrations: lab.migrations.into_iter().map(|(from, to)| LabMigration { from, to }).collect(),
+                    };
+                    let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, Message::LabSnapshot(snapshot));
+                    if send_envelope(ws, &envelope).await.is_err() {
+                        return false;
+                    }
+                }
+                Err(error) => {
+                    error!(%error, "lab snapshot build failed");
+                }
+            }
+            true
+        }
+        Message::LabUpdate(update) if admin || viewer => {
+            let outcome = match apply_lab_update(&update, &ctx.hub_state) {
+                Ok(()) => {
+                    info!("lab config updated over the wire");
+                    LabOutcome { applied: true, reason: None }
+                }
+                Err(reason) => {
+                    warn!(%reason, "lab update rejected");
+                    LabOutcome {
+                        applied: false,
+                        reason: Some(reason),
+                    }
+                }
+            };
+            let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, Message::LabOutcome(outcome));
+            send_envelope(ws, &envelope).await.is_ok()
+        }
+        Message::StoragePressure(pressure) if !viewer => {
+            *ctx.pressure.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((node_id.to_owned(), pressure));
+            true
+        }
         Message::Admit(_)
         | Message::Revoke(_)
         | Message::CockpitRequest
         | Message::WorkflowSubmit(_)
         | Message::RunsRequest
         | Message::HitlResolve(_)
-        | Message::HitlReframe(_) => {
+        | Message::HitlReframe(_)
+        | Message::LabRequest
+        | Message::LabUpdate(_) => {
             refuse_frame(ws, &ctx.identity, seq, RefusalCode::NotAuthorized).await;
             false
         }
@@ -678,6 +764,54 @@ fn store_workflow_definition(name: &str, definition: &str, state: &HubState) -> 
     }
     let canonical = canonicalize(definition)?;
     state.save_workflow_def(name, &canonical).map_err(|error| error.to_string())
+}
+
+fn apply_lab_update(update: &LabUpdate, state: &HubState) -> std::result::Result<(), String> {
+    let current_tiers = state.tiers().map_err(|error| error.to_string())?;
+    for tier in &current_tiers {
+        if !update.tiers.iter().any(|candidate| candidate == tier) {
+            state.remove_tier(tier).map_err(|error| error.to_string())?;
+        }
+    }
+    for tier in &update.tiers {
+        state.add_tier(tier).map_err(|error| error.to_string())?;
+    }
+    let current_mappings = state.all_role_mappings().map_err(|error| error.to_string())?;
+    for (role, _) in &current_mappings {
+        if !update.mappings.iter().any(|mapping| &mapping.role == role) {
+            state.set_role_mapping(role, &[]).map_err(|error| error.to_string())?;
+        }
+    }
+    for mapping in &update.mappings {
+        let entries: Vec<RoleMappingEntry> = mapping
+            .entries
+            .iter()
+            .map(|entry| RoleMappingEntry {
+                model: entry.model.clone(),
+                footprint_bytes: entry.footprint_bytes,
+                source: entry.source.clone(),
+            })
+            .collect();
+        state.set_role_mapping(&mapping.role, &entries).map_err(|error| error.to_string())?;
+    }
+    let current_migrations = state.role_migrations().map_err(|error| error.to_string())?;
+    for (from, _) in &current_migrations {
+        if !update.migrations.iter().any(|migration| &migration.from == from) {
+            state.remove_role_migration(from).map_err(|error| error.to_string())?;
+        }
+    }
+    for migration in &update.migrations {
+        state.add_role_migration(&migration.from, &migration.to).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+async fn send_roster_ack<S>(ws: &mut WebSocketStream<S>, identity: &HubIdentity, seq: &mut SeqState, outcome: RosterOutcome)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let envelope = envelope_for(identity.epoch, &identity.node_id, seq, Message::RosterAck(RosterAck { outcome }));
+    let _ = send_envelope(ws, &envelope).await;
 }
 
 const RUNS_SNAPSHOT_LIMIT: usize = 50;
@@ -869,7 +1003,24 @@ fn cockpit_snapshot(ctx: &ConnContext) -> Result<CockpitSnapshot> {
         }
     }
     let high_water = ctx.hub_state.high_water_marks()?;
-    Ok(CockpitSnapshot { nodes, high_water, series })
+    let storage = ctx
+        .pressure
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .map(|(node_id, pressure)| StorageState {
+            node_id,
+            free_bytes: pressure.free_bytes,
+            threshold_bytes: pressure.threshold_bytes,
+            under_pressure: pressure.under_pressure,
+        });
+    Ok(CockpitSnapshot {
+        hub_node_id: ctx.identity.node_id.clone(),
+        nodes,
+        high_water,
+        series,
+        storage,
+    })
 }
 
 fn authenticate_hello(hello: &Hello, roster: &[RosterEntry]) -> std::result::Result<(), RefusalCode> {

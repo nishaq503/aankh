@@ -1,6 +1,6 @@
+use crate::contract::EngineSpec;
 use aankh_protocol::telemetry::ModelInfo;
 use aankh_protocol::telemetry::ModelState;
-use adapter::contract::EngineSpec;
 use anyhow::Context;
 use anyhow::Result;
 
@@ -183,11 +183,11 @@ pub(crate) fn extract_timing(value: &serde_json::Value, now_ms: u64) -> Option<R
 mod tests {
     use super::*;
 
-    fn test_spec(models: Vec<adapter::contract::ModelSpec>, api_key: Option<&str>) -> EngineSpec {
+    fn test_spec(models: Vec<crate::contract::ModelSpec>, api_key: Option<&str>) -> EngineSpec {
         EngineSpec {
-            contract: adapter::contract::CONTRACT_VERSION,
+            contract: crate::contract::CONTRACT_VERSION,
             profile: "llama.cpp".to_owned(),
-            mode: adapter::contract::EngineMode::Spawn,
+            mode: crate::contract::EngineMode::Spawn,
             engine: "llama-test".to_owned(),
             executable: None,
             args: vec!["--ctx-size".to_owned(), "4096".to_owned()],
@@ -198,8 +198,8 @@ mod tests {
         }
     }
 
-    fn model(path: &str) -> adapter::contract::ModelSpec {
-        adapter::contract::ModelSpec {
+    fn model(path: &str) -> crate::contract::ModelSpec {
+        crate::contract::ModelSpec {
             path: path.to_owned(),
             alias: None,
             gpu: None,

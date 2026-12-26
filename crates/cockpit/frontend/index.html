@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="app.css" />
     <link rel="stylesheet" href="editor.css" />
     <link rel="stylesheet" href="runs.css" />
+    <link rel="stylesheet" href="operator.css" />
   </head>
   <body>
     <header class="topbar">
@@ -21,6 +22,7 @@
         <button id="tab-hitl" class="tab" type="button">
           HITL <span id="hitl-badge" class="hitl-badge hidden">0</span>
         </button>
+        <button id="tab-lab" class="tab" type="button">Lab</button>
       </nav>
       <div class="topbar-spacer"></div>
       <div class="chip-group">
@@ -34,9 +36,11 @@
         <button id="connect-btn" class="btn btn-primary">Connect</button>
         <span id="conn-chip" class="chip chip-muted">disconnected</span>
         <span id="epoch-chip" class="chip chip-muted hidden">epoch —</span>
+        <span id="hub-chip" class="chip chip-muted hidden">hub —</span>
         <span id="nodes-chip" class="chip chip-muted hidden">nodes —</span>
       </div>
     </header>
+    <div id="alerts" class="alerts" role="status" aria-live="polite"></div>
     <main id="main">
       <section id="empty" class="empty">
         <h1>Cluster health at a glance</h1>
@@ -48,7 +52,37 @@
           Cockpit key: <code id="cockpit-key">loading…</code>
         </p>
       </section>
-      <section id="nodes" class="nodes hidden"></section>
+      <section id="nodes" class="nodes hidden">
+        <div class="cluster-bar">
+          <form id="admit-form" class="admit-form">
+            <input
+              id="admit-key"
+              class="hub-input admit-key"
+              type="text"
+              placeholder="node public key (hex)"
+              spellcheck="false"
+              aria-label="node public key"
+              required
+            />
+            <input
+              id="admit-name"
+              class="hub-input"
+              type="text"
+              placeholder="name"
+              aria-label="node name"
+            />
+            <input
+              id="admit-tags"
+              class="hub-input"
+              type="text"
+              placeholder="tags, comma-separated"
+              aria-label="node tags"
+            />
+            <button class="btn btn-primary" type="submit">Admit node</button>
+          </form>
+        </div>
+        <div id="node-cards"></div>
+      </section>
       <section id="workflows" class="workflows hidden">
         <div class="editor-bar">
           <input
@@ -132,6 +166,18 @@
         </div>
         <div id="hitl-cards" class="hitl-cards"></div>
       </section>
+      <section id="lab" class="lab hidden">
+        <div class="panel-bar">
+          <h2 class="panel-title">Lab config</h2>
+          <span class="editor-bar-gap"></span>
+          <span id="lab-status" class="chip chip-muted">not loaded</span>
+          <button id="lab-refresh" class="btn" type="button">Refresh</button>
+          <button id="lab-save" class="btn btn-primary" type="button">
+            Save to hub
+          </button>
+        </div>
+        <div id="lab-body" class="lab-body"></div>
+      </section>
       <div
         id="hitl-modal"
         class="modal hidden"
@@ -151,5 +197,6 @@
     <script src="app.js"></script>
     <script src="editor.js"></script>
     <script src="runs.js"></script>
+    <script src="lab.js"></script>
   </body>
 </html>

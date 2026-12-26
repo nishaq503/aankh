@@ -9,6 +9,9 @@ use crate::cockpit::HitlReframed;
 use crate::cockpit::HitlRejected;
 use crate::cockpit::HitlResolve;
 use crate::cockpit::HitlResolved;
+use crate::cockpit::LabOutcome;
+use crate::cockpit::LabSnapshot;
+use crate::cockpit::LabUpdate;
 use crate::cockpit::RunsSnapshot;
 use serde::Deserialize;
 use serde::Serialize;
@@ -109,6 +112,12 @@ pub enum Message {
     HitlResolved(HitlResolved),
     HitlReframed(HitlReframed),
     HitlRejected(HitlRejected),
+    LabRequest,
+    LabSnapshot(LabSnapshot),
+    LabUpdate(LabUpdate),
+    LabOutcome(LabOutcome),
+    RosterAck(RosterAck),
+    StoragePressure(StoragePressure),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +182,26 @@ pub struct Revoke {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refused {
     pub code: RefusalCode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterAck {
+    pub outcome: RosterOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RosterOutcome {
+    Admitted(String),
+    Revoked(String),
+    Refused(RefusalCode),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoragePressure {
+    pub free_bytes: u64,
+    pub threshold_bytes: u64,
+    pub under_pressure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -642,9 +671,11 @@ mod tests {
         assert!(parsed.is_ok());
 
         let snapshot = CockpitSnapshot {
+            hub_node_id: "hub".to_owned(),
             nodes: vec![],
             high_water: vec![],
             series: vec![],
+            storage: None,
         };
         let json = serde_json::to_string(&Message::CockpitSnapshot(snapshot));
         assert!(json.is_ok(), "{json:?}");
@@ -968,5 +999,66 @@ mod tests {
                 reason: "not open".to_owned()
             }))
         );
+    }
+
+    #[test]
+    fn operator_surface_messages_round_trip() {
+        let lab_snapshot = crate::cockpit::LabSnapshot {
+            tiers: vec!["large".to_owned()],
+            mappings: vec![crate::cockpit::LabMapping {
+                role: "large".to_owned(),
+                entries: vec![crate::cockpit::LabMappingEntry {
+                    model: "m1".to_owned(),
+                    footprint_bytes: Some(8 << 30),
+                    source: None,
+                }],
+            }],
+            migrations: vec![crate::cockpit::LabMigration {
+                from: "old".to_owned(),
+                to: "large".to_owned(),
+            }],
+        };
+        let lab_update = crate::cockpit::LabUpdate {
+            tiers: vec!["large".to_owned()],
+            mappings: vec![crate::cockpit::LabMapping {
+                role: "large".to_owned(),
+                entries: vec![crate::cockpit::LabMappingEntry {
+                    model: "m1".to_owned(),
+                    footprint_bytes: None,
+                    source: None,
+                }],
+            }],
+            migrations: vec![],
+        };
+        let messages = vec![
+            Message::LabRequest,
+            Message::LabSnapshot(lab_snapshot),
+            Message::LabUpdate(lab_update),
+            Message::LabOutcome(crate::cockpit::LabOutcome { applied: true, reason: None }),
+            Message::RosterAck(RosterAck {
+                outcome: RosterOutcome::Admitted("n1".to_owned()),
+            }),
+            Message::RosterAck(RosterAck {
+                outcome: RosterOutcome::Refused(RefusalCode::KeyMismatch),
+            }),
+            Message::StoragePressure(StoragePressure {
+                free_bytes: 4,
+                threshold_bytes: 8,
+                under_pressure: true,
+            }),
+        ];
+        for message in messages {
+            let json = serde_json::to_string(&message);
+            assert!(json.is_ok(), "{json:?}");
+            let parsed: Result<Message, _> = serde_json::from_str(&json.unwrap_or_default());
+            assert_eq!(parsed.ok(), Some(message.clone()));
+        }
+        let json = serde_json::to_string(&Message::LabRequest).unwrap_or_default();
+        assert!(json.contains("\"lab_request\""), "{json}");
+        let json = serde_json::to_string(&Message::RosterAck(RosterAck {
+            outcome: RosterOutcome::Revoked("n".to_owned()),
+        }))
+        .unwrap_or_default();
+        assert!(json.contains("\"revoked\""), "{json}");
     }
 }

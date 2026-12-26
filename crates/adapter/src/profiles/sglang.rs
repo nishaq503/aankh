@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
+use crate::contract::EngineSpec;
 use aankh_protocol::telemetry::KvUsage;
 use aankh_protocol::telemetry::ModelInfo;
 use aankh_protocol::telemetry::ModelState;
-use adapter::contract::EngineSpec;
 use anyhow::Context;
 use anyhow::Result;
 
@@ -91,13 +91,13 @@ mod tests {
 
     fn test_spec(executable: Option<&str>) -> EngineSpec {
         EngineSpec {
-            contract: adapter::contract::CONTRACT_VERSION,
+            contract: crate::contract::CONTRACT_VERSION,
             profile: "sglang".to_owned(),
-            mode: adapter::contract::EngineMode::Spawn,
+            mode: crate::contract::EngineMode::Spawn,
             engine: "sglang-test".to_owned(),
             executable: executable.map(str::to_owned),
             args: vec!["-m".to_owned(), "sglang.launch_server".to_owned()],
-            models: vec![adapter::contract::ModelSpec {
+            models: vec![crate::contract::ModelSpec {
                 path: "/models/qwen.gguf".to_owned(),
                 alias: None,
                 gpu: None,

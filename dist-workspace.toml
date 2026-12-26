@@ -8,6 +8,18 @@ cargo-dist-version = "0.34.0"
 # CI backends to support
 ci = "github"
 # The installers to generate for each app
-installers = ["shell", "homebrew", "npm"]
+installers = ["shell", "npm", "homebrew"]
 # Target platforms to build apps for (Rust target-triple syntax)
 targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]
+# Path that installers should place binaries in
+install-path = "CARGO_HOME"
+# Whether to install an updater program
+install-updater = false
+# Homebrew Formula publish job; the tap push authenticates with the
+# HOMEBREW_TAP_TOKEN secret wired into the generated release workflow
+# (docs/release-runbook.md).
+publish-jobs = ["homebrew"]
+# Homebrew tap the generated Formula is pushed to; create the repo once
+# (docs/release-runbook.md). crates.io publishing runs in dependency order
+# via .github/workflows/publish-crates.yml instead of dist.
+tap = "nishaq503/homebrew-tap"
