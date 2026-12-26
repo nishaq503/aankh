@@ -46,9 +46,11 @@ pub fn safe_key(name: &str) -> String {
 
 pub fn free_space_bytes(path: &Path) -> Result<u64> {
     let stats = nix::sys::statvfs::statvfs(path).map_err(|error| anyhow::anyhow!("statvfs {}: {error}", path.display()))?;
-    let available = stats.blocks_available();
-    let fragment = stats.fragment_size();
-    Ok(available.saturating_mul(fragment))
+    Ok(widen(stats.blocks_available()).saturating_mul(widen(stats.fragment_size())))
+}
+
+fn widen<T: Into<u64>>(value: T) -> u64 {
+    value.into()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
