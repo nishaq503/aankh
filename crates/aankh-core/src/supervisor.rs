@@ -169,7 +169,7 @@ impl Supervisor {
         for slot in &mut self.slots {
             poll_slot(&self.adapter_bin, slot, &mut records).await;
         }
-        let snapshot = self.probes.snapshot();
+        let snapshot = self.probes.snapshot().await;
         if let Err(error) = store.record_sample(&snapshot, &records) {
             tracing::error!(%error, "telemetry sample not stored");
         }

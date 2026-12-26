@@ -64,6 +64,7 @@ dependencies = [
  "aankh-protocol",
  "anyhow",
  "clap",
+ "nix",
  "serde_json",
  "tokio",
  "tracing",

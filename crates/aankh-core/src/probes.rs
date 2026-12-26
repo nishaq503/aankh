@@ -1,9 +1,12 @@
 use aankh_protocol::telemetry::GpuSnapshot;
 use aankh_protocol::telemetry::OsSnapshot;
 use adapter::contract::now_ms;
+use std::time::Duration;
 
 pub const GPU_QUERY_FIELDS: &str =
     "index,name,utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu,pcie.link.gen.current,pcie.link.width.current";
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuTimes {
@@ -147,13 +150,13 @@ impl Probes {
         Self::default()
     }
 
-    pub fn snapshot(&mut self) -> OsSnapshot {
-        platform_snapshot(self)
+    pub async fn snapshot(&mut self) -> OsSnapshot {
+        platform_snapshot(self).await
     }
 }
 
 #[cfg(target_os = "linux")]
-fn platform_snapshot(probes: &mut Probes) -> OsSnapshot {
+async fn platform_snapshot(probes: &mut Probes) -> OsSnapshot {
     let stat = std::fs::read_to_string("/proc/stat").ok();
     let cpu = stat
         .as_deref()
@@ -185,35 +188,37 @@ fn platform_snapshot(probes: &mut Probes) -> OsSnapshot {
         mem_used_bytes: mem_used,
         swap_total_bytes: swap_total,
         swap_used_bytes: swap_used,
-        gpus: linux_gpus(),
+        gpus: linux_gpus().await,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn linux_gpus() -> Vec<GpuSnapshot> {
-    let output = std::process::Command::new("nvidia-smi")
+async fn linux_gpus() -> Vec<GpuSnapshot> {
+    let probe = tokio::process::Command::new("nvidia-smi")
         .args(["--query-gpu", GPU_QUERY_FIELDS, "--format=csv,noheader,nounits"])
+        .kill_on_drop(true)
         .output();
-    match output {
-        Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout).lines().filter_map(parse_nvidia_smi_row).collect(),
-        other => {
-            tracing::debug!(probe = "nvidia-smi", outcome = ?other.as_ref().map(|output| output.status.success()), "GPU probe unavailable");
+    match tokio::time::timeout(PROBE_TIMEOUT, probe).await {
+        Ok(Ok(output)) if output.status.success() => String::from_utf8_lossy(&output.stdout).lines().filter_map(parse_nvidia_smi_row).collect(),
+        outcome => {
+            tracing::debug!(probe = "nvidia-smi", timed_out = outcome.is_err(), "GPU probe unavailable");
             Vec::new()
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn platform_snapshot(probes: &mut Probes) -> OsSnapshot {
-    let cpu_pct = run("top", &["-l", "2", "-n", "0"]).and_then(|text| parse_top_cpu(&text));
+async fn platform_snapshot(probes: &mut Probes) -> OsSnapshot {
+    let cpu_pct = run("top", &["-l", "2", "-n", "0"]).await.and_then(|text| parse_top_cpu(&text));
     let _ = probes;
 
-    let mem_total = run("sysctl", &["-n", "hw.memsize"]).and_then(|text| text.trim().parse::<u64>().ok());
+    let mem_total = run("sysctl", &["-n", "hw.memsize"]).await.and_then(|text| text.trim().parse::<u64>().ok());
     let page_size = run("sysctl", &["-n", "hw.pagesize"])
+        .await
         .and_then(|text| text.trim().parse::<u64>().ok())
         .unwrap_or(4_096);
-    let mem_used = run("vm_stat", &[]).and_then(|text| parse_vm_stat_used(&text, page_size));
-    let (swap_total, swap_used) = match run("sysctl", &["vm.swapusage"]).and_then(|text| parse_swapusage(&text)) {
+    let mem_used = run("vm_stat", &[]).await.and_then(|text| parse_vm_stat_used(&text, page_size));
+    let (swap_total, swap_used) = match run("sysctl", &["vm.swapusage"]).await.and_then(|text| parse_swapusage(&text)) {
         Some((total, used)) => (Some(total), Some(used)),
         None => (None, None),
     };
@@ -230,8 +235,9 @@ fn platform_snapshot(probes: &mut Probes) -> OsSnapshot {
 }
 
 #[cfg(target_os = "macos")]
-fn run(program: &str, args: &[&str]) -> Option<String> {
-    let output = std::process::Command::new(program).args(args).output().ok()?;
+async fn run(program: &str, args: &[&str]) -> Option<String> {
+    let probe = tokio::process::Command::new(program).args(args).kill_on_drop(true).output();
+    let output = tokio::time::timeout(PROBE_TIMEOUT, probe).await.ok()?.ok()?;
     if !output.status.success() {
         return None;
     }
@@ -239,7 +245,7 @@ fn run(program: &str, args: &[&str]) -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn platform_snapshot(_probes: &mut Probes) -> OsSnapshot {
+async fn platform_snapshot(_probes: &mut Probes) -> OsSnapshot {
     OsSnapshot {
         taken_at_ms: now_ms(),
         cpu_pct: None,
