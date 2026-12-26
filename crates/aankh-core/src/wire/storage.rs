@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::io::Seek;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -21,7 +24,8 @@ use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::accept_async;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{accept_async_with_config, connect_async_with_config};
 use tracing::debug;
 use tracing::error;
 use tracing::info;
@@ -71,6 +75,10 @@ use aankh_protocol::version_major;
 
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub const WEIGHT_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
+
+const WEIGHT_FRAME_LIMIT: usize = 32 * 1024 * 1024;
+
 const STORAGE_ID: &str = "storage";
 
 const SCHEMA: &str = "
@@ -84,6 +92,12 @@ CREATE TABLE IF NOT EXISTS weight_registry (
     size_bytes INTEGER NOT NULL,
     in_use INTEGER NOT NULL DEFAULT 0,
     created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS weight_uploads (
+    model TEXT PRIMARY KEY,
+    next_seq INTEGER NOT NULL,
+    chunks INTEGER NOT NULL,
+    size_bytes INTEGER NOT NULL
 );
 ";
 
@@ -139,6 +153,20 @@ pub struct WeightRow {
     pub size_bytes: u64,
     pub in_use: bool,
     pub modified_ms: u64,
+}
+
+enum WeightUpload {
+    Invalid,
+    Chunk,
+    Complete,
+}
+
+type WeightChunk = (Vec<u8>, u64, bool);
+
+struct UploadProgress {
+    next_seq: u32,
+    chunks: u32,
+    size_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -250,14 +278,75 @@ impl StorageStore {
         Ok(self.disk_free()? < threshold)
     }
 
-    pub fn weight_put(&self, model: &str, data: &[u8]) -> Result<()> {
+    fn weight_put_chunk(&self, model: &str, seq: u32, chunks: u32, size_bytes: u64, data: &[u8]) -> Result<WeightUpload> {
         ensure!(!model.trim().is_empty(), "weight model name is empty");
+        if chunks == 0 || seq >= chunks {
+            self.discard_upload(model)?;
+            return Ok(WeightUpload::Invalid);
+        }
         let key = safe_key(model);
         let path = self.weights_dir.join(&key);
         let staging = self.weights_dir.join(format!("{key}.staging"));
-        std::fs::write(&staging, data).with_context(|| format!("write weight blob {}", staging.display()))?;
+        let progress = match self.upload_state(model)? {
+            Some(_) if seq == 0 => {
+                self.discard_upload(model)?;
+                UploadProgress {
+                    next_seq: 0,
+                    chunks,
+                    size_bytes,
+                }
+            }
+            Some((next_seq, _, _)) if seq < next_seq => {
+                debug!(model, seq, "duplicate weight chunk re-delivered; skipping");
+                return Ok(WeightUpload::Chunk);
+            }
+            Some((next_seq, state_chunks, state_size)) if seq > next_seq || state_chunks != chunks || state_size != size_bytes => {
+                warn!(model, seq, expected = next_seq, "weight upload aborted: chunk gap or mismatched upload");
+                self.discard_upload(model)?;
+                return Ok(WeightUpload::Invalid);
+            }
+            Some((next_seq, state_chunks, state_size)) => UploadProgress {
+                next_seq,
+                chunks: state_chunks,
+                size_bytes: state_size,
+            },
+            None if seq == 0 => UploadProgress {
+                next_seq: 0,
+                chunks,
+                size_bytes,
+            },
+            None => {
+                warn!(model, seq, "weight upload aborted: the upload state is gone but chunks keep arriving");
+                self.discard_upload(model)?;
+                return Ok(WeightUpload::Invalid);
+            }
+        };
+        {
+            let first = progress.next_seq == 0;
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(first)
+                .append(!first)
+                .open(&staging)
+                .with_context(|| format!("open weight staging {}", staging.display()))?;
+            file.write_all(data).with_context(|| format!("write weight chunk {seq} of {model}"))?;
+        }
+        let next_seq = progress.next_seq + 1;
+        if next_seq < progress.chunks {
+            self.set_upload_state(model, next_seq, progress.chunks, progress.size_bytes)?;
+            debug!(model, seq, chunks = progress.chunks, "weight chunk staged");
+            return Ok(WeightUpload::Chunk);
+        }
+        let staged = std::fs::metadata(&staging)
+            .with_context(|| format!("stat weight staging {}", staging.display()))?
+            .len();
+        if staged != progress.size_bytes {
+            warn!(model, staged, expected = progress.size_bytes, "weight upload aborted: staged size mismatch");
+            self.discard_upload(model)?;
+            return Ok(WeightUpload::Invalid);
+        }
         std::fs::rename(&staging, &path).with_context(|| format!("stage weight blob {}", path.display()))?;
-        let size_bytes = u64::try_from(data.len()).context("weight size out of range")?;
         {
             let conn = lock(&self.conn);
             conn.execute(
@@ -265,25 +354,87 @@ impl StorageStore {
                  ON CONFLICT(model) DO UPDATE SET size_bytes = excluded.size_bytes",
                 params![
                     model,
-                    i64::try_from(size_bytes).context("weight size out of i64 range")?,
+                    i64::try_from(progress.size_bytes).context("weight size out of i64 range")?,
                     i64::try_from(now_ms()).context("clock out of i64 range")?
                 ],
             )
             .with_context(|| format!("register weight {model}"))?;
         }
-        info!(model, size_bytes, "weight stored in the storage cache");
+        self.clear_upload_state(model)?;
+        info!(model, size_bytes = progress.size_bytes, "weight stored in the storage cache");
         self.evict_weights()?;
+        Ok(WeightUpload::Complete)
+    }
+
+    fn upload_state(&self, model: &str) -> Result<Option<(u32, u32, u64)>> {
+        let conn = lock(&self.conn);
+        let state: Option<(i64, i64, i64)> = conn
+            .query_row(
+                "SELECT next_seq, chunks, size_bytes FROM weight_uploads WHERE model = ?1",
+                params![model],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+            )
+            .optional()
+            .context("read the weight upload state")?;
+        state
+            .map(|(next_seq, chunks, size_bytes)| {
+                Ok((
+                    u32::try_from(next_seq).context("upload next_seq out of range")?,
+                    u32::try_from(chunks).context("upload chunks out of range")?,
+                    u64::try_from(size_bytes).context("upload size out of range")?,
+                ))
+            })
+            .transpose()
+    }
+
+    fn set_upload_state(&self, model: &str, next_seq: u32, chunks: u32, size_bytes: u64) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO weight_uploads (model, next_seq, chunks, size_bytes) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(model) DO UPDATE SET next_seq = excluded.next_seq, chunks = excluded.chunks, size_bytes = excluded.size_bytes",
+            params![
+                model,
+                i64::from(next_seq),
+                i64::from(chunks),
+                i64::try_from(size_bytes).context("upload size out of i64 range")?
+            ],
+        )
+        .context("record the weight upload state")?;
         Ok(())
     }
 
-    pub fn weight_get(&self, model: &str) -> Result<Option<Vec<u8>>> {
+    fn clear_upload_state(&self, model: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute("DELETE FROM weight_uploads WHERE model = ?1", params![model])
+            .context("clear the weight upload state")?;
+        Ok(())
+    }
+
+    fn discard_upload(&self, model: &str) -> Result<()> {
+        let key = safe_key(model);
+        let staging = self.weights_dir.join(format!("{key}.staging"));
+        if staging.exists() {
+            std::fs::remove_file(&staging).with_context(|| format!("discard weight staging {}", staging.display()))?;
+        }
+        self.clear_upload_state(model)
+    }
+
+    fn weight_get_chunk(&self, model: &str, offset: u64) -> Result<Option<WeightChunk>> {
         let path = self.weights_dir.join(safe_key(model));
         if !path.exists() {
             return Ok(None);
         }
-        let data = std::fs::read(&path).with_context(|| format!("read weight blob {}", path.display()))?;
+        let total = std::fs::metadata(&path).with_context(|| format!("stat weight blob {}", path.display()))?.len();
+        let mut file = std::fs::File::open(&path).with_context(|| format!("open weight blob {}", path.display()))?;
+        file.seek(std::io::SeekFrom::Start(offset))
+            .with_context(|| format!("seek weight blob {}", path.display()))?;
+        let mut chunk = Vec::new();
+        file.take(WEIGHT_CHUNK_BYTES)
+            .read_to_end(&mut chunk)
+            .with_context(|| format!("read weight chunk of {model}"))?;
         crate::weights::touch(&path)?;
-        Ok(Some(data))
+        let served = offset.saturating_add(u64::try_from(chunk.len()).context("weight chunk size out of range")?);
+        Ok(Some((chunk, total, served >= total)))
     }
 
     pub fn weight_use(&self, model: &str, in_use: bool) -> Result<()> {
@@ -436,6 +587,7 @@ impl StorageStore {
             conn.execute("DELETE FROM weight_registry WHERE model = ?1", params![model])
                 .with_context(|| format!("drop registry row for {model}"))?;
         }
+        self.discard_upload(model)?;
         if existed {
             info!(model, "weight purged by operator decision");
         }
@@ -513,11 +665,15 @@ async fn serve_loop(listener: TcpListener, store: Arc<StorageStore>) {
     }
 }
 
+fn storage_ws_config() -> WebSocketConfig {
+    WebSocketConfig::default().max_frame_size(Some(WEIGHT_FRAME_LIMIT))
+}
+
 async fn session<S>(stream: S, store: Arc<StorageStore>, peer: SocketAddr) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin + 'static,
 {
-    let mut ws = accept_async(stream).await.context("websocket accept")?;
+    let mut ws = accept_async_with_config(stream, Some(storage_ws_config())).await.context("websocket accept")?;
     let mut seq = SeqState::default();
     let Some(hello_envelope) = recv_envelope(&mut ws).await.context("read hello")? else {
         refuse_frame(&mut ws, &mut seq, RefusalCode::ProtocolViolation).await;
@@ -671,11 +827,13 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
             }
         }
         Message::WeightGet(get) => {
-            require_member(store, node_id)?;
-            match store_failed(store.weight_get(&get.model))? {
-                Some(data) => Ok(Message::WeightData(WeightData {
+            require_admitted(store, node_id)?;
+            match store_failed(store.weight_get_chunk(&get.model, get.offset))? {
+                Some((bytes, size_bytes, done)) => Ok(Message::WeightData(WeightData {
                     model: get.model,
-                    bytes: aankh_protocol::hex::encode(&data),
+                    bytes: aankh_protocol::hex::encode(&bytes),
+                    size_bytes,
+                    done,
                 })),
                 None => Ok(Message::Refused(Refused {
                     code: RefusalCode::WeightNotFound,
@@ -683,20 +841,25 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
             }
         }
         Message::WeightPut(put) => {
-            require_member(store, node_id)?;
-            let bytes: Vec<u8> = aankh_protocol::hex::decode(&put.bytes).map_err(|_| RefusalCode::Malformed)?;
-            if u64::try_from(bytes.len()).ok() != Some(put.size_bytes) {
-                warn!(model = %put.model, "weight upload size mismatch refused");
-                return Err(RefusalCode::Malformed);
+            require_admitted(store, node_id)?;
+            let model = put.model;
+            let Ok(bytes) = aankh_protocol::hex::decode(&put.bytes) else {
+                warn!(model, "weight upload refused: the chunk hex is undecodable");
+                return Ok(Message::Refused(Refused { code: RefusalCode::Malformed }));
+            };
+            match store_failed(store.weight_put_chunk(&model, put.seq, put.chunks, put.size_bytes, &bytes))? {
+                WeightUpload::Invalid => {
+                    warn!(model, "weight upload refused: the chunks are gapped or corrupt");
+                    Ok(Message::Refused(Refused { code: RefusalCode::Malformed }))
+                }
+                WeightUpload::Chunk | WeightUpload::Complete => Ok(Message::Stored(Stored {
+                    kind: "weight".to_owned(),
+                    name: model,
+                })),
             }
-            store_failed(store.weight_put(&put.model, &bytes))?;
-            Ok(Message::Stored(Stored {
-                kind: "weight".to_owned(),
-                name: put.model,
-            }))
         }
         Message::WeightUse(use_request) => {
-            require_member(store, node_id)?;
+            require_admitted(store, node_id)?;
             store_failed(store.weight_use(&use_request.model, use_request.in_use))?;
             Ok(Message::Stored(Stored {
                 kind: "weight_use".to_owned(),
@@ -704,7 +867,7 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
             }))
         }
         Message::RunProvenance(provenance) => {
-            require_member(store, node_id)?;
+            require_admitted(store, node_id)?;
             store_failed(store.append_provenance(&provenance.run_id, &provenance.events))?;
             Ok(Message::Stored(Stored {
                 kind: "provenance".to_owned(),
@@ -712,7 +875,7 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
             }))
         }
         Message::RunTranscript(transcript) => {
-            require_member(store, node_id)?;
+            require_admitted(store, node_id)?;
             store_failed(store.write_transcript(&transcript.run_id, &transcript.step_id, transcript.attempt, &transcript.content))?;
             Ok(Message::Stored(Stored {
                 kind: "transcript".to_owned(),
@@ -720,7 +883,7 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
             }))
         }
         Message::RunArtifact(artifact) => {
-            require_member(store, node_id)?;
+            require_admitted(store, node_id)?;
             let bytes: Vec<u8> = aankh_protocol::hex::decode(&artifact.bytes).map_err(|_| RefusalCode::Malformed)?;
             store_failed(store.write_artifact(&artifact.run_id, &artifact.path, &bytes))?;
             Ok(Message::Stored(Stored {
@@ -747,6 +910,14 @@ fn ingest_snapshot(store: &StorageStore, snapshot_json: &str) -> Result<()> {
 fn require_member(store: &StorageStore, node_id: &str) -> std::result::Result<(), RefusalCode> {
     let roster = store.roster().map_err(|_| RefusalCode::ProtocolViolation)?;
     if roster.is_empty() || roster.iter().any(|entry| entry.node_id == node_id) {
+        return Ok(());
+    }
+    Err(RefusalCode::NotAdmitted)
+}
+
+fn require_admitted(store: &StorageStore, node_id: &str) -> std::result::Result<(), RefusalCode> {
+    let roster = store.roster().map_err(|_| RefusalCode::ProtocolViolation)?;
+    if roster.iter().any(|entry| entry.node_id == node_id) {
         return Ok(());
     }
     Err(RefusalCode::NotAdmitted)
@@ -788,7 +959,9 @@ async fn round_trip(address: &str, key: &NodeKey, request: Message, timeout: Dur
 type StorageStream = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn authenticated_session(address: &str, key: &NodeKey) -> Result<(StorageStream, SeqState, String)> {
-    let (mut ws, _response) = tokio_tungstenite::connect_async::<&str>(address).await.context("dial storage")?;
+    let (mut ws, _response) = connect_async_with_config::<&str>(address, Some(storage_ws_config()), false)
+        .await
+        .context("dial storage")?;
     let node_id = key.node_id();
     let mut seq = SeqState::default();
     let mut hello = Hello {
@@ -888,14 +1061,44 @@ pub async fn cas_record(storage_address: &str, key: &NodeKey, base_epoch: u64, r
 }
 
 pub async fn weight_get(storage_address: &str, key: &NodeKey, model: &str, timeout: Duration) -> Result<Option<Vec<u8>>> {
-    let request = Message::WeightGet(WeightGet { model: model.to_owned() });
-    let envelope = round_trip(storage_address, key, request, timeout).await?;
-    match envelope.payload {
-        Message::WeightData(data) => Ok(Some(aankh_protocol::hex::decode(&data.bytes).context("decode the storage weight bytes")?)),
-        Message::Refused(refused) if refused.code == RefusalCode::WeightNotFound => Ok(None),
-        Message::Refused(refused) => anyhow::bail!("storage refused the weight fetch: {}", refused.code),
-        other => anyhow::bail!("storage sent {other:?} instead of a weight"),
+    let (mut ws, mut seq, node_id) = authenticated_session(storage_address, key).await?;
+    let mut data: Vec<u8> = Vec::new();
+    let mut offset: u64 = 0;
+    loop {
+        let request = Message::WeightGet(WeightGet {
+            model: model.to_owned(),
+            offset,
+        });
+        send_envelope(&mut ws, &envelope_for(0, &node_id, &mut seq, request)).await?;
+        let response = match tokio::time::timeout(timeout, next_frame(&mut ws, &mut seq, "storage weight chunk")).await {
+            Ok(result) => result?,
+            Err(_) => anyhow::bail!("storage round trip timed out after {timeout:?}"),
+        };
+        match response.payload {
+            Message::WeightData(chunk) => {
+                let bytes = aankh_protocol::hex::decode(&chunk.bytes).context("decode the storage weight bytes")?;
+                offset = offset.saturating_add(u64::try_from(bytes.len()).context("weight chunk size out of range")?);
+                data.extend_from_slice(&bytes);
+                if chunk.done {
+                    break;
+                }
+            }
+            Message::Refused(refused) if refused.code == RefusalCode::WeightNotFound => {
+                let _ = ws.close(None).await;
+                return Ok(None);
+            }
+            Message::Refused(refused) => {
+                let _ = ws.close(None).await;
+                anyhow::bail!("storage refused the weight fetch: {}", refused.code);
+            }
+            other => {
+                let _ = ws.close(None).await;
+                anyhow::bail!("storage sent {other:?} instead of a weight");
+            }
+        }
     }
+    let _ = ws.close(None).await;
+    Ok(Some(data))
 }
 
 pub async fn weight_use(storage_address: &str, key: &NodeKey, model: &str, in_use: bool, timeout: Duration) -> Result<()> {
@@ -914,7 +1117,7 @@ pub async fn weight_use(storage_address: &str, key: &NodeKey, model: &str, in_us
 pub async fn push_loop(storage_address: &str, key: &NodeKey, outbox: Arc<Outbox>) {
     let mut attempt: u32 = 0;
     loop {
-        match push_pass(storage_address, key, &outbox).await {
+        match push_once(storage_address, key, &outbox).await {
             Ok(true) => attempt = 0,
             Ok(false) => tokio::time::sleep(PUSH_IDLE_POLL).await,
             Err(error) => {
@@ -927,7 +1130,7 @@ pub async fn push_loop(storage_address: &str, key: &NodeKey, outbox: Arc<Outbox>
     }
 }
 
-async fn push_pass(storage_address: &str, key: &NodeKey, outbox: &Outbox) -> Result<bool> {
+pub async fn push_once(storage_address: &str, key: &NodeKey, outbox: &Outbox) -> Result<bool> {
     let mut queued: Vec<(String, u64, String)> = Vec::new();
     for kind in [KIND_PROVENANCE, KIND_WEIGHTS] {
         for (id, payload) in outbox.pending(DEST_STORAGE, kind, PUSH_BATCH)? {
@@ -939,6 +1142,7 @@ async fn push_pass(storage_address: &str, key: &NodeKey, outbox: &Outbox) -> Res
     }
     let (mut ws, mut seq, node_id) = authenticated_session(storage_address, key).await?;
     let mut delivered = false;
+    let mut aborted: BTreeSet<String> = BTreeSet::new();
     for (kind, id, payload) in queued {
         let message: Message = match serde_json::from_str(&payload) {
             Ok(message) => message,
@@ -948,12 +1152,31 @@ async fn push_pass(storage_address: &str, key: &NodeKey, outbox: &Outbox) -> Res
                 continue;
             }
         };
+        let upload_model = match &message {
+            Message::WeightPut(put) => Some(put.model.clone()),
+            _ => None,
+        };
         let envelope = envelope_for(0, &node_id, &mut seq, message);
         if send_envelope(&mut ws, &envelope).await.is_err() {
             return Ok(delivered);
         }
         let response = next_frame(&mut ws, &mut seq, "storage push response").await?;
         match response.payload {
+            Message::Refused(refused) if refused.code == RefusalCode::Malformed => {
+                let Some(model) = upload_model else {
+                    warn!(code = %refused.code, id, "storage refused a pushed row; keeping it for retry");
+                    return Ok(delivered);
+                };
+                outbox.acknowledge(DEST_STORAGE, &kind, id)?;
+                if aborted.insert(model.clone()) {
+                    error!(
+                        model,
+                        "weight upload aborted: storage refused a chunk; the storage cache misses this weight until the next registry pull"
+                    );
+                } else {
+                    debug!(model, id, "dropped a chunk row of an aborted weight upload");
+                }
+            }
             Message::Refused(refused) => {
                 warn!(code = %refused.code, id, "storage refused a pushed row; keeping it for retry");
                 return Ok(delivered);

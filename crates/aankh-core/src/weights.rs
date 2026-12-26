@@ -26,6 +26,8 @@ use aankh_protocol::WeightPut;
 
 pub const WEIGHT_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+const UPLOAD_CHUNK_QUOTA_DIVISOR: u64 = 8;
+
 pub fn safe_key(name: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -257,18 +259,42 @@ pub async fn ensure_weight(
     Ok(cache.path_for(model))
 }
 
-fn queue_upload(outbox: &Outbox, model: &str, data: &[u8]) -> Result<()> {
+pub fn queue_weight_upload(outbox: &Outbox, model: &str, data: &[u8], chunk_bytes: usize) -> Result<()> {
+    ensure!(chunk_bytes > 0, "weight chunk size must be positive");
     let size_bytes = u64::try_from(data.len()).context("weight size out of range")?;
+    let chunk_count = if data.is_empty() { 1 } else { data.len().div_ceil(chunk_bytes) };
+    let chunks = u32::try_from(chunk_count).context("weight chunk count out of range")?;
+    if data.is_empty() {
+        queue_weight_chunk(outbox, model, 0, chunks, size_bytes, String::new())?;
+    } else {
+        for (seq, chunk) in data.chunks(chunk_bytes).enumerate() {
+            let seq = u32::try_from(seq).context("weight chunk index out of range")?;
+            queue_weight_chunk(outbox, model, seq, chunks, size_bytes, aankh_protocol::hex::encode(chunk))?;
+        }
+    }
+    outbox.commit().context("commit the weight upload")?;
+    debug!(model, chunks, size_bytes, "weight upload queued for the storage cache");
+    Ok(())
+}
+
+fn queue_weight_chunk(outbox: &Outbox, model: &str, seq: u32, chunks: u32, size_bytes: u64, bytes: String) -> Result<()> {
     let payload = Message::WeightPut(WeightPut {
         model: model.to_owned(),
-        bytes: aankh_protocol::hex::encode(data),
+        bytes,
         size_bytes,
+        seq,
+        chunks,
     });
     let text = serde_json::to_string(&payload).context("serialize the weight upload")?;
-    let id = outbox.push(DEST_STORAGE, KIND_WEIGHTS, text).context("queue the weight upload")?;
-    outbox.commit().context("commit the weight upload")?;
-    debug!(model, id, "weight upload queued for the storage cache");
+    outbox.push(DEST_STORAGE, KIND_WEIGHTS, text).context("queue the weight chunk")?;
     Ok(())
+}
+
+fn queue_upload(outbox: &Outbox, model: &str, data: &[u8]) -> Result<()> {
+    let quota_chunk = outbox.disk_bytes() / UPLOAD_CHUNK_QUOTA_DIVISOR;
+    let chunk = quota_chunk.min(storage::WEIGHT_CHUNK_BYTES);
+    let chunk_bytes = usize::try_from(chunk).unwrap_or(usize::MAX).max(1);
+    queue_weight_upload(outbox, model, data, chunk_bytes)
 }
 
 #[cfg(test)]

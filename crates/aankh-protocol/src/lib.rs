@@ -296,12 +296,17 @@ pub struct WeightFetchResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightGet {
     pub model: String,
+    #[serde(default)]
+    pub offset: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WeightData {
     pub model: String,
     pub bytes: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub done: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -309,6 +314,8 @@ pub struct WeightPut {
     pub model: String,
     pub bytes: String,
     pub size_bytes: u64,
+    pub seq: u32,
+    pub chunks: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -833,15 +840,22 @@ mod tests {
                 fetched: true,
                 error: None,
             }),
-            Message::WeightGet(WeightGet { model: "m".to_owned() }),
+            Message::WeightGet(WeightGet {
+                model: "m".to_owned(),
+                offset: 0,
+            }),
             Message::WeightData(WeightData {
                 model: "m".to_owned(),
                 bytes: "00ff".to_owned(),
+                size_bytes: 2,
+                done: true,
             }),
             Message::WeightPut(WeightPut {
                 model: "m".to_owned(),
                 bytes: "00ff".to_owned(),
                 size_bytes: 2,
+                seq: 0,
+                chunks: 1,
             }),
             Message::WeightUse(WeightUse {
                 model: "m".to_owned(),
