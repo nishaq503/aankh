@@ -2,9 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use adapter::contract::EngineRecord;
-use adapter::contract::HealthRecord;
-use adapter::contract::ModelInfo;
+use aankh_protocol::telemetry::EngineRecord;
+use aankh_protocol::telemetry::HealthRecord;
+use aankh_protocol::telemetry::ModelInfo;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
@@ -13,18 +13,18 @@ use tokio::task::JoinHandle;
 
 use aankh_core::hub_state::HubState;
 use aankh_core::hub_state::db_path;
-use aankh_core::probes::OsSnapshot;
 use aankh_core::run::RunEngine;
 use aankh_core::run::RunEngineConfig;
 use aankh_core::run::RunState;
 use aankh_core::run::StepRecord;
 use aankh_core::run::StepState;
-use aankh_core::telemetry::SamplePayload;
 use aankh_core::wire::hub::HubEvent;
 use aankh_core::workflow::EdgeDef;
 use aankh_core::workflow::StepDef;
 use aankh_core::workflow::StepKind;
 use aankh_core::workflow::Workflow;
+use aankh_protocol::telemetry::OsSnapshot;
+use aankh_protocol::telemetry::SamplePayload;
 
 use aankh_protocol::Message;
 use aankh_protocol::StepDispatch;

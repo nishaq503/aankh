@@ -29,12 +29,13 @@ use crate::run::RunState;
 use crate::run::StepOrigin;
 use crate::run::StepRecord;
 use crate::run::StepState;
-use crate::telemetry::HighWaterMark;
 use crate::telemetry::RollupRow;
-use crate::telemetry::SamplePayload;
 use crate::telemetry::SampleRow;
+use crate::telemetry::SeriesRow;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::SourceSpec;
+use aankh_protocol::telemetry::HighWaterMark;
+use aankh_protocol::telemetry::SamplePayload;
 
 pub fn db_path(data_dir: &Path) -> PathBuf {
     data_dir.join("hub-state.sqlite")
@@ -169,7 +170,7 @@ pub struct HubSnapshot {
     pub telemetry_durable: Vec<(String, u64)>,
 }
 
-pub type RollupSnapshotRow = (String, String, u64, f64, f64, u64);
+pub type RollupSnapshotRow = (String, String, String, u64, f64, f64, u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotMapping {
@@ -288,9 +289,14 @@ impl HubState {
         crate::telemetry::maintain(&conn, now_ms)
     }
 
-    pub fn telemetry_rollups(&self, scope: &str, metric: &str, since_ms: u64) -> Result<Vec<RollupRow>> {
+    pub fn telemetry_rollups(&self, node_id: &str, scope: &str, metric: &str, since_ms: u64) -> Result<Vec<RollupRow>> {
         let conn = lock(&self.conn);
-        crate::telemetry::rollups_for(&conn, scope, metric, since_ms)
+        crate::telemetry::rollups_for(&conn, node_id, scope, metric, since_ms)
+    }
+
+    pub fn telemetry_series(&self, since_ms: u64) -> Result<Vec<SeriesRow>> {
+        let conn = lock(&self.conn);
+        crate::telemetry::rollup_series(&conn, since_ms)
     }
 
     pub fn high_water_marks(&self) -> Result<Vec<HighWaterMark>> {
@@ -301,6 +307,11 @@ impl HubState {
     pub fn recent_samples(&self, limit: usize) -> Result<Vec<SampleRow>> {
         let conn = lock(&self.conn);
         crate::telemetry::recent_samples(&conn, limit)
+    }
+
+    pub fn last_samples(&self) -> Result<Vec<SampleRow>> {
+        let conn = lock(&self.conn);
+        crate::telemetry::last_samples(&conn)
     }
 
     pub fn sample_count(&self) -> Result<u64> {
@@ -909,21 +920,23 @@ impl HubState {
         for mark in &snapshot.high_water {
             transaction
                 .execute(
-                    "INSERT INTO high_water (scope, metric, value, ts_ms) VALUES (?1, ?2, ?3, ?4)",
+                    "INSERT INTO high_water (node_id, scope, metric, value, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
                     params![
+                        mark.node_id,
                         mark.scope,
                         mark.metric,
                         mark.value,
                         i64::try_from(mark.ts_ms).context("ts_ms out of i64 range")?,
                     ],
                 )
-                .with_context(|| format!("restore high-water mark {} {}", mark.scope, mark.metric))?;
+                .with_context(|| format!("restore high-water mark {} {} {}", mark.node_id, mark.scope, mark.metric))?;
         }
-        for (scope, metric, bucket_ms, avg, max, samples) in &snapshot.rollups {
+        for (node_id, scope, metric, bucket_ms, avg, max, samples) in &snapshot.rollups {
             transaction
                 .execute(
-                    "INSERT INTO rollups (bucket_ms, scope, metric, avg, max, samples) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO rollups (node_id, bucket_ms, scope, metric, avg, max, samples) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                     params![
+                        node_id,
                         i64::try_from(*bucket_ms).context("bucket_ms out of i64 range")?,
                         scope,
                         metric,
@@ -932,7 +945,7 @@ impl HubState {
                         i64::try_from(*samples).context("samples out of i64 range")?,
                     ],
                 )
-                .with_context(|| format!("restore rollup {scope} {metric}"))?;
+                .with_context(|| format!("restore rollup {node_id} {scope} {metric}"))?;
         }
         for (node_id, up_to) in &snapshot.telemetry_durable {
             transaction
@@ -1338,24 +1351,26 @@ fn snapshot_exchanges(conn: &Connection) -> Result<Vec<SnapshotExchange>> {
 
 fn snapshot_rollups(conn: &Connection) -> Result<Vec<RollupSnapshotRow>> {
     let mut stmt = conn
-        .prepare("SELECT bucket_ms, scope, metric, avg, max, samples FROM rollups ORDER BY bucket_ms, scope, metric")
+        .prepare("SELECT node_id, bucket_ms, scope, metric, avg, max, samples FROM rollups ORDER BY node_id, bucket_ms, scope, metric")
         .context("prepare rollup snapshot scan")?;
     let rows = stmt
         .query_map([], |row| {
             Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, f64>(3)?,
+                row.get::<_, String>(3)?,
                 row.get::<_, f64>(4)?,
-                row.get::<_, i64>(5)?,
+                row.get::<_, f64>(5)?,
+                row.get::<_, i64>(6)?,
             ))
         })
         .context("scan rollups for snapshot")?;
     let mut rollups = Vec::new();
     for row in rows {
-        let (bucket_ms, scope, metric, avg, max, samples) = row.context("read rollup row")?;
+        let (node_id, bucket_ms, scope, metric, avg, max, samples) = row.context("read rollup row")?;
         rollups.push((
+            node_id,
             scope,
             metric,
             u64::try_from(bucket_ms).context("bucket_ms out of u64 range")?,

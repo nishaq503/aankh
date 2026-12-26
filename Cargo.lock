@@ -31,6 +31,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "sha2",
  "thiserror",
 ]
 
@@ -53,6 +54,7 @@ name = "adapter"
 version = "0.1.0"
 dependencies = [
  "aankh-core",
+ "aankh-protocol",
  "anyhow",
  "axum",
  "futures-core",

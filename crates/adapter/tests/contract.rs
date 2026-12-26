@@ -17,12 +17,12 @@ use tokio::process::Child;
 use tokio::process::Command;
 use tokio_stream::StreamExt;
 
+use aankh_protocol::telemetry::ModelState;
+use aankh_protocol::telemetry::Readiness;
 use adapter::client::AdapterClient;
 use adapter::contract::CONTRACT_VERSION;
 use adapter::contract::EngineMode;
 use adapter::contract::Handshake;
-use adapter::contract::ModelState;
-use adapter::contract::Readiness;
 use adapter::contract::TOKEN_ENV;
 
 use common::ADAPTER_BIN;

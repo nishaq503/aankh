@@ -31,11 +31,11 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::basalt;
 use crate::basalt::Shared;
+use aankh_protocol::telemetry::EngineRecord;
+use aankh_protocol::telemetry::HealthRecord;
+use aankh_protocol::telemetry::ModelState;
 use adapter::contract::AdapterEvent;
 use adapter::contract::DiagnosticsReport;
-use adapter::contract::EngineRecord;
-use adapter::contract::HealthRecord;
-use adapter::contract::ModelState;
 use adapter::contract::OperationAccepted;
 use adapter::contract::REQUEST_ID_HEADER;
 

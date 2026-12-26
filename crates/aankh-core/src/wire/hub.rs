@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -20,15 +21,22 @@ use tracing::info;
 use tracing::warn;
 
 use crate::hub_state::HubState;
-use crate::identity::derive_node_id;
 use crate::roster::RosterStore;
-use crate::telemetry::SamplePayload;
 use crate::wire::decode_hex_array;
 use crate::wire::envelope_for;
 use crate::wire::random_nonce_hex;
 use crate::wire::recv_envelope;
 use crate::wire::send_envelope;
 use crate::wire::verify_signature;
+use aankh_protocol::cockpit::CockpitNode;
+use aankh_protocol::cockpit::CockpitNodeStatus;
+use aankh_protocol::cockpit::CockpitSnapshot;
+use aankh_protocol::cockpit::CockpitTelemetry;
+use aankh_protocol::cockpit::MetricSeries;
+use aankh_protocol::cockpit::SeriesPoint;
+use aankh_protocol::derive_node_id;
+use aankh_protocol::telemetry::SamplePayload;
+use adapter::contract::now_ms;
 
 use aankh_protocol::Ack;
 use aankh_protocol::Admit;
@@ -76,6 +84,7 @@ pub enum HubEvent {
 struct ConnHandle {
     conn_id: usize,
     node_id: String,
+    viewer: bool,
     tx: mpsc::UnboundedSender<Outgoing>,
 }
 
@@ -83,6 +92,18 @@ type Handles = Arc<Mutex<Vec<ConnHandle>>>;
 
 fn lock(handles: &Handles) -> MutexGuard<'_, Vec<ConnHandle>> {
     handles.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn notify_viewers(handles: &Handles, node_id: &str, connected: bool) {
+    let status = Message::CockpitNodeStatus(CockpitNodeStatus {
+        node_id: node_id.to_owned(),
+        connected,
+    });
+    for handle in lock(handles).iter() {
+        if handle.viewer {
+            let _ = handle.tx.send(Outgoing::Frame(status.clone()));
+        }
+    }
 }
 
 struct ConnContext {
@@ -287,20 +308,26 @@ where
         ),
     )
     .await?;
-    info!(node_id = %hello.node_id, %peer, name = ?hello.name, "node connected");
+    info!(node_id = %hello.node_id, %peer, name = ?hello.name, viewer = hello.viewer, "node connected");
     let node_id = hello.node_id;
+    let viewer = hello.viewer;
     lock(&ctx.handles).push(ConnHandle {
         conn_id,
         node_id: node_id.clone(),
+        viewer,
         tx,
     });
-    let _ = ctx.event_tx.send(HubEvent::NodeConnected(node_id.clone()));
+    if !viewer {
+        notify_viewers(&ctx.handles, &node_id, true);
+        let _ = ctx.event_tx.send(HubEvent::NodeConnected(node_id.clone()));
+    }
     let channel = Channel {
         ws,
         peer,
         ctx,
         conn_id,
         node_id,
+        viewer,
         seq,
         rx,
     };
@@ -314,6 +341,7 @@ struct Channel<S> {
     ctx: ConnContext,
     conn_id: usize,
     node_id: String,
+    viewer: bool,
     seq: SeqState,
     rx: mpsc::UnboundedReceiver<Outgoing>,
 }
@@ -326,10 +354,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
             ctx,
             conn_id,
             node_id,
+            viewer,
             mut seq,
             rx: mut inbox,
         } = self;
-        let admin = node_id == ctx.identity.node_id;
         let mut shutdown = ctx.shutdown.clone();
         loop {
             if *shutdown.borrow() {
@@ -339,7 +367,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                 incoming = recv_envelope(&mut ws) => {
                     match incoming {
                         Ok(Some(frame)) => {
-                            if !handle_frame(&mut ws, &ctx, &mut seq, admin, &node_id, peer, frame).await {
+                            if !handle_frame(&mut ws, &ctx, &mut seq, viewer, &node_id, peer, frame).await {
                                 break;
                             }
                         }
@@ -370,8 +398,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
             }
         }
         lock(&ctx.handles).retain(|handle| handle.conn_id != conn_id);
-        let still_connected = lock(&ctx.handles).iter().any(|handle| handle.node_id == node_id);
-        if !still_connected {
+        let still_connected = lock(&ctx.handles).iter().any(|handle| handle.node_id == node_id && !handle.viewer);
+        if !still_connected && !viewer {
+            notify_viewers(&ctx.handles, &node_id, false);
             let _ = ctx.event_tx.send(HubEvent::NodeDisconnected(node_id));
         }
     }
@@ -381,7 +410,7 @@ async fn handle_frame<S>(
     ws: &mut WebSocketStream<S>,
     ctx: &ConnContext,
     seq: &mut SeqState,
-    admin: bool,
+    viewer: bool,
     node_id: &str,
     peer: SocketAddr,
     frame: Envelope,
@@ -392,6 +421,8 @@ where
     if !seq.observe(frame.seq) {
         return true;
     }
+    let admin = node_id == ctx.identity.node_id;
+
     match frame.payload {
         Message::Admit(admit) if admin => {
             match admit_entry(&admit, &ctx.roster) {
@@ -430,7 +461,21 @@ where
             }
             true
         }
-        Message::Admit(_) | Message::Revoke(_) => {
+        Message::CockpitRequest if admin || viewer => {
+            match cockpit_snapshot(ctx) {
+                Ok(snapshot) => {
+                    let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, Message::CockpitSnapshot(snapshot));
+                    if send_envelope(ws, &envelope).await.is_err() {
+                        return false;
+                    }
+                }
+                Err(error) => {
+                    error!(%error, "cockpit snapshot build failed");
+                }
+            }
+            true
+        }
+        Message::Admit(_) | Message::Revoke(_) | Message::CockpitRequest => {
             refuse_frame(ws, &ctx.identity, seq, RefusalCode::NotAuthorized).await;
             false
         }
@@ -461,6 +506,22 @@ where
                 }
                 Err(error) => {
                     error!(%error, "telemetry batch persist failed");
+                }
+            }
+
+            let viewers: Vec<mpsc::UnboundedSender<Outgoing>> = lock(&ctx.handles)
+                .iter()
+                .filter(|handle| handle.viewer)
+                .map(|handle| handle.tx.clone())
+                .collect();
+            if !viewers.is_empty() {
+                let samples: Vec<SamplePayload> = parsed.into_iter().map(|(_, payload)| payload).collect();
+                for tx in viewers {
+                    let message = CockpitTelemetry {
+                        node_id: node_id.to_owned(),
+                        samples: samples.clone(),
+                    };
+                    let _ = tx.send(Outgoing::Frame(Message::CockpitTelemetry(message)));
                 }
             }
             true
@@ -514,6 +575,45 @@ where
             true
         }
     }
+}
+
+const COCKPIT_WINDOW_MS: u64 = 60 * 60 * 1_000;
+
+fn cockpit_snapshot(ctx: &ConnContext) -> Result<CockpitSnapshot> {
+    let entries = ctx.roster.entries().context("read roster for cockpit snapshot")?;
+    let connected: Vec<String> = lock(&ctx.handles).iter().map(|handle| handle.node_id.clone()).collect();
+    let last: BTreeMap<String, SamplePayload> = ctx
+        .hub_state
+        .last_samples()?
+        .into_iter()
+        .map(|(node_id, taken_at_ms, os, engines)| (node_id, SamplePayload { taken_at_ms, os, engines }))
+        .collect();
+    let mut nodes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let latest = last.get(&entry.node_id).cloned();
+        nodes.push(CockpitNode {
+            connected: connected.contains(&entry.node_id),
+            entry,
+            latest,
+        });
+    }
+    let since_ms = now_ms().saturating_sub(COCKPIT_WINDOW_MS);
+    let mut series: Vec<MetricSeries> = Vec::new();
+    for (node_id, scope, metric, bucket_ms, avg, max) in ctx.hub_state.telemetry_series(since_ms)? {
+        match series.last_mut() {
+            Some(last_series) if last_series.node_id == node_id && last_series.scope == scope && last_series.metric == metric => {
+                last_series.points.push(SeriesPoint { bucket_ms, avg, max });
+            }
+            _ => series.push(MetricSeries {
+                node_id,
+                scope,
+                metric,
+                points: vec![SeriesPoint { bucket_ms, avg, max }],
+            }),
+        }
+    }
+    let high_water = ctx.hub_state.high_water_marks()?;
+    Ok(CockpitSnapshot { nodes, high_water, series })
 }
 
 fn authenticate_hello(hello: &Hello, roster: &[RosterEntry]) -> std::result::Result<(), RefusalCode> {

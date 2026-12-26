@@ -1,5 +1,13 @@
+pub mod cockpit;
+pub mod telemetry;
+
+use crate::cockpit::CockpitNodeStatus;
+use crate::cockpit::CockpitSnapshot;
+use crate::cockpit::CockpitTelemetry;
 use serde::Deserialize;
 use serde::Serialize;
+use sha2::Digest;
+use sha2::Sha256;
 
 pub const PROTOCOL_VERSION: u32 = 1 << 16;
 
@@ -36,7 +44,7 @@ impl SeqState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
     pub epoch: u64,
     pub node_id: String,
@@ -46,7 +54,7 @@ pub struct Envelope {
     pub payload: Message,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Message {
     Hello(Hello),
@@ -81,6 +89,10 @@ pub enum Message {
     RunProvenance(RunProvenance),
     RunTranscript(RunTranscript),
     RunArtifact(RunArtifact),
+    CockpitRequest,
+    CockpitSnapshot(CockpitSnapshot),
+    CockpitTelemetry(CockpitTelemetry),
+    CockpitNodeStatus(CockpitNodeStatus),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,6 +104,8 @@ pub struct Hello {
     pub name: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub viewer: bool,
     pub signature: String,
 }
 
@@ -393,6 +407,7 @@ pub fn hello_sign_bytes(hello: &Hello) -> Vec<u8> {
     for tag in &hello.tags {
         push_prefixed(&mut out, tag.as_bytes());
     }
+    out.push(u8::from(hello.viewer));
     out
 }
 
@@ -402,6 +417,14 @@ pub fn challenge_sign_bytes(node_id: &str, nonce: &str) -> Vec<u8> {
     push_prefixed(&mut out, node_id.as_bytes());
     push_prefixed(&mut out, nonce.as_bytes());
     out
+}
+
+pub const PUBLIC_KEY_BYTES: usize = 32;
+pub const NODE_ID_BYTES: usize = 16;
+
+pub fn derive_node_id(public_key: &[u8; PUBLIC_KEY_BYTES]) -> String {
+    let digest = Sha256::digest(public_key);
+    hex::encode(&digest[..NODE_ID_BYTES])
 }
 
 pub mod hex {
@@ -459,6 +482,7 @@ mod tests {
             public_key: "ab".repeat(32),
             name: Some("rig-1".to_owned()),
             tags: vec!["gpu".to_owned(), "cuda".to_owned()],
+            viewer: false,
             signature: String::new(),
         }
     }
@@ -525,6 +549,42 @@ mod tests {
         let mut signed = sample_hello();
         signed.signature = "deadbeef".to_owned();
         assert_eq!(hello_sign_bytes(&hello), hello_sign_bytes(&signed));
+        let mut flagged = sample_hello();
+        flagged.viewer = true;
+        assert_ne!(hello_sign_bytes(&hello), hello_sign_bytes(&flagged));
+    }
+
+    #[test]
+    fn derive_node_id_is_the_sha256_prefix_of_the_public_key() {
+        let key = b"aankh-test-key-vector-0000000001";
+        assert_eq!(derive_node_id(key), "8d191120f0ab09ee46e1d09775bca955");
+    }
+
+    #[test]
+    fn cockpit_messages_roundtrip_and_tag_snake_case() {
+        let envelope = Envelope {
+            epoch: 1,
+            node_id: "n".to_owned(),
+            seq: 1,
+            ack: None,
+            payload: Message::CockpitRequest,
+        };
+        let json = serde_json::to_string(&envelope);
+        assert!(json.is_ok(), "{json:?}");
+        let json = json.unwrap_or_default();
+        assert!(json.contains("\"cockpit_request\""), "{json}");
+        let parsed: Result<Envelope, _> = serde_json::from_str(&json);
+        assert!(parsed.is_ok());
+
+        let snapshot = CockpitSnapshot {
+            nodes: vec![],
+            high_water: vec![],
+            series: vec![],
+        };
+        let json = serde_json::to_string(&Message::CockpitSnapshot(snapshot));
+        assert!(json.is_ok(), "{json:?}");
+        let parsed: Result<Message, _> = serde_json::from_str(&json.unwrap_or_default());
+        assert!(parsed.is_ok());
     }
 
     #[test]

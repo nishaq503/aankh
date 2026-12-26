@@ -4,13 +4,13 @@ use std::collections::HashMap;
 
 use aankh_protocol::RosterEntry;
 use aankh_protocol::SourceSpec;
-use adapter::contract::EngineRecord;
-use adapter::contract::Liveness;
-use adapter::contract::ModelState;
-use adapter::contract::Readiness;
+use aankh_protocol::telemetry::EngineRecord;
+use aankh_protocol::telemetry::Liveness;
+use aankh_protocol::telemetry::ModelState;
+use aankh_protocol::telemetry::Readiness;
 
 use crate::hub_state::LabConfig;
-use crate::probes::OsSnapshot;
+use aankh_protocol::telemetry::OsSnapshot;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Requirement {
@@ -280,10 +280,10 @@ mod tests {
     use std::collections::HashMap;
 
     use aankh_protocol::RosterEntry;
-    use adapter::contract::EngineRecord;
-    use adapter::contract::HealthRecord;
-    use adapter::contract::ModelInfo;
-    use adapter::contract::ModelState;
+    use aankh_protocol::telemetry::EngineRecord;
+    use aankh_protocol::telemetry::HealthRecord;
+    use aankh_protocol::telemetry::ModelInfo;
+    use aankh_protocol::telemetry::ModelState;
     use anyhow::Result;
     use anyhow::ensure;
 
@@ -295,7 +295,7 @@ mod tests {
     use super::resolve_model;
     use super::route;
     use crate::hub_state::RoleMappingEntry;
-    use crate::probes::OsSnapshot;
+    use aankh_protocol::telemetry::OsSnapshot;
 
     type MappingSpec<'a> = (&'a str, &'a [(&'a str, Option<u64>)]);
 

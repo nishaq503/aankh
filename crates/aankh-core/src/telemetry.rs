@@ -6,14 +6,12 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::time::Duration;
 
-use adapter::contract::EngineRecord;
+use aankh_protocol::telemetry::EngineRecord;
 use anyhow::Context;
 use anyhow::Result;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
-use serde::Deserialize;
-use serde::Serialize;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::MissedTickBehavior;
@@ -21,9 +19,11 @@ use tokio::time::MissedTickBehavior;
 use crate::outbox::DEST_HUB;
 use crate::outbox::KIND_TELEMETRY;
 use crate::outbox::Outbox;
-use crate::probes::OsSnapshot;
 use aankh_protocol::TelemetryBatch;
 use aankh_protocol::TelemetrySample;
+use aankh_protocol::telemetry::HighWaterMark;
+use aankh_protocol::telemetry::OsSnapshot;
+use aankh_protocol::telemetry::SamplePayload;
 
 pub const RAW_RETENTION_MS: u64 = 6 * 60 * 60 * 1_000;
 pub const ROLLUP_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
@@ -42,20 +42,22 @@ CREATE TABLE IF NOT EXISTS samples (
 );
 CREATE INDEX IF NOT EXISTS samples_ts ON samples (ts_ms);
 CREATE TABLE IF NOT EXISTS rollups (
+    node_id TEXT NOT NULL DEFAULT '',
     bucket_ms INTEGER NOT NULL,
     scope TEXT NOT NULL,
     metric TEXT NOT NULL,
     avg REAL NOT NULL,
     max REAL NOT NULL,
     samples INTEGER NOT NULL,
-    PRIMARY KEY (bucket_ms, scope, metric)
+    PRIMARY KEY (node_id, bucket_ms, scope, metric)
 );
 CREATE TABLE IF NOT EXISTS high_water (
+    node_id TEXT NOT NULL DEFAULT '',
     scope TEXT NOT NULL,
     metric TEXT NOT NULL,
     value REAL NOT NULL,
     ts_ms INTEGER NOT NULL,
-    PRIMARY KEY (scope, metric)
+    PRIMARY KEY (node_id, scope, metric)
 );
 CREATE TABLE IF NOT EXISTS telemetry_durable (
     node_id TEXT PRIMARY KEY,
@@ -63,20 +65,37 @@ CREATE TABLE IF NOT EXISTS telemetry_durable (
 );
 ";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HighWaterMark {
-    pub scope: String,
-    pub metric: String,
-    pub value: f64,
-    pub ts_ms: u64,
-}
+const ROLLUPS_PER_NODE_MIGRATION: &str = "
+CREATE TABLE rollups_per_node (
+    node_id TEXT NOT NULL DEFAULT '',
+    bucket_ms INTEGER NOT NULL,
+    scope TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    avg REAL NOT NULL,
+    max REAL NOT NULL,
+    samples INTEGER NOT NULL,
+    PRIMARY KEY (node_id, bucket_ms, scope, metric)
+);
+INSERT INTO rollups_per_node (node_id, bucket_ms, scope, metric, avg, max, samples)
+    SELECT '', bucket_ms, scope, metric, avg, max, samples FROM rollups;
+DROP TABLE rollups;
+ALTER TABLE rollups_per_node RENAME TO rollups;
+";
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SamplePayload {
-    pub taken_at_ms: u64,
-    pub os: OsSnapshot,
-    pub engines: Vec<EngineRecord>,
-}
+const HIGH_WATER_PER_NODE_MIGRATION: &str = "
+CREATE TABLE high_water_per_node (
+    node_id TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL,
+    metric TEXT NOT NULL,
+    value REAL NOT NULL,
+    ts_ms INTEGER NOT NULL,
+    PRIMARY KEY (node_id, scope, metric)
+);
+INSERT INTO high_water_per_node (node_id, scope, metric, value, ts_ms)
+    SELECT '', scope, metric, value, ts_ms FROM high_water;
+DROP TABLE high_water;
+ALTER TABLE high_water_per_node RENAME TO high_water;
+";
 
 fn lock(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
     conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -93,6 +112,7 @@ pub struct Store {
 
 pub type SampleRow = (String, u64, OsSnapshot, Vec<EngineRecord>);
 pub type RollupRow = (u64, f64, f64, u64);
+pub type SeriesRow = (String, String, String, u64, f64, f64);
 type MetricSample = (String, String, f64);
 type BucketPending = (Vec<i64>, Vec<MetricSample>);
 impl Store {
@@ -135,7 +155,7 @@ impl Store {
 
     pub fn rollups_for(&self, scope: &str, metric: &str, since_ms: u64) -> Result<Vec<RollupRow>> {
         let conn = lock(&self.conn);
-        rollups_for(&conn, scope, metric, since_ms)
+        rollups_for(&conn, &self.node_id, scope, metric, since_ms)
     }
 
     pub fn sample_count(&self) -> Result<u64> {
@@ -155,6 +175,15 @@ pub(crate) fn apply_schema(conn: &Connection) -> Result<()> {
     if !has_node_id {
         conn.execute("ALTER TABLE samples ADD COLUMN node_id TEXT NOT NULL DEFAULT ''", [])
             .context("migrate samples node_id")?;
+    }
+    let has_node_id_rollups = conn.prepare("SELECT node_id FROM rollups LIMIT 0").is_ok();
+    if !has_node_id_rollups {
+        conn.execute_batch(ROLLUPS_PER_NODE_MIGRATION).context("migrate rollups to per-node keys")?;
+    }
+    let has_node_id_marks = conn.prepare("SELECT node_id FROM high_water LIMIT 0").is_ok();
+    if !has_node_id_marks {
+        conn.execute_batch(HIGH_WATER_PER_NODE_MIGRATION)
+            .context("migrate high-water to per-node keys")?;
     }
     Ok(())
 }
@@ -201,24 +230,30 @@ pub(crate) fn maintain(conn: &Connection, now_ms: u64) -> Result<()> {
     let bucket_width = i64::try_from(ROLLUP_BUCKET_MS).context("bucket width out of i64 range")?;
 
     let mut stmt = conn
-        .prepare("SELECT id, ts_ms, os_json, engines_json FROM samples WHERE rolled = 0 ORDER BY ts_ms")
+        .prepare("SELECT id, node_id, ts_ms, os_json, engines_json FROM samples WHERE rolled = 0 ORDER BY ts_ms")
         .context("prepare sample scan")?;
     let rows = stmt
         .query_map([], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+            ))
         })
         .context("scan samples")?;
 
-    let mut buckets: BTreeMap<i64, BucketPending> = BTreeMap::new();
+    let mut buckets: BTreeMap<(String, i64), BucketPending> = BTreeMap::new();
     for row in rows {
-        let (id, ts_ms, os_json, engines_json) = row.context("read sample row")?;
+        let (id, node_id, ts_ms, os_json, engines_json) = row.context("read sample row")?;
         let bucket = ts_ms.div_euclid(bucket_width) * bucket_width;
         if bucket + bucket_width > now {
             continue;
         }
         let snapshot: OsSnapshot = serde_json::from_str(&os_json).context("parse stored os snapshot")?;
         let engines: Vec<EngineRecord> = serde_json::from_str(&engines_json).context("parse stored engine records")?;
-        let entry = buckets.entry(bucket).or_default();
+        let entry = buckets.entry((node_id, bucket)).or_default();
         entry.0.push(id);
         entry.1.extend(snapshot_metrics(&snapshot));
         for record in &engines {
@@ -226,8 +261,8 @@ pub(crate) fn maintain(conn: &Connection, now_ms: u64) -> Result<()> {
         }
     }
 
-    for (bucket, (ids, metrics)) in &buckets {
-        fold_bucket(conn, *bucket, bucket_width, metrics)?;
+    for ((node_id, bucket), (ids, metrics)) in &buckets {
+        fold_bucket(conn, node_id, *bucket, bucket_width, metrics)?;
         for id in ids {
             conn.execute("UPDATE samples SET rolled = 1 WHERE id = ?1", params![id])
                 .context("flag sample rolled")?;
@@ -245,15 +280,16 @@ pub(crate) fn maintain(conn: &Connection, now_ms: u64) -> Result<()> {
 
 pub(crate) fn high_water_marks(conn: &Connection) -> Result<Vec<HighWaterMark>> {
     let mut stmt = conn
-        .prepare("SELECT scope, metric, value, ts_ms FROM high_water ORDER BY scope, metric")
+        .prepare("SELECT node_id, scope, metric, value, ts_ms FROM high_water ORDER BY node_id, scope, metric")
         .context("prepare high-water scan")?;
     let marks = stmt
         .query_map([], |row| {
             Ok(HighWaterMark {
-                scope: row.get(0)?,
-                metric: row.get(1)?,
-                value: row.get(2)?,
-                ts_ms: u64::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
+                node_id: row.get(0)?,
+                scope: row.get(1)?,
+                metric: row.get(2)?,
+                value: row.get(3)?,
+                ts_ms: u64::try_from(row.get::<_, i64>(4)?).unwrap_or_default(),
             })
         })
         .context("scan high-water")?
@@ -262,18 +298,41 @@ pub(crate) fn high_water_marks(conn: &Connection) -> Result<Vec<HighWaterMark>> 
     Ok(marks)
 }
 
-pub(crate) fn rollups_for(conn: &Connection, scope: &str, metric: &str, since_ms: u64) -> Result<Vec<RollupRow>> {
+pub(crate) fn rollups_for(conn: &Connection, node_id: &str, scope: &str, metric: &str, since_ms: u64) -> Result<Vec<RollupRow>> {
     let since = i64::try_from(since_ms).context("since out of i64 range")?;
     let mut stmt = conn
-        .prepare("SELECT bucket_ms, avg, max, samples FROM rollups WHERE scope = ?1 AND metric = ?2 AND bucket_ms >= ?3 ORDER BY bucket_ms")
+        .prepare("SELECT bucket_ms, avg, max, samples FROM rollups WHERE node_id = ?1 AND scope = ?2 AND metric = ?3 AND bucket_ms >= ?4 ORDER BY bucket_ms")
         .context("prepare rollup scan")?;
     let rows = stmt
-        .query_map(params![scope, metric, since], |row| {
+        .query_map(params![node_id, scope, metric, since], |row| {
             Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?, row.get::<_, f64>(2)?, row.get::<_, i64>(3)?))
         })
         .context("scan rollups")?
         .filter_map(Result::ok)
         .map(|(bucket, avg, max, samples)| (u64::try_from(bucket).unwrap_or_default(), avg, max, u64::try_from(samples).unwrap_or_default()))
+        .collect();
+    Ok(rows)
+}
+
+pub(crate) fn rollup_series(conn: &Connection, since_ms: u64) -> Result<Vec<SeriesRow>> {
+    let since = i64::try_from(since_ms).context("since out of i64 range")?;
+    let mut stmt = conn
+        .prepare("SELECT node_id, scope, metric, bucket_ms, avg, max FROM rollups WHERE bucket_ms >= ?1 ORDER BY node_id, scope, metric, bucket_ms")
+        .context("prepare series scan")?;
+    let rows = stmt
+        .query_map(params![since], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, f64>(4)?,
+                row.get::<_, f64>(5)?,
+            ))
+        })
+        .context("scan series")?
+        .filter_map(Result::ok)
+        .map(|(node_id, scope, metric, bucket, avg, max)| (node_id, scope, metric, u64::try_from(bucket).unwrap_or_default(), avg, max))
         .collect();
     Ok(rows)
 }
@@ -342,7 +401,36 @@ pub(crate) fn latest_samples(conn: &Connection) -> Result<Vec<SampleRow>> {
     Ok(samples)
 }
 
-fn fold_bucket(conn: &Connection, bucket: i64, bucket_width: i64, metrics: &[(String, String, f64)]) -> Result<()> {
+pub(crate) fn last_samples(conn: &Connection) -> Result<Vec<SampleRow>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT node_id, ts_ms, os_json, engines_json FROM (
+                 SELECT node_id, ts_ms, os_json, engines_json, ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY ts_ms DESC) AS row_num
+                 FROM samples
+             ) WHERE row_num = 1 ORDER BY node_id",
+        )
+        .context("prepare last-sample scan")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .context("scan last samples")?;
+    let mut samples = Vec::new();
+    for row in rows {
+        let (node_id, ts_ms, os_json, engines_json) = row.context("read last sample row")?;
+        let snapshot: OsSnapshot = serde_json::from_str(&os_json).context("parse last os snapshot")?;
+        let engines: Vec<EngineRecord> = serde_json::from_str(&engines_json).context("parse last engine records")?;
+        samples.push((node_id, u64::try_from(ts_ms).context("last sample ts out of u64 range")?, snapshot, engines));
+    }
+    Ok(samples)
+}
+
+fn fold_bucket(conn: &Connection, node_id: &str, bucket: i64, bucket_width: i64, metrics: &[(String, String, f64)]) -> Result<()> {
     let mut grouped: BTreeMap<(String, String), (f64, f64, u64)> = BTreeMap::new();
     for (scope, metric, value) in metrics {
         let entry = grouped.entry((scope.clone(), metric.clone())).or_insert((0.0, f64::NEG_INFINITY, 0));
@@ -355,20 +443,20 @@ fn fold_bucket(conn: &Connection, bucket: i64, bucket_width: i64, metrics: &[(St
         let avg = if *count > 0 { sum / to_f64(*count) } else { 0.0 };
         let samples = i64::try_from(*count).context("count out of i64 range")?;
         conn.execute(
-            "INSERT INTO rollups (bucket_ms, scope, metric, avg, max, samples) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT (bucket_ms, scope, metric) DO UPDATE SET
+            "INSERT INTO rollups (node_id, bucket_ms, scope, metric, avg, max, samples) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (node_id, bucket_ms, scope, metric) DO UPDATE SET
                  avg = (rollups.avg * rollups.samples + excluded.avg * excluded.samples) / (rollups.samples + excluded.samples),
                  max = MAX(rollups.max, excluded.max),
                  samples = rollups.samples + excluded.samples",
-            params![bucket, scope, metric, avg, max, samples],
+            params![node_id, bucket, scope, metric, avg, max, samples],
         )
         .context("upsert rollup")?;
         conn.execute(
-            "INSERT INTO high_water (scope, metric, value, ts_ms) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT (scope, metric) DO UPDATE SET
+            "INSERT INTO high_water (node_id, scope, metric, value, ts_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT (node_id, scope, metric) DO UPDATE SET
                  value = MAX(high_water.value, excluded.value),
                  ts_ms = CASE WHEN excluded.value > high_water.value THEN excluded.ts_ms ELSE high_water.ts_ms END",
-            params![scope, metric, max, bucket_end],
+            params![node_id, scope, metric, max, bucket_end],
         )
         .context("upsert high-water")?;
     }
@@ -463,11 +551,11 @@ pub async fn push_loop(outbox: Arc<Outbox>, outgoing: mpsc::Sender<TelemetryBatc
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::probes::GpuSnapshot;
-    use adapter::contract::HealthRecord;
-    use adapter::contract::KvUsage;
-    use adapter::contract::Liveness;
-    use adapter::contract::Readiness;
+    use aankh_protocol::telemetry::GpuSnapshot;
+    use aankh_protocol::telemetry::HealthRecord;
+    use aankh_protocol::telemetry::KvUsage;
+    use aankh_protocol::telemetry::Liveness;
+    use aankh_protocol::telemetry::Readiness;
 
     const BASE_MS: u64 = 1_700_000_000_000;
     const BUCKET_MS: u64 = BASE_MS / ROLLUP_BUCKET_MS * ROLLUP_BUCKET_MS;
@@ -645,5 +733,47 @@ mod tests {
             Err(_) => Vec::new(),
         };
         assert_eq!(nodes.iter().filter(|id| *id == "rig-1").count(), 3, "attribution survives");
+    }
+
+    #[test]
+    fn legacy_telemetry_tables_migrate_to_per_node() {
+        let path = std::env::temp_dir().join(format!("aankh-telemetry-legacy-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let opened = Connection::open(&path);
+        assert!(opened.is_ok(), "open legacy db");
+        let Ok(connection) = opened else { return };
+        let legacy = connection.execute_batch(
+            "CREATE TABLE samples (id INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, os_json TEXT NOT NULL, engines_json TEXT NOT NULL, rolled INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE rollups (bucket_ms INTEGER NOT NULL, scope TEXT NOT NULL, metric TEXT NOT NULL, avg REAL NOT NULL, max REAL NOT NULL, samples INTEGER NOT NULL, PRIMARY KEY (bucket_ms, scope, metric));
+             CREATE TABLE high_water (scope TEXT NOT NULL, metric TEXT NOT NULL, value REAL NOT NULL, ts_ms INTEGER NOT NULL, PRIMARY KEY (scope, metric));",
+        );
+        assert!(legacy.is_ok(), "{:?}", legacy.err());
+        let seeded = connection.execute(
+            "INSERT INTO rollups (bucket_ms, scope, metric, avg, max, samples) VALUES (1, 'os', 'cpu_pct', 50.0, 60.0, 2)",
+            [],
+        );
+        assert!(seeded.is_ok(), "{:?}", seeded.err());
+        let seeded = connection.execute("INSERT INTO high_water (scope, metric, value, ts_ms) VALUES ('os', 'cpu_pct', 60.0, 2)", []);
+        assert!(seeded.is_ok(), "{:?}", seeded.err());
+        drop(connection);
+
+        let opened = Store::open(&path, "");
+        assert!(opened.is_ok(), "{:?}", opened.err());
+        let Ok(store) = opened else { return };
+        let rollups = store.rollups_for("os", "cpu_pct", 0).unwrap_or_default();
+        assert_eq!(
+            rollups.first().copied(),
+            Some((1, 50.0, 60.0, 2)),
+            "legacy rollup preserved under the empty node id"
+        );
+        let marks = store.high_water_marks().unwrap_or_default();
+        let cpu = marks.iter().find(|mark| mark.scope == "os" && mark.metric == "cpu_pct");
+        assert_eq!(cpu.map(|mark| mark.value), Some(60.0), "legacy high-water preserved");
+        assert_eq!(
+            cpu.map(|mark| mark.node_id.clone()),
+            Some(String::new()),
+            "legacy marks carry the empty node id"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

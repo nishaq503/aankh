@@ -2,10 +2,10 @@ use anyhow::Context;
 use anyhow::Result;
 
 use crate::contract::DiagnosticsReport;
-use crate::contract::EngineRecord;
-use crate::contract::HealthRecord;
-use crate::contract::ModelInfo;
 use crate::contract::OperationAccepted;
+use aankh_protocol::telemetry::EngineRecord;
+use aankh_protocol::telemetry::HealthRecord;
+use aankh_protocol::telemetry::ModelInfo;
 
 const CHAT_TIMEOUT_SECS: u64 = 300;
 pub struct AdapterClient {

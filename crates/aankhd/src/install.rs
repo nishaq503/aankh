@@ -381,7 +381,7 @@ mod tests {
         let key = NodeKey::load(&layout.key_file);
         assert!(key.is_ok(), "{key:?}");
         let Ok(key) = key else { return };
-        assert_eq!(key.public_hex().len(), aankh_core::identity::KEY_BYTES * 2);
+        assert_eq!(key.public_hex().len(), aankh_protocol::PUBLIC_KEY_BYTES * 2);
 
         let unit = read_string(&layout.unit_file);
         assert_ne!(unit, "");

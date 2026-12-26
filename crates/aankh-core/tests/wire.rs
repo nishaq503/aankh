@@ -23,19 +23,20 @@ use aankh_core::outbox::DEST_HUB;
 use aankh_core::outbox::KIND_TELEMETRY;
 use aankh_core::outbox::Outbox;
 use aankh_core::outbox::OutboxConfig;
-use aankh_core::probes::OsSnapshot;
 use aankh_core::roster::RosterStore;
 use aankh_core::run::StepExecution;
 use aankh_core::run::StepFuture;
 use aankh_core::run::StepRequest;
 use aankh_core::run::StepRunner;
 use aankh_core::telemetry;
-use aankh_core::telemetry::SamplePayload;
 use aankh_core::wire::admin;
 use aankh_core::wire::hub;
 use aankh_core::wire::node;
+use aankh_protocol::telemetry::OsSnapshot;
+use aankh_protocol::telemetry::SamplePayload;
 
 use aankh_protocol::Admit;
+use aankh_protocol::Auth;
 use aankh_protocol::Challenge;
 use aankh_protocol::Envelope;
 use aankh_protocol::Hello;
@@ -48,7 +49,10 @@ use aankh_protocol::SeqState;
 use aankh_protocol::TelemetryBatch;
 use aankh_protocol::TelemetrySample;
 use aankh_protocol::Welcome;
+use aankh_protocol::challenge_sign_bytes;
+use aankh_protocol::cockpit::CockpitTelemetry;
 use aankh_protocol::hello_sign_bytes;
+use adapter::contract::now_ms;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -289,6 +293,7 @@ async fn spoofed_peers_are_refused() -> Result<()> {
         public_key: victim_key.public_hex(),
         name: Some("spoof".to_owned()),
         tags: vec![],
+        viewer: false,
         signature: String::new(),
     };
     let signature = attacker_key.sign(&hello_sign_bytes(&hello));
@@ -305,6 +310,7 @@ async fn spoofed_peers_are_refused() -> Result<()> {
         public_key: attacker_key.public_hex(),
         name: Some("spoof".to_owned()),
         tags: vec![],
+        viewer: false,
         signature: String::new(),
     };
     let signature = attacker_key.sign(&hello_sign_bytes(&hello));
@@ -350,6 +356,7 @@ async fn version_mismatch_is_refused() -> Result<()> {
         public_key: node_key.public_hex(),
         name: Some("future".to_owned()),
         tags: vec![],
+        viewer: false,
         signature: String::new(),
     };
     let signature = node_key.sign(&hello_sign_bytes(&hello));
@@ -645,5 +652,176 @@ async fn admin_rejects_stale_epoch_authority() -> Result<()> {
         Err(error) => error.to_string(),
     };
     ensure!(message.contains("stale epoch"), "admin must reject the stale-epoch hub loudly: {message}");
+    Ok(())
+}
+
+async fn send_frame<S>(ws: &mut WebSocketStream<S>, seq: &mut SeqState, node_id: &str, payload: Message) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let envelope = Envelope {
+        epoch: 0,
+        node_id: node_id.to_owned(),
+        seq: seq.next_seq(),
+        ack: seq.ack(),
+        payload,
+    };
+    let text = serde_json::to_string(&envelope).context("encode viewer frame")?;
+    ws.send(WsMessage::from(text)).await.context("send viewer frame")?;
+    ws.flush().await.context("flush viewer frame")?;
+    Ok(())
+}
+
+async fn recv_frame<S>(ws: &mut WebSocketStream<S>) -> Result<Message>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let frame = ws.next().await.context("viewer frame")?;
+            let frame = frame.context("viewer stream")?;
+            let WsMessage::Text(data) = frame else { continue };
+            let envelope: Envelope = serde_json::from_str(data.as_ref()).context("decode viewer envelope")?;
+            return Ok(envelope.payload);
+        }
+    })
+    .await
+    .context("viewer timed out waiting for a frame")?
+}
+
+#[tokio::test]
+async fn admitted_viewer_gets_cockpit_snapshot_status_and_telemetry() -> Result<()> {
+    let root = scratch_dir("cockpit-viewer")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let rig_key = NodeKey::generate();
+    let rig_id = rig_key.node_id();
+    let cockpit_key = NodeKey::generate();
+    let cockpit_id = cockpit_key.node_id();
+    for (key, name) in [(&hub_key, "hub-rig"), (&rig_key, "rig-b"), (&cockpit_key, "cockpit")] {
+        roster.admit(&entry(key, name)).with_context(|| format!("admit {name}"))?;
+    }
+
+    let port = free_port()?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind hub listener")?;
+    let identity = hub::HubIdentity {
+        node_id: hub_key.node_id(),
+        epoch: hub::INITIAL_EPOCH,
+    };
+    let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let hub_state_wire = Arc::clone(&hub_state);
+    tokio::spawn(async move {
+        let _dispatch_tx = dispatch_tx;
+        let _shutdown_tx = shutdown_tx;
+        let _ = hub::serve_with_listener(listener, roster, identity, hub_state_wire, dispatch_rx, event_tx, shutdown_rx).await;
+    });
+    let hub_address = format!("ws://127.0.0.1:{port}");
+
+    let (mut ws, _response) = connect_async::<&str>(&hub_address).await.context("viewer connect")?;
+    let mut seq = SeqState::default();
+    let mut hello = Hello {
+        protocol_version: PROTOCOL_VERSION,
+        node_id: cockpit_id.clone(),
+        public_key: cockpit_key.public_hex(),
+        name: Some("cockpit".to_owned()),
+        tags: vec![],
+        viewer: true,
+        signature: String::new(),
+    };
+    let signature = cockpit_key.sign(&hello_sign_bytes(&hello));
+    hello.signature = aankh_protocol::hex::encode(&signature.to_bytes());
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::Hello(hello)).await?;
+    let Message::Challenge(challenge) = recv_frame(&mut ws).await? else {
+        anyhow::bail!("viewer handshake: expected a challenge");
+    };
+    let challenge_signature = cockpit_key.sign(&challenge_sign_bytes(&cockpit_id, &challenge.nonce));
+    let auth = Auth {
+        signature: aankh_protocol::hex::encode(&challenge_signature.to_bytes()),
+    };
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::Auth(auth)).await?;
+    let Message::Welcome(welcome) = recv_frame(&mut ws).await? else {
+        anyhow::bail!("viewer handshake: expected a welcome");
+    };
+    ensure!(welcome.roster.len() == 3, "viewer welcome roster: {welcome:?}");
+
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::CockpitRequest).await?;
+    let request_reply = recv_frame(&mut ws).await?;
+    let Message::CockpitSnapshot(snapshot) = request_reply else {
+        anyhow::bail!("viewer: expected the first snapshot, got {request_reply:?}");
+    };
+    let rig_before = snapshot.nodes.iter().find(|node| node.entry.node_id == rig_id);
+    ensure!(rig_before.is_some_and(|node| !node.connected), "rig-b must start disconnected: {snapshot:?}");
+    ensure!(
+        snapshot.nodes.iter().any(|node| node.entry.node_id == cockpit_id && node.connected),
+        "the viewer sees its own link: {snapshot:?}"
+    );
+
+    let base = now_ms().saturating_sub(120_000) / telemetry::ROLLUP_BUCKET_MS * telemetry::ROLLUP_BUCKET_MS;
+    let outbox = test_outbox()?;
+    let (tx, rx) = mpsc::channel(8);
+    let _state = spawn_node(&hub_address, rig_key, "rig-b", Arc::clone(&outbox), rx);
+    outbox.push(DEST_HUB, KIND_TELEMETRY, sample_payload(base, 10.0))?;
+    outbox.push(DEST_HUB, KIND_TELEMETRY, sample_payload(base + 1_000, 20.0))?;
+    outbox.commit()?;
+    tokio::spawn(telemetry::push_loop(
+        Arc::clone(&outbox),
+        tx,
+        Duration::from_millis(50),
+        Duration::from_millis(100),
+    ));
+
+    let ingested = wait_until(|| hub_state.sample_count().is_ok_and(|count| count == 2), TEST_TIMEOUT).await;
+    ensure!(ingested, "rig-b telemetry never reached the hub");
+
+    let mut fanout: Vec<CockpitTelemetry> = Vec::new();
+    loop {
+        match recv_frame(&mut ws).await? {
+            Message::CockpitNodeStatus(status) if status.node_id == rig_id && status.connected => break,
+            Message::CockpitTelemetry(batch) => fanout.push(batch),
+            _ => {}
+        }
+    }
+
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::CockpitRequest).await?;
+    let snapshot = loop {
+        match recv_frame(&mut ws).await? {
+            Message::CockpitSnapshot(candidate) => break candidate,
+            Message::CockpitTelemetry(batch) => fanout.push(batch),
+            _ => {}
+        }
+    };
+    let rig = snapshot.nodes.iter().find(|node| node.entry.node_id == rig_id);
+    ensure!(rig.is_some_and(|node| node.connected), "rig-b must show connected: {snapshot:?}");
+    ensure!(
+        rig.is_some_and(|node| node.latest.as_ref().is_some_and(|payload| payload.taken_at_ms == base + 1_000)),
+        "rig-b latest sample: {rig:?}"
+    );
+    let streamed: usize = fanout.iter().map(|batch| batch.samples.len()).sum();
+    ensure!(streamed == 2, "telemetry fanout to the viewer: {fanout:?}");
+    ensure!(fanout.iter().all(|batch| batch.node_id == rig_id), "fanout attribution: {fanout:?}");
+
+    hub_state.maintain_telemetry(now_ms()).context("maintain telemetry")?;
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::CockpitRequest).await?;
+    let snapshot = loop {
+        if let Message::CockpitSnapshot(candidate) = recv_frame(&mut ws).await? {
+            break candidate;
+        }
+    };
+    let series = snapshot
+        .series
+        .iter()
+        .find(|series| series.node_id == rig_id && series.scope == "os" && series.metric == "cpu_pct");
+    ensure!(
+        series.is_some_and(|series| { series.points.len() == 1 && (series.points[0].avg - 15.0).abs() < 1e-9 && (series.points[0].max - 20.0).abs() < 1e-9 }),
+        "one-hour series: {snapshot:?}"
+    );
+    let peak = snapshot
+        .high_water
+        .iter()
+        .find(|mark| mark.node_id == rig_id && mark.scope == "os" && mark.metric == "cpu_pct");
+    ensure!(peak.is_some_and(|mark| (mark.value - 20.0).abs() < 1e-9), "high-water: {snapshot:?}");
     Ok(())
 }

@@ -11,7 +11,6 @@ use aankh_core::hub_state::HubState;
 use aankh_core::hub_state::RoleMappingEntry;
 use aankh_core::hub_state::db_path;
 use aankh_core::identity::NodeKey;
-use aankh_core::probes::OsSnapshot;
 use aankh_core::roster::RosterStore;
 use aankh_core::run::DecisionKind;
 use aankh_core::run::ExchangeAuthor;
@@ -21,9 +20,10 @@ use aankh_core::run::StepRecord;
 use aankh_core::run::StepState;
 use aankh_core::telemetry::RAW_RETENTION_MS;
 use aankh_core::telemetry::ROLLUP_RETENTION_MS;
-use aankh_core::telemetry::SamplePayload;
 use aankh_core::wire::admin;
 use aankh_core::wire::hub;
+use aankh_protocol::telemetry::OsSnapshot;
+use aankh_protocol::telemetry::SamplePayload;
 
 use aankh_protocol::Admit;
 use aankh_protocol::Message;
@@ -184,16 +184,16 @@ fn telemetry_tiers_roll_up_and_expire() -> Result<()> {
     ensure!(hub_state.sample_count()? == 3, "raw samples missing after ingest");
 
     hub_state.maintain_telemetry(BASE_MS + 60_000)?;
-    let rollups = hub_state.telemetry_rollups("os", "cpu_pct", 0)?;
+    let rollups = hub_state.telemetry_rollups("node-a", "os", "cpu_pct", 0)?;
     ensure!(!rollups.is_empty(), "no rollups folded from complete buckets");
 
     hub_state.maintain_telemetry(BASE_MS + RAW_RETENTION_MS + 1_000)?;
     ensure!(hub_state.sample_count()? == 0, "raw samples did not expire at the 6h retention");
-    let rollups = hub_state.telemetry_rollups("os", "cpu_pct", 0)?;
+    let rollups = hub_state.telemetry_rollups("node-a", "os", "cpu_pct", 0)?;
     ensure!(!rollups.is_empty(), "rollups expired inside the 30d retention");
 
     hub_state.maintain_telemetry(BASE_MS + ROLLUP_RETENTION_MS + 120_000)?;
-    let rollups = hub_state.telemetry_rollups("os", "cpu_pct", 0)?;
+    let rollups = hub_state.telemetry_rollups("node-a", "os", "cpu_pct", 0)?;
     ensure!(rollups.is_empty(), "rollups did not expire at the 30d retention");
     let marks = hub_state.high_water_marks()?;
     ensure!(!marks.is_empty(), "high-water marks vanished with history truncation");
@@ -332,5 +332,28 @@ async fn snapshot_restore_round_trips_hub_state() -> Result<()> {
     target.restore(&snapshot).context("restore target")?;
     let restored = target.snapshot().context("snapshot target")?;
     ensure!(restored == snapshot, "snapshot round trip mismatch");
+    Ok(())
+}
+
+#[test]
+fn telemetry_rollups_stay_per_node() -> Result<()> {
+    let root = scratch_dir("per-node")?;
+    let hub_state = open_hub_state(&root)?;
+    hub_state
+        .record_telemetry_batch("node-a", &[(1u64, sample_payload(BASE_MS, 10.0))])
+        .context("record node-a")?;
+    hub_state
+        .record_telemetry_batch("node-b", &[(1u64, sample_payload(BASE_MS, 90.0))])
+        .context("record node-b")?;
+    hub_state.maintain_telemetry(BASE_MS + 120_000).context("maintain telemetry")?;
+    let rollups_a = hub_state.telemetry_rollups("node-a", "os", "cpu_pct", 0)?;
+    let rollups_b = hub_state.telemetry_rollups("node-b", "os", "cpu_pct", 0)?;
+    ensure!(rollups_a.first().map(|row| row.1) == Some(10.0), "node-a avg: {rollups_a:?}");
+    ensure!(rollups_b.first().map(|row| row.1) == Some(90.0), "node-b avg: {rollups_b:?}");
+    let marks = hub_state.high_water_marks()?;
+    let peak_a = marks.iter().find(|mark| mark.node_id == "node-a" && mark.metric == "cpu_pct");
+    let peak_b = marks.iter().find(|mark| mark.node_id == "node-b" && mark.metric == "cpu_pct");
+    ensure!(peak_a.map(|mark| mark.value) == Some(10.0), "node-a high-water: {marks:?}");
+    ensure!(peak_b.map(|mark| mark.value) == Some(90.0), "node-b high-water: {marks:?}");
     Ok(())
 }

@@ -227,6 +227,7 @@ async fn handoff_inner(hub_address: &str, key: &NodeKey) -> Result<Option<(u64, 
         public_key: key.public_hex(),
         name: None,
         tags: Vec::new(),
+        viewer: false,
         signature: String::new(),
     };
     let hello_signature = key.sign(&hello_sign_bytes(&hello));
