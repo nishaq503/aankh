@@ -1,5 +1,6 @@
 mod admin;
 mod install;
+mod lab;
 mod run;
 
 use anyhow::Context;
@@ -28,6 +29,8 @@ pub enum Command {
     Revoke(admin::RevokeOptions),
     #[command(about = "List the hub roster")]
     Roster(admin::RosterOptions),
+    #[command(about = "Author the hub lab config: tier set and role mappings (run on the hub machine)")]
+    Lab(lab::LabOptions),
 }
 
 #[derive(Debug, Subcommand)]
@@ -46,6 +49,7 @@ fn main() -> anyhow::Result<()> {
         Command::Admit(args) => runtime()?.block_on(admin::admit(&args)),
         Command::Revoke(args) => runtime()?.block_on(admin::revoke(&args)),
         Command::Roster(args) => admin::roster(&args),
+        Command::Lab(args) => lab::cmd(&args),
         Command::Service {
             service: ServiceCommand::Install(args),
         } => install::cmd(&args),

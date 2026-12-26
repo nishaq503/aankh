@@ -90,19 +90,14 @@ pub struct Store {
     node_id: String,
 }
 
-type SampleRow = (String, u64, OsSnapshot, Vec<EngineRecord>);
-type RollupRow = (u64, f64, f64, u64);
+pub type SampleRow = (String, u64, OsSnapshot, Vec<EngineRecord>);
+pub type RollupRow = (u64, f64, f64, u64);
 type MetricSample = (String, String, f64);
 type BucketPending = (Vec<i64>, Vec<MetricSample>);
 impl Store {
     pub fn open(path: &Path, node_id: &str) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open telemetry db {}", path.display()))?;
-        conn.execute_batch(SCHEMA).context("create telemetry schema")?;
-        let has_node_id = conn.prepare("SELECT node_id FROM samples LIMIT 0").is_ok();
-        if !has_node_id {
-            conn.execute("ALTER TABLE samples ADD COLUMN node_id TEXT NOT NULL DEFAULT ''", [])
-                .context("migrate samples node_id")?;
-        }
+        apply_schema(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
             node_id: node_id.to_owned(),
@@ -124,158 +119,192 @@ impl Store {
 
     pub fn record_batch(&self, node_id: &str, samples: &[(u64, SamplePayload)]) -> Result<u64> {
         let mut conn = lock(&self.conn);
-        let transaction = conn.transaction().context("begin telemetry batch")?;
-        let watermark = transaction
-            .query_row("SELECT up_to FROM telemetry_durable WHERE node_id = ?1", params![node_id], |row| {
-                Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default())
-            })
-            .optional()?
-            .unwrap_or(0);
-        let mut durable = watermark;
-        for (seq, payload) in samples {
-            if *seq <= watermark {
-                continue;
-            }
-            let os_json = serde_json::to_string(&payload.os).context("serialize os snapshot")?;
-            let engines_json = serde_json::to_string(&payload.engines).context("serialize engine records")?;
-            let ts_ms = i64::try_from(payload.taken_at_ms).context("sample timestamp out of i64 range")?;
-            transaction
-                .execute(
-                    "INSERT INTO samples (node_id, ts_ms, os_json, engines_json) VALUES (?1, ?2, ?3, ?4)",
-                    params![node_id, ts_ms, os_json, engines_json],
-                )
-                .context("insert batched sample")?;
-            durable = durable.max(*seq);
-        }
-        if durable > watermark {
-            let durable_seq = i64::try_from(durable).context("durable seq out of i64 range")?;
-            transaction
-                .execute(
-                    "INSERT INTO telemetry_durable (node_id, up_to) VALUES (?1, ?2) ON CONFLICT (node_id) DO UPDATE SET up_to = excluded.up_to",
-                    params![node_id, durable_seq],
-                )
-                .context("upsert telemetry watermark")?;
-        }
-        transaction.commit().context("commit telemetry batch")?;
-        Ok(durable)
+        record_batch(&mut conn, node_id, samples)
     }
 
     pub fn maintain(&self, now_ms: u64) -> Result<()> {
         let conn = lock(&self.conn);
-        let now = i64::try_from(now_ms).context("now out of i64 range")?;
-        let bucket_width = i64::try_from(ROLLUP_BUCKET_MS).context("bucket width out of i64 range")?;
-
-        let mut stmt = conn
-            .prepare("SELECT id, ts_ms, os_json, engines_json FROM samples WHERE rolled = 0 ORDER BY ts_ms")
-            .context("prepare sample scan")?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
-            })
-            .context("scan samples")?;
-
-        let mut buckets: BTreeMap<i64, BucketPending> = BTreeMap::new();
-        for row in rows {
-            let (id, ts_ms, os_json, engines_json) = row.context("read sample row")?;
-            let bucket = ts_ms.div_euclid(bucket_width) * bucket_width;
-            if bucket + bucket_width > now {
-                continue;
-            }
-            let snapshot: OsSnapshot = serde_json::from_str(&os_json).context("parse stored os snapshot")?;
-            let engines: Vec<EngineRecord> = serde_json::from_str(&engines_json).context("parse stored engine records")?;
-            let entry = buckets.entry(bucket).or_default();
-            entry.0.push(id);
-            entry.1.extend(snapshot_metrics(&snapshot));
-            for record in &engines {
-                entry.1.extend(engine_metrics(record));
-            }
-        }
-
-        for (bucket, (ids, metrics)) in &buckets {
-            fold_bucket(&conn, *bucket, bucket_width, metrics)?;
-            for id in ids {
-                conn.execute("UPDATE samples SET rolled = 1 WHERE id = ?1", params![id])
-                    .context("flag sample rolled")?;
-            }
-        }
-
-        let raw_cutoff = i64::try_from(now_ms.saturating_sub(RAW_RETENTION_MS)).context("raw cutoff out of i64 range")?;
-        conn.execute("DELETE FROM samples WHERE ts_ms < ?1", params![raw_cutoff])
-            .context("prune raw samples")?;
-        let rollup_cutoff = i64::try_from(now_ms.saturating_sub(ROLLUP_RETENTION_MS)).context("rollup cutoff out of i64 range")?;
-        conn.execute("DELETE FROM rollups WHERE bucket_ms < ?1", params![rollup_cutoff])
-            .context("prune rollups")?;
-        Ok(())
+        maintain(&conn, now_ms)
     }
 
     pub fn high_water_marks(&self) -> Result<Vec<HighWaterMark>> {
         let conn = lock(&self.conn);
-        let mut stmt = conn
-            .prepare("SELECT scope, metric, value, ts_ms FROM high_water ORDER BY scope, metric")
-            .context("prepare high-water scan")?;
-        let marks = stmt
-            .query_map([], |row| {
-                Ok(HighWaterMark {
-                    scope: row.get(0)?,
-                    metric: row.get(1)?,
-                    value: row.get(2)?,
-                    ts_ms: u64::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
-                })
-            })
-            .context("scan high-water")?
-            .filter_map(Result::ok)
-            .collect();
-        Ok(marks)
+        high_water_marks(&conn)
     }
 
     pub fn rollups_for(&self, scope: &str, metric: &str, since_ms: u64) -> Result<Vec<RollupRow>> {
         let conn = lock(&self.conn);
-        let since = i64::try_from(since_ms).context("since out of i64 range")?;
-        let mut stmt = conn
-            .prepare("SELECT bucket_ms, avg, max, samples FROM rollups WHERE scope = ?1 AND metric = ?2 AND bucket_ms >= ?3 ORDER BY bucket_ms")
-            .context("prepare rollup scan")?;
-        let rows = stmt
-            .query_map(params![scope, metric, since], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?, row.get::<_, f64>(2)?, row.get::<_, i64>(3)?))
-            })
-            .context("scan rollups")?
-            .filter_map(Result::ok)
-            .map(|(bucket, avg, max, samples)| (u64::try_from(bucket).unwrap_or_default(), avg, max, u64::try_from(samples).unwrap_or_default()))
-            .collect();
-        Ok(rows)
+        rollups_for(&conn, scope, metric, since_ms)
     }
 
     pub fn sample_count(&self) -> Result<u64> {
         let conn = lock(&self.conn);
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM samples", [], |row| row.get(0)).context("count samples")?;
-        u64::try_from(count).context("sample count out of range")
+        sample_count(&conn)
     }
 
     pub fn recent_samples(&self, limit: usize) -> Result<Vec<SampleRow>> {
         let conn = lock(&self.conn);
-        let limit = i64::try_from(limit).context("limit out of i64 range")?;
-        let mut stmt = conn
-            .prepare("SELECT node_id, ts_ms, os_json, engines_json FROM samples ORDER BY ts_ms DESC LIMIT ?1")
-            .context("prepare recent sample scan")?;
-        let rows = stmt
-            .query_map(params![limit], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
-            .context("scan recent samples")?
-            .filter_map(Result::ok)
-            .filter_map(|(node_id, ts_ms, os_json, engines_json)| {
-                let snapshot: OsSnapshot = serde_json::from_str(&os_json).ok()?;
-                let engines: Vec<EngineRecord> = serde_json::from_str(&engines_json).ok()?;
-                Some((node_id, u64::try_from(ts_ms).unwrap_or_default(), snapshot, engines))
-            })
-            .collect();
-        Ok(rows)
+        recent_samples(&conn, limit)
     }
+}
+
+pub(crate) fn apply_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(SCHEMA).context("create telemetry schema")?;
+    let has_node_id = conn.prepare("SELECT node_id FROM samples LIMIT 0").is_ok();
+    if !has_node_id {
+        conn.execute("ALTER TABLE samples ADD COLUMN node_id TEXT NOT NULL DEFAULT ''", [])
+            .context("migrate samples node_id")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn record_batch(conn: &mut Connection, node_id: &str, samples: &[(u64, SamplePayload)]) -> Result<u64> {
+    let transaction = conn.transaction().context("begin telemetry batch")?;
+    let watermark = transaction
+        .query_row("SELECT up_to FROM telemetry_durable WHERE node_id = ?1", params![node_id], |row| {
+            Ok(u64::try_from(row.get::<_, i64>(0)?).unwrap_or_default())
+        })
+        .optional()?
+        .unwrap_or(0);
+    let mut durable = watermark;
+    for (seq, payload) in samples {
+        if *seq <= watermark {
+            continue;
+        }
+        let os_json = serde_json::to_string(&payload.os).context("serialize os snapshot")?;
+        let engines_json = serde_json::to_string(&payload.engines).context("serialize engine records")?;
+        let ts_ms = i64::try_from(payload.taken_at_ms).context("sample timestamp out of i64 range")?;
+        transaction
+            .execute(
+                "INSERT INTO samples (node_id, ts_ms, os_json, engines_json) VALUES (?1, ?2, ?3, ?4)",
+                params![node_id, ts_ms, os_json, engines_json],
+            )
+            .context("insert batched sample")?;
+        durable = durable.max(*seq);
+    }
+    if durable > watermark {
+        let durable_seq = i64::try_from(durable).context("durable seq out of i64 range")?;
+        transaction
+            .execute(
+                "INSERT INTO telemetry_durable (node_id, up_to) VALUES (?1, ?2) ON CONFLICT (node_id) DO UPDATE SET up_to = excluded.up_to",
+                params![node_id, durable_seq],
+            )
+            .context("upsert telemetry watermark")?;
+    }
+    transaction.commit().context("commit telemetry batch")?;
+    Ok(durable)
+}
+
+pub(crate) fn maintain(conn: &Connection, now_ms: u64) -> Result<()> {
+    let now = i64::try_from(now_ms).context("now out of i64 range")?;
+    let bucket_width = i64::try_from(ROLLUP_BUCKET_MS).context("bucket width out of i64 range")?;
+
+    let mut stmt = conn
+        .prepare("SELECT id, ts_ms, os_json, engines_json FROM samples WHERE rolled = 0 ORDER BY ts_ms")
+        .context("prepare sample scan")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?))
+        })
+        .context("scan samples")?;
+
+    let mut buckets: BTreeMap<i64, BucketPending> = BTreeMap::new();
+    for row in rows {
+        let (id, ts_ms, os_json, engines_json) = row.context("read sample row")?;
+        let bucket = ts_ms.div_euclid(bucket_width) * bucket_width;
+        if bucket + bucket_width > now {
+            continue;
+        }
+        let snapshot: OsSnapshot = serde_json::from_str(&os_json).context("parse stored os snapshot")?;
+        let engines: Vec<EngineRecord> = serde_json::from_str(&engines_json).context("parse stored engine records")?;
+        let entry = buckets.entry(bucket).or_default();
+        entry.0.push(id);
+        entry.1.extend(snapshot_metrics(&snapshot));
+        for record in &engines {
+            entry.1.extend(engine_metrics(record));
+        }
+    }
+
+    for (bucket, (ids, metrics)) in &buckets {
+        fold_bucket(conn, *bucket, bucket_width, metrics)?;
+        for id in ids {
+            conn.execute("UPDATE samples SET rolled = 1 WHERE id = ?1", params![id])
+                .context("flag sample rolled")?;
+        }
+    }
+
+    let raw_cutoff = i64::try_from(now_ms.saturating_sub(RAW_RETENTION_MS)).context("raw cutoff out of i64 range")?;
+    conn.execute("DELETE FROM samples WHERE ts_ms < ?1", params![raw_cutoff])
+        .context("prune raw samples")?;
+    let rollup_cutoff = i64::try_from(now_ms.saturating_sub(ROLLUP_RETENTION_MS)).context("rollup cutoff out of i64 range")?;
+    conn.execute("DELETE FROM rollups WHERE bucket_ms < ?1", params![rollup_cutoff])
+        .context("prune rollups")?;
+    Ok(())
+}
+
+pub(crate) fn high_water_marks(conn: &Connection) -> Result<Vec<HighWaterMark>> {
+    let mut stmt = conn
+        .prepare("SELECT scope, metric, value, ts_ms FROM high_water ORDER BY scope, metric")
+        .context("prepare high-water scan")?;
+    let marks = stmt
+        .query_map([], |row| {
+            Ok(HighWaterMark {
+                scope: row.get(0)?,
+                metric: row.get(1)?,
+                value: row.get(2)?,
+                ts_ms: u64::try_from(row.get::<_, i64>(3)?).unwrap_or_default(),
+            })
+        })
+        .context("scan high-water")?
+        .filter_map(Result::ok)
+        .collect();
+    Ok(marks)
+}
+
+pub(crate) fn rollups_for(conn: &Connection, scope: &str, metric: &str, since_ms: u64) -> Result<Vec<RollupRow>> {
+    let since = i64::try_from(since_ms).context("since out of i64 range")?;
+    let mut stmt = conn
+        .prepare("SELECT bucket_ms, avg, max, samples FROM rollups WHERE scope = ?1 AND metric = ?2 AND bucket_ms >= ?3 ORDER BY bucket_ms")
+        .context("prepare rollup scan")?;
+    let rows = stmt
+        .query_map(params![scope, metric, since], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, f64>(1)?, row.get::<_, f64>(2)?, row.get::<_, i64>(3)?))
+        })
+        .context("scan rollups")?
+        .filter_map(Result::ok)
+        .map(|(bucket, avg, max, samples)| (u64::try_from(bucket).unwrap_or_default(), avg, max, u64::try_from(samples).unwrap_or_default()))
+        .collect();
+    Ok(rows)
+}
+
+pub(crate) fn sample_count(conn: &Connection) -> Result<u64> {
+    let count: i64 = conn.query_row("SELECT COUNT(*) FROM samples", [], |row| row.get(0)).context("count samples")?;
+    u64::try_from(count).context("sample count out of range")
+}
+
+pub(crate) fn recent_samples(conn: &Connection, limit: usize) -> Result<Vec<SampleRow>> {
+    let limit = i64::try_from(limit).context("limit out of i64 range")?;
+    let mut stmt = conn
+        .prepare("SELECT node_id, ts_ms, os_json, engines_json FROM samples ORDER BY ts_ms DESC LIMIT ?1")
+        .context("prepare recent sample scan")?;
+    let rows = stmt
+        .query_map(params![limit], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .context("scan recent samples")?
+        .filter_map(Result::ok)
+        .filter_map(|(node_id, ts_ms, os_json, engines_json)| {
+            let snapshot: OsSnapshot = serde_json::from_str(&os_json).ok()?;
+            let engines: Vec<EngineRecord> = serde_json::from_str(&engines_json).ok()?;
+            Some((node_id, u64::try_from(ts_ms).unwrap_or_default(), snapshot, engines))
+        })
+        .collect();
+    Ok(rows)
 }
 
 fn fold_bucket(conn: &Connection, bucket: i64, bucket_width: i64, metrics: &[(String, String, f64)]) -> Result<()> {

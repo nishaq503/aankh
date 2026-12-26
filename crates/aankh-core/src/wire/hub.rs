@@ -18,10 +18,10 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+use crate::hub_state::HubState;
 use crate::identity::derive_node_id;
 use crate::roster::RosterStore;
 use crate::telemetry::SamplePayload;
-use crate::telemetry::Store;
 use crate::wire::decode_hex_array;
 use crate::wire::envelope_for;
 use crate::wire::random_nonce_hex;
@@ -76,7 +76,7 @@ fn lock(handles: &Handles) -> MutexGuard<'_, Vec<ConnHandle>> {
 struct ConnContext {
     identity: HubIdentity,
     roster: Arc<RosterStore>,
-    telemetry: Arc<Store>,
+    hub_state: Arc<HubState>,
     handles: Handles,
     changed: Arc<Notify>,
 }
@@ -86,21 +86,21 @@ struct BroadcastState {
     sent: Vec<RosterEntry>,
 }
 
-pub async fn serve(bind_addr: &str, roster: Arc<RosterStore>, identity: HubIdentity, telemetry: Arc<Store>) -> Result<()> {
+pub async fn serve(bind_addr: &str, roster: Arc<RosterStore>, identity: HubIdentity, hub_state: Arc<HubState>) -> Result<()> {
     let listener = TcpListener::bind(bind_addr).await.with_context(|| format!("bind hub wire {bind_addr}"))?;
     let addr = listener.local_addr().context("hub wire local address")?;
     info!(addr = %addr, "hub wire server listening");
-    serve_with_listener(listener, roster, identity, telemetry).await
+    serve_with_listener(listener, roster, identity, hub_state).await
 }
 
-pub async fn serve_with_listener(listener: TcpListener, roster: Arc<RosterStore>, identity: HubIdentity, telemetry: Arc<Store>) -> Result<()> {
+pub async fn serve_with_listener(listener: TcpListener, roster: Arc<RosterStore>, identity: HubIdentity, hub_state: Arc<HubState>) -> Result<()> {
     let handles: Handles = Arc::new(Mutex::new(Vec::new()));
     let changed = Arc::new(Notify::new());
     let state = BroadcastState {
         version: roster.version().context("read initial roster version")?,
         sent: roster.entries().context("read initial roster")?,
     };
-    serve_loop(listener, roster, handles, changed, state, identity, telemetry).await;
+    serve_loop(listener, roster, handles, changed, state, identity, hub_state).await;
     Ok(())
 }
 
@@ -111,7 +111,7 @@ async fn serve_loop(
     changed: Arc<Notify>,
     mut state: BroadcastState,
     identity: HubIdentity,
-    telemetry: Arc<Store>,
+    hub_state: Arc<HubState>,
 ) {
     let mut tick = tokio::time::interval(ROSTER_POLL);
     let mut next_conn_id = 0usize;
@@ -125,7 +125,7 @@ async fn serve_loop(
                         let ctx = ConnContext {
                             identity: identity.clone(),
                             roster: Arc::clone(&roster),
-                            telemetry: Arc::clone(&telemetry),
+                            hub_state: Arc::clone(&hub_state),
                             handles: Arc::clone(&handles),
                             changed: Arc::clone(&changed),
                         };
@@ -321,6 +321,9 @@ where
         Message::Admit(admit) if admin => {
             match admit_entry(&admit, &ctx.roster) {
                 Ok(entry) => {
+                    if let Err(error) = ctx.hub_state.record_admission(&entry) {
+                        error!(%error, node_id = %entry.node_id, "registry admission mirror failed");
+                    }
                     ctx.changed.notify_waiters();
                     info!(node_id = %entry.node_id, name = ?entry.name, "roster admission");
                 }
@@ -334,6 +337,9 @@ where
         Message::Revoke(revoke) if admin => {
             match ctx.roster.revoke(&revoke.node_id) {
                 Ok(true) => {
+                    if let Err(error) = ctx.hub_state.record_revocation(&revoke.node_id) {
+                        error!(%error, node_id = %revoke.node_id, "registry revocation mirror failed");
+                    }
                     ctx.changed.notify_waiters();
                     info!(node_id = %revoke.node_id, "roster revocation");
                 }
@@ -363,7 +369,7 @@ where
                     }
                 }
             }
-            match ctx.telemetry.record_batch(node_id, &parsed) {
+            match ctx.hub_state.record_telemetry_batch(node_id, &parsed) {
                 Ok(up_to) => {
                     let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, Message::Ack(Ack { up_to }));
                     if send_envelope(ws, &envelope).await.is_err() {
