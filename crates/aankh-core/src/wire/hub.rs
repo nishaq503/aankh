@@ -44,6 +44,7 @@ use aankh_protocol::RosterEntry;
 use aankh_protocol::RosterUpdate;
 use aankh_protocol::SeqState;
 use aankh_protocol::StepResult;
+use aankh_protocol::WeightFetchResult;
 use aankh_protocol::Welcome;
 use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::hello_sign_bytes;
@@ -69,6 +70,7 @@ pub enum HubEvent {
     StepResult(StepResult),
     NodeConnected(String),
     NodeDisconnected(String),
+    WeightFetchResult(WeightFetchResult),
 }
 
 struct ConnHandle {
@@ -477,6 +479,12 @@ where
                 }),
             );
             send_envelope(ws, &envelope).await.is_ok()
+        }
+        Message::WeightFetchResult(result) => {
+            if ctx.event_tx.send(HubEvent::WeightFetchResult(result.clone())).is_err() {
+                warn!(model = %result.model, "engine event channel closed; weight fetch result dropped");
+            }
+            true
         }
         Message::HubHandoffRequest => match ctx.hub_state.snapshot() {
             Ok(snapshot) => match serde_json::to_string(&snapshot) {

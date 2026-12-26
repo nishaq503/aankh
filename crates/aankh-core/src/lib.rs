@@ -11,5 +11,6 @@ pub mod secrets;
 pub mod step_runner;
 pub mod supervisor;
 pub mod telemetry;
+pub mod weights;
 pub mod wire;
 pub mod workflow;

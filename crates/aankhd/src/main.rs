@@ -4,6 +4,7 @@ mod install;
 mod lab;
 mod promote;
 mod run;
+mod storage;
 mod workflow;
 
 use anyhow::Context;
@@ -40,6 +41,8 @@ pub enum Command {
     Hitl(hitl::HitlOptions),
     #[command(about = "Promote this machine to hub: acquire state, claim the current-hub record, and prepare serving (run on the target machine)")]
     Promote(promote::PromoteOptions),
+    #[command(about = "Inspect the storage capability cache and purge run trees or weights (run on the storage machine)")]
+    Storage(storage::StorageOptions),
 }
 
 #[derive(Debug, Subcommand)]
@@ -62,6 +65,7 @@ fn main() -> anyhow::Result<()> {
         Command::Workflow(args) => workflow::cmd(&args),
         Command::Hitl(args) => hitl::cmd(&args),
         Command::Promote(args) => runtime()?.block_on(promote::cmd(&args)),
+        Command::Storage(args) => storage::cmd(&args),
         Command::Service {
             service: ServiceCommand::Install(args),
         } => install::cmd(&args),

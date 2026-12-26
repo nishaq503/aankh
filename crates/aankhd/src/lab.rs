@@ -11,6 +11,7 @@ use tracing::info;
 use aankh_core::hub_state::HubState;
 use aankh_core::hub_state::RoleMappingEntry;
 use aankh_core::hub_state::db_path;
+use aankh_protocol::SourceSpec;
 
 #[derive(Debug, Args)]
 pub struct LabOptions {
@@ -26,7 +27,9 @@ pub enum LabCommand {
     AddTier(TierOptions),
     #[command(about = "Remove a model role tier and its mappings")]
     RemoveTier(TierOptions),
-    #[command(about = "Replace the ordered model list for a role; each model is `name` or `name=footprint_bytes`")]
+    #[command(
+        about = "Replace the ordered model list for a role; each model is `name`, `name=footprint_bytes`, or `name@registry/repo[:tag[:quant]][=footprint_bytes]`"
+    )]
     SetMapping(SetMappingOptions),
     #[command(about = "Add an old-to-new role migration applied whenever a role is resolved")]
     Migrate(MigrateOptions),
@@ -131,7 +134,7 @@ fn show(opts: &ShowOptions) -> Result<()> {
     }
     for (role, entries) in state.all_role_mappings().context("read role mappings")? {
         for entry in &entries {
-            info!(role = %role, model = %entry.model, footprint_bytes = ?entry.footprint_bytes, "lab role mapping");
+            info!(role = %role, model = %entry.model, footprint_bytes = ?entry.footprint_bytes, source = ?entry.source, "lab role mapping");
         }
     }
     for (from, to) in &migrations {
@@ -146,25 +149,51 @@ fn open(data_dir: &Path) -> Result<HubState> {
 }
 
 fn parse_models(models: &[String]) -> Result<Vec<RoleMappingEntry>> {
-    let mut entries = Vec::with_capacity(models.len());
-    for model in models {
-        if let Some((name, footprint)) = model.split_once('=') {
-            ensure!(!name.trim().is_empty(), "model name is empty in {model}");
-            let bytes: u64 = footprint
+    models.iter().map(|model| parse_model_entry(model)).collect()
+}
+
+fn parse_model_entry(model: &str) -> Result<RoleMappingEntry> {
+    let (name_part, footprint) = match model.split_once('=') {
+        Some((name_part, footprint)) => (name_part, Some(footprint)),
+        None => (model, None),
+    };
+    let (name, source) = match name_part.split_once('@') {
+        Some((name, source)) => (name, Some(parse_source(source)?)),
+        None => (name_part, None),
+    };
+    let name = name.trim();
+    ensure!(!name.is_empty(), "model name is empty in {model}");
+    let footprint_bytes = match footprint {
+        Some(footprint) => Some(
+            footprint
                 .trim()
-                .parse()
-                .with_context(|| format!("footprint bytes must be a non-negative integer: {footprint}"))?;
-            entries.push(RoleMappingEntry {
-                model: name.trim().to_owned(),
-                footprint_bytes: Some(bytes),
-            });
-        } else {
-            ensure!(!model.trim().is_empty(), "model name is empty");
-            entries.push(RoleMappingEntry {
-                model: model.trim().to_owned(),
-                footprint_bytes: None,
-            });
-        }
-    }
-    Ok(entries)
+                .parse::<u64>()
+                .with_context(|| format!("footprint bytes must be a non-negative integer: {footprint}"))?,
+        ),
+        None => None,
+    };
+    Ok(RoleMappingEntry {
+        model: name.to_owned(),
+        footprint_bytes,
+        source,
+    })
+}
+
+fn parse_source(source: &str) -> Result<SourceSpec> {
+    let (registry, rest) = source
+        .split_once('/')
+        .with_context(|| format!("source must be registry/repo[:tag[:quant]]: {source}"))?;
+    ensure!(!registry.trim().is_empty(), "source registry is empty in {source}");
+    let mut parts = rest.split(':');
+    let repo = parts.next().context("source repo is missing")?.trim();
+    ensure!(!repo.is_empty(), "source repo is empty in {source}");
+    let tag = parts.next().map(str::trim).filter(|part| !part.is_empty());
+    let quant = parts.next().map(str::trim).filter(|part| !part.is_empty());
+    ensure!(parts.next().is_none(), "source carries too many ':' parts in {source}");
+    Ok(SourceSpec {
+        registry: registry.trim().to_owned(),
+        repo: repo.to_owned(),
+        tag: tag.map(str::to_owned),
+        quant: quant.map(str::to_owned),
+    })
 }

@@ -141,20 +141,31 @@ impl Harness {
     }
 
     async fn next_dispatch(&mut self) -> Result<StepDispatch> {
-        let received = tokio::time::timeout(DISPATCH_TIMEOUT, self.dispatch_rx.recv())
-            .await
-            .context("dispatch wait elapsed")?;
-        let Some((node_id, Message::StepDispatch(dispatch))) = received else {
-            anyhow::bail!("dispatch channel closed");
-        };
-        ensure!(node_id == NODE, "dispatch routed to {node_id}");
-        Ok(dispatch)
+        loop {
+            let received = tokio::time::timeout(DISPATCH_TIMEOUT, self.dispatch_rx.recv())
+                .await
+                .context("dispatch wait elapsed")?;
+            let Some((node_id, message)) = received else {
+                anyhow::bail!("dispatch channel closed");
+            };
+            ensure!(node_id == NODE, "dispatch routed to {node_id}");
+            if let Message::StepDispatch(dispatch) = message {
+                return Ok(dispatch);
+            }
+        }
     }
 
     async fn no_more_dispatches(&mut self, quiet: Duration) -> Result<()> {
-        let probe = tokio::time::timeout(quiet, self.dispatch_rx.recv()).await;
-        ensure!(probe.is_err(), "an unexpected dispatch arrived during the quiet window");
-        Ok(())
+        let deadline = tokio::time::Instant::now() + quiet;
+        loop {
+            let received = tokio::time::timeout_at(deadline, self.dispatch_rx.recv()).await;
+            match received {
+                Err(_) => return Ok(()),
+                Ok(Some((_, Message::StepDispatch(_)))) => anyhow::bail!("an unexpected dispatch arrived during the quiet window"),
+                Ok(Some(_)) => {}
+                Ok(None) => anyhow::bail!("dispatch channel closed"),
+            }
+        }
     }
 
     async fn wait_run_state(&self, run_id: &str, expected: RunState) -> Result<()> {
@@ -566,6 +577,7 @@ async fn rerun_role_override_swaps_model_for_first_iteration_only() -> Result<()
         &[RoleMappingEntry {
             model: "m-a".to_owned(),
             footprint_bytes: None,
+            source: None,
         }],
     )?;
     harness.hub_state.add_tier("light")?;
@@ -574,6 +586,7 @@ async fn rerun_role_override_swaps_model_for_first_iteration_only() -> Result<()
         &[RoleMappingEntry {
             model: "m-b".to_owned(),
             footprint_bytes: None,
+            source: None,
         }],
     )?;
     let (engine, event_tx, _engine_task) = harness.build_engine(2)?;

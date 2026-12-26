@@ -1,0 +1,370 @@
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::ensure;
+use sha2::Digest;
+use tracing::debug;
+use tracing::info;
+
+use crate::identity::NodeKey;
+use crate::outbox::DEST_STORAGE;
+use crate::outbox::KIND_WEIGHTS;
+use crate::outbox::Outbox;
+use crate::wire::storage;
+
+use aankh_protocol::Message;
+use aankh_protocol::SourceSpec;
+use aankh_protocol::WeightPut;
+
+pub const WEIGHT_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+pub fn safe_key(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned == name {
+        return name.to_owned();
+    }
+    let digest = <sha2::Sha256 as Digest>::digest(name);
+    format!("{cleaned}-{}", aankh_protocol::hex::encode(&digest[..8]))
+}
+
+pub fn free_space_bytes(path: &Path) -> Result<u64> {
+    let stats = nix::sys::statvfs::statvfs(path).map_err(|error| anyhow::anyhow!("statvfs {}: {error}", path.display()))?;
+    let available = stats.blocks_available();
+    let fragment = stats.fragment_size();
+    Ok(available.saturating_mul(fragment))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheEntry {
+    pub model: String,
+    pub size_bytes: u64,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug)]
+pub struct WeightCache {
+    dir: PathBuf,
+    floor_bytes: u64,
+    pins: Mutex<BTreeMap<String, usize>>,
+}
+
+impl WeightCache {
+    pub fn open(dir: &Path, free_floor_bytes: u64) -> Result<Self> {
+        std::fs::create_dir_all(dir).with_context(|| format!("create weight cache dir {}", dir.display()))?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            floor_bytes: free_floor_bytes,
+            pins: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn path_for(&self, model: &str) -> PathBuf {
+        self.dir.join(safe_key(model))
+    }
+
+    pub fn put(&self, model: &str, data: &[u8]) -> Result<()> {
+        let path = self.path_for(model);
+        let staging = self.dir.join(format!("{}.staging", path.file_name().unwrap_or_default().to_string_lossy()));
+        std::fs::write(&staging, data).with_context(|| format!("write weight {}", staging.display()))?;
+        std::fs::rename(&staging, &path).with_context(|| format!("stage weight {}", path.display()))?;
+        Ok(())
+    }
+
+    pub fn get(&self, model: &str) -> Result<Option<Vec<u8>>> {
+        let path = self.path_for(model);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let data = std::fs::read(&path).with_context(|| format!("read weight {}", path.display()))?;
+        touch(&path)?;
+        Ok(Some(data))
+    }
+
+    pub fn pin(&self, model: &str) {
+        let mut pins = lock(&self.pins);
+        *pins.entry(model.to_owned()).or_insert(0) += 1;
+    }
+
+    pub fn unpin(&self, model: &str) {
+        let mut pins = lock(&self.pins);
+        if let Some(count) = pins.get_mut(model) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                pins.remove(model);
+            }
+        }
+    }
+
+    pub fn pinned(&self) -> Vec<String> {
+        lock(&self.pins).keys().cloned().collect()
+    }
+
+    pub fn entries(&self) -> Result<Vec<CacheEntry>> {
+        let mut entries = Vec::new();
+        let read = std::fs::read_dir(&self.dir).with_context(|| format!("read weight cache dir {}", self.dir.display()))?;
+        for entry in read {
+            let entry = entry.context("read weight cache entry")?;
+            let path = entry.path();
+            let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
+            if name.ends_with(".staging") {
+                continue;
+            }
+            let meta = entry.metadata().with_context(|| format!("stat weight {}", path.display()))?;
+            let modified_ms = meta
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(u64::MAX));
+            entries.push(CacheEntry {
+                model: name,
+                size_bytes: meta.len(),
+                modified_ms,
+            });
+        }
+        entries.sort_by_key(|entry| (entry.modified_ms, entry.model.clone()));
+        Ok(entries)
+    }
+
+    pub fn evict(&self) -> Result<Vec<String>> {
+        let free = free_space_bytes(&self.dir)?;
+        self.evict_with(free)
+    }
+
+    pub fn evict_with(&self, free_bytes: u64) -> Result<Vec<String>> {
+        let pinned: BTreeSet<String> = self.pinned().into_iter().map(|model| safe_key(&model)).collect();
+        let mut evicted = Vec::new();
+        let mut free = free_bytes;
+        for entry in self.entries()? {
+            if free >= self.floor_bytes {
+                break;
+            }
+            if pinned.contains(&entry.model) {
+                continue;
+            }
+            let path = self.dir.join(&entry.model);
+            std::fs::remove_file(&path).with_context(|| format!("evict weight {}", path.display()))?;
+            free = free.saturating_add(entry.size_bytes);
+            evicted.push(entry.model);
+        }
+        if !evicted.is_empty() {
+            info!(
+                count = evicted.len(),
+                free_bytes = free,
+                floor_bytes = self.floor_bytes,
+                "weight cache evicted entries above the free-space floor"
+            );
+        }
+        Ok(evicted)
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+pub(crate) fn touch(path: &Path) -> Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open weight for touch {}", path.display()))?;
+    let now = SystemTime::now();
+    file.set_times(std::fs::FileTimes::new().set_modified(now))
+        .with_context(|| format!("touch weight {}", path.display()))?;
+    Ok(())
+}
+
+pub fn registry_url(spec: &SourceSpec) -> Result<String> {
+    ensure!(!spec.registry.trim().is_empty(), "source spec registry is empty");
+    ensure!(!spec.repo.trim().is_empty(), "source spec repo is empty");
+    let mut url = spec.registry.trim_end_matches('/').to_owned();
+    url.push('/');
+    url.push_str(spec.repo.trim_matches('/'));
+    for part in [spec.tag.as_deref(), spec.quant.as_deref()] {
+        if let Some(part) = part.map(str::trim).filter(|part| !part.is_empty()) {
+            url.push('/');
+            url.push_str(part);
+        }
+    }
+    Ok(url)
+}
+
+pub async fn pull_registry(spec: &SourceSpec) -> Result<Vec<u8>> {
+    let url = registry_url(spec)?;
+    let response = reqwest::get(&url).await.with_context(|| format!("pull weight from {url}"))?;
+    let status = response.status();
+    let bytes = response.bytes().await.context("read weight body")?;
+    ensure!(status.is_success(), "registry {url} responded {status}");
+    Ok(bytes.to_vec())
+}
+
+pub async fn ensure_weight(
+    cache: &WeightCache,
+    outbox: Option<&Outbox>,
+    storage_address: Option<&str>,
+    key: &NodeKey,
+    spec: Option<&SourceSpec>,
+    model: &str,
+) -> Result<PathBuf> {
+    if let Some(data) = cache.get(model).context("read the weight cache")? {
+        debug!(model, size_bytes = data.len(), "weight cache hit");
+        return Ok(cache.path_for(model));
+    }
+    if let Some(address) = storage_address {
+        match storage::weight_get(address, key, model, WEIGHT_GET_TIMEOUT).await {
+            Ok(Some(data)) => {
+                cache.put(model, &data).context("cache the storage-served weight")?;
+                info!(model, size_bytes = data.len(), "weight filled from the storage cache");
+                let _ = cache.evict();
+                return Ok(cache.path_for(model));
+            }
+            Ok(None) => debug!(model, "storage cache miss"),
+            Err(error) => debug!(%error, model, "storage weight fetch failed; falling through to the registry"),
+        }
+    }
+    let Some(spec) = spec else {
+        anyhow::bail!("weight '{model}' is not cached and no source spec is known for it");
+    };
+    let data = pull_registry(spec).await?;
+    cache.put(model, &data).context("cache the pulled weight")?;
+    info!(model, size_bytes = data.len(), "weight pulled from the native registry");
+    if let Some(outbox) = outbox {
+        queue_upload(outbox, model, &data)?;
+    }
+    let _ = cache.evict();
+    Ok(cache.path_for(model))
+}
+
+fn queue_upload(outbox: &Outbox, model: &str, data: &[u8]) -> Result<()> {
+    let size_bytes = u64::try_from(data.len()).context("weight size out of range")?;
+    let payload = Message::WeightPut(WeightPut {
+        model: model.to_owned(),
+        bytes: aankh_protocol::hex::encode(data),
+        size_bytes,
+    });
+    let text = serde_json::to_string(&payload).context("serialize the weight upload")?;
+    let id = outbox.push(DEST_STORAGE, KIND_WEIGHTS, text).context("queue the weight upload")?;
+    outbox.commit().context("commit the weight upload")?;
+    debug!(model, id, "weight upload queued for the storage cache");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(name: &str) -> Option<PathBuf> {
+        let dir = std::env::temp_dir().join(format!("aankh-weights-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    }
+
+    #[test]
+    fn put_then_get_round_trips() {
+        let Some(dir) = scratch_dir("round-trip") else { return };
+        let Some(cache) = WeightCache::open(&dir, 0).ok() else { return };
+        assert!(cache.put("model-a", b"weights").is_ok(), "put");
+        let got = cache.get("model-a").ok().flatten();
+        assert_eq!(got.as_deref(), Some(&b"weights"[..]));
+        assert_eq!(cache.get("model-b").ok().flatten(), None);
+    }
+
+    #[test]
+    fn eviction_skips_pins_and_honors_the_floor() {
+        let Some(dir) = scratch_dir("evict") else { return };
+        let Some(cache) = WeightCache::open(&dir, 250).ok() else { return };
+        assert!(cache.put("old", &[0u8; 100]).is_ok(), "put");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(cache.put("mid", &[1u8; 100]).is_ok(), "put");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(cache.put("new", &[2u8; 100]).is_ok(), "put");
+        cache.pin("old");
+        let evicted = cache.evict_with(0).ok();
+        assert_eq!(evicted.as_deref(), Some(&["mid".to_owned(), "new".to_owned()][..]));
+        assert!(cache.get("old").ok().flatten().is_some(), "pinned weight survives");
+        assert!(cache.get("mid").ok().flatten().is_none(), "unpinned weight evicted");
+        assert_eq!(cache.pinned(), vec!["old".to_owned()]);
+    }
+
+    #[test]
+    fn eviction_stops_at_the_floor() {
+        let Some(dir) = scratch_dir("floor") else { return };
+        let Some(cache) = WeightCache::open(&dir, 150).ok() else { return };
+        assert!(cache.put("a", &[0u8; 100]).is_ok(), "put");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(cache.put("b", &[1u8; 100]).is_ok(), "put");
+        let evicted = cache.evict_with(100).ok();
+        assert_eq!(evicted.as_deref(), Some(&["a".to_owned()][..]));
+        assert!(cache.get("b").ok().flatten().is_some(), "newest weight survives");
+    }
+
+    #[test]
+    fn pins_are_reference_counted() {
+        let Some(dir) = scratch_dir("pins") else { return };
+        let Some(cache) = WeightCache::open(&dir, 0).ok() else { return };
+        cache.pin("shared");
+        cache.pin("shared");
+        cache.unpin("shared");
+        assert_eq!(cache.pinned(), vec!["shared".to_owned()]);
+        cache.unpin("shared");
+        assert!(cache.pinned().is_empty(), "pin released the model");
+        cache.unpin("shared");
+        assert!(cache.pinned().is_empty(), "repeated unpin stays quiet");
+    }
+
+    #[test]
+    fn safe_keys_stay_injective() {
+        assert_eq!(safe_key("qwen2.5-7b_q4"), "qwen2.5-7b_q4");
+        let hashed = safe_key("org/model v1");
+        assert_ne!(hashed, safe_key("org/model v2"));
+        assert!(!hashed.contains('/'));
+        assert!(!hashed.contains(' '));
+    }
+
+    #[test]
+    fn registry_urls_join_the_source_parts() {
+        let spec = SourceSpec {
+            registry: "http://reg.internal:8080/".to_owned(),
+            repo: "org/model".to_owned(),
+            tag: Some("v1".to_owned()),
+            quant: Some("q4".to_owned()),
+        };
+        let url = registry_url(&spec).ok();
+        assert_eq!(url.as_deref(), Some("http://reg.internal:8080/org/model/v1/q4"));
+        let bare = SourceSpec {
+            registry: "http://reg".to_owned(),
+            repo: "model".to_owned(),
+            tag: None,
+            quant: None,
+        };
+        assert_eq!(registry_url(&bare).ok().as_deref(), Some("http://reg/model"));
+        let empty = SourceSpec {
+            registry: "  ".to_owned(),
+            repo: "model".to_owned(),
+            tag: None,
+            quant: None,
+        };
+        assert!(registry_url(&empty).is_err());
+    }
+}

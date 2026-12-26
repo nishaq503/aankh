@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 
 use aankh_protocol::RosterEntry;
+use aankh_protocol::SourceSpec;
 use adapter::contract::EngineRecord;
 use adapter::contract::Liveness;
 use adapter::contract::ModelState;
@@ -22,6 +23,7 @@ pub enum Requirement {
 pub struct ResolvedModel {
     pub model: Option<String>,
     pub footprint_bytes: Option<u64>,
+    pub source: Option<SourceSpec>,
 }
 
 pub fn resolve_model(lab: &LabConfig, requirement: &Requirement) -> Result<ResolvedModel, String> {
@@ -29,6 +31,7 @@ pub fn resolve_model(lab: &LabConfig, requirement: &Requirement) -> Result<Resol
         Requirement::Model(model) => Ok(ResolvedModel {
             model: Some(model.clone()),
             footprint_bytes: None,
+            source: None,
         }),
         Requirement::Role(role) => {
             let migrated = migrate_role(lab, role)?;
@@ -48,11 +51,13 @@ pub fn resolve_model(lab: &LabConfig, requirement: &Requirement) -> Result<Resol
             Ok(ResolvedModel {
                 model: Some(top.model.clone()),
                 footprint_bytes: top.footprint_bytes,
+                source: top.source.clone(),
             })
         }
         Requirement::Unspecified => Ok(ResolvedModel {
             model: None,
             footprint_bytes: None,
+            source: None,
         }),
     }
 }
@@ -307,6 +312,7 @@ mod tests {
                             .map(|(model, footprint)| RoleMappingEntry {
                                 model: (*model).to_owned(),
                                 footprint_bytes: *footprint,
+                                source: None,
                             })
                             .collect(),
                     )

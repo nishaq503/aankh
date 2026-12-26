@@ -16,6 +16,9 @@ use tracing::error;
 pub const DEST_HUB: &str = "hub";
 pub const KIND_TELEMETRY: &str = "telemetry";
 pub const KIND_STEP: &str = "step";
+pub const DEST_STORAGE: &str = "storage";
+pub const KIND_PROVENANCE: &str = "provenance";
+pub const KIND_WEIGHTS: &str = "weights";
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;

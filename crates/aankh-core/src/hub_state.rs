@@ -34,6 +34,7 @@ use crate::telemetry::RollupRow;
 use crate::telemetry::SamplePayload;
 use crate::telemetry::SampleRow;
 use aankh_protocol::RosterEntry;
+use aankh_protocol::SourceSpec;
 
 pub fn db_path(data_dir: &Path) -> PathBuf {
     data_dir.join("hub-state.sqlite")
@@ -57,6 +58,7 @@ CREATE TABLE IF NOT EXISTS lab_role_mappings (
     position INTEGER NOT NULL,
     model TEXT NOT NULL,
     footprint_bytes INTEGER,
+    source_json TEXT,
     PRIMARY KEY (role, position)
 );
 CREATE TABLE IF NOT EXISTS lab_role_migrations (
@@ -134,6 +136,7 @@ fn now_ms() -> u64 {
 pub struct RoleMappingEntry {
     pub model: String,
     pub footprint_bytes: Option<u64>,
+    pub source: Option<SourceSpec>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -172,6 +175,8 @@ pub type RollupSnapshotRow = (String, String, u64, f64, f64, u64);
 pub struct SnapshotMapping {
     pub model: String,
     pub footprint_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -361,10 +366,22 @@ impl HubState {
                 .map(i64::try_from)
                 .transpose()
                 .context("footprint bytes out of i64 range")?;
+            let source_json = entry
+                .source
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .context("serialize role mapping source")?;
             transaction
                 .execute(
-                    "INSERT INTO lab_role_mappings (role, position, model, footprint_bytes) VALUES (?1, ?2, ?3, ?4)",
-                    params![role, i64::try_from(position).context("mapping position out of range")?, model, footprint],
+                    "INSERT INTO lab_role_mappings (role, position, model, footprint_bytes, source_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        role,
+                        i64::try_from(position).context("mapping position out of range")?,
+                        model,
+                        footprint,
+                        source_json
+                    ],
                 )
                 .with_context(|| format!("store mapping for {model} in role {role}"))?;
         }
@@ -787,10 +804,22 @@ impl HubState {
                     .map(i64::try_from)
                     .transpose()
                     .context("footprint bytes out of i64 range")?;
+                let source_json = entry
+                    .source
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .context("serialize role mapping source")?;
                 transaction
                     .execute(
-                        "INSERT INTO lab_role_mappings (role, position, model, footprint_bytes) VALUES (?1, ?2, ?3, ?4)",
-                        params![role, i64::try_from(position).context("mapping position out of range")?, entry.model, footprint,],
+                        "INSERT INTO lab_role_mappings (role, position, model, footprint_bytes, source_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            role,
+                            i64::try_from(position).context("mapping position out of range")?,
+                            entry.model,
+                            footprint,
+                            source_json
+                        ],
                     )
                     .with_context(|| format!("restore mapping for {} in role {role}", entry.model))?;
             }
@@ -920,20 +949,27 @@ impl HubState {
 
 fn read_mapping(conn: &Connection, role: &str) -> Result<Vec<RoleMappingEntry>> {
     let mut stmt = conn
-        .prepare("SELECT model, footprint_bytes FROM lab_role_mappings WHERE role = ?1 ORDER BY position")
+        .prepare("SELECT model, footprint_bytes, source_json FROM lab_role_mappings WHERE role = ?1 ORDER BY position")
         .with_context(|| format!("prepare mapping scan for {role}"))?;
     let rows = stmt
         .query_map(params![role], |row| {
             let footprint: Option<i64> = row.get(1)?;
-            Ok(RoleMappingEntry {
-                model: row.get(0)?,
-                footprint_bytes: footprint.map(|bytes| u64::try_from(bytes).unwrap_or_default()),
-            })
+            let source_json: Option<String> = row.get(2)?;
+            Ok((row.get::<_, String>(0)?, footprint, source_json))
         })
         .with_context(|| format!("scan mapping for {role}"))?;
     let mut entries = Vec::new();
     for entry in rows {
-        entries.push(entry.with_context(|| format!("read mapping entry for {role}"))?);
+        let (model, footprint, source_json) = entry.with_context(|| format!("read mapping entry for {role}"))?;
+        let source = match source_json {
+            Some(text) => Some(serde_json::from_str::<SourceSpec>(&text).with_context(|| format!("parse role mapping source for {model}"))?),
+            None => None,
+        };
+        entries.push(RoleMappingEntry {
+            model,
+            footprint_bytes: footprint.map(|bytes| u64::try_from(bytes).unwrap_or_default()),
+            source,
+        });
     }
     Ok(entries)
 }
@@ -948,6 +984,11 @@ fn migrate_columns(conn: &Connection) -> Result<()> {
     if !has_role {
         conn.execute("ALTER TABLE hitl_decisions ADD COLUMN role TEXT", [])
             .context("migrate hitl_decisions role")?;
+    }
+    let has_source_json = conn.prepare("SELECT source_json FROM lab_role_mappings LIMIT 0").is_ok();
+    if !has_source_json {
+        conn.execute("ALTER TABLE lab_role_mappings ADD COLUMN source_json TEXT", [])
+            .context("migrate lab_role_mappings source_json")?;
     }
     Ok(())
 }
@@ -1184,6 +1225,7 @@ fn snapshot_role_mappings(conn: &Connection) -> Result<Vec<(String, Vec<Snapshot
             .map(|entry| SnapshotMapping {
                 model: entry.model,
                 footprint_bytes: entry.footprint_bytes,
+                source: entry.source,
             })
             .collect();
         mappings.push((role, entries));
