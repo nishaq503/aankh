@@ -236,7 +236,10 @@ fn platform_snapshot(probes: &mut Probes) -> OsSnapshot {
         .and_then(|text| text.trim().parse::<u64>().ok())
         .unwrap_or(4_096);
     let mem_used = run("vm_stat", &[]).and_then(|text| parse_vm_stat_used(&text, page_size));
-    let (swap_total, swap_used) = run("sysctl", &["vm.swapusage"]).and_then(|text| parse_swapusage(&text)).unwrap_or((None, None));
+    let (swap_total, swap_used) = run("sysctl", &["vm.swapusage"])
+        .and_then(|text| parse_swapusage(&text))
+        .map(|(total, used)| (Some(total), Some(used)))
+        .unwrap_or((None, None));
 
     OsSnapshot {
         taken_at_ms: now_ms(),
