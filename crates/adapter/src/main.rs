@@ -1,8 +1,10 @@
-mod basalt;
+mod profiles;
 mod server;
+mod shared;
 
 use std::process::ExitCode;
 
+use adapter::contract::EngineProfile;
 use adapter::contract::EngineSpec;
 use adapter::contract::TOKEN_ENV;
 use anyhow::Context;
@@ -43,13 +45,12 @@ async fn main() -> ExitCode {
         return ExitCode::from(EXIT_PERMANENT);
     }
 
-    match spec.profile.as_str() {
-        basalt::PROFILE => basalt::run(&spec, &token).await,
-        other => {
-            tracing::error!("unknown engine profile {other:?}; the bundled registry serves {:?}", basalt::PROFILE);
-            ExitCode::from(EXIT_PERMANENT)
-        }
-    }
+    let Some(profile) = EngineProfile::from_name(&spec.profile) else {
+        let known: Vec<&str> = EngineProfile::ALL.iter().map(|profile| profile.name()).collect();
+        tracing::error!("unknown engine profile {:?}; the bundled registry serves {known:?}", spec.profile);
+        return ExitCode::from(EXIT_PERMANENT);
+    };
+    shared::run(profile, &spec, &token).await
 }
 
 pub(crate) async fn write_handshake(handshake: &adapter::contract::Handshake) -> anyhow::Result<()> {

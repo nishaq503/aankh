@@ -123,9 +123,13 @@ async fn expect_adapter_exit(spec: &Value, token: &str) -> Result<std::process::
 }
 
 fn attach_spec(engine: &str, address: &str) -> Value {
+    profile_spec("basalt", engine, address)
+}
+
+fn profile_spec(profile: &str, engine: &str, address: &str) -> Value {
     json!({
         "contract": CONTRACT_VERSION,
-        "profile": "basalt",
+        "profile": profile,
         "mode": "attach",
         "engine": engine,
         "address": address,
@@ -136,14 +140,14 @@ fn attach_spec(engine: &str, address: &str) -> Value {
     })
 }
 
-fn spawn_spec(engine: &str, executable: &str, engine_args: &[&str], state_path: &Path) -> Value {
+fn spawn_spec(profile: &str, engine: &str, executable: &str, engine_args: &[&str], state_path: &Path) -> Value {
     let mut args: Vec<Value> = vec![json!(FAKE_ENGINE)];
     args.extend(engine_args.iter().map(|arg| json!(arg)));
     args.push(json!("--state"));
     args.push(json!(state_path.to_string_lossy()));
     json!({
         "contract": CONTRACT_VERSION,
-        "profile": "basalt",
+        "profile": profile,
         "mode": "spawn",
         "engine": engine,
         "executable": executable,
@@ -449,7 +453,7 @@ async fn spawn_mode_generates_config_and_restarts_once() -> Result<()> {
     let port = free_port()?;
     let state_path = std::env::temp_dir().join(format!("aankh-fake-spawn-{}-{port}.json", std::process::id()));
     let _ = std::fs::remove_file(&state_path);
-    let spec = spawn_spec("spawn-engine", PYTHON, &["--models", "gamma", "--stream-chunks", "2"], &state_path);
+    let spec = spawn_spec("basalt", "spawn-engine", PYTHON, &["--models", "gamma", "--stream-chunks", "2"], &state_path);
     let mut adapter = start_adapter(&spec, "spawn-token").await?;
 
     ensure!(
@@ -539,5 +543,390 @@ async fn spawn_mode_generates_config_and_restarts_once() -> Result<()> {
         adapter.child.try_wait().context("adapter liveness")?.is_none(),
         "adapter survived the engine crash"
     );
+    Ok(())
+}
+
+struct ProfileCase {
+    profile: &'static str,
+    fake_args: &'static [&'static str],
+    lifecycle: bool,
+    model_state: ModelState,
+    kv_used: Option<u64>,
+    kv_util: Option<f64>,
+    requests_running: Option<u64>,
+    requests_waiting: Option<u64>,
+}
+
+async fn run_profile_conformance(case: &ProfileCase) -> Result<()> {
+    let mut fake_args: Vec<&str> = vec!["--engine", case.profile, "--models", "alpha,beta", "--load-delay", "1.0"];
+    fake_args.extend_from_slice(case.fake_args);
+    if matches!(case.profile, "basalt" | "llama.cpp") {
+        fake_args.push("--slots");
+        fake_args.push("2");
+    }
+    let fake = FakeEngine::spawn(&fake_args).await?;
+    let address = format!("http://127.0.0.1:{}", fake.port);
+    let token = format!("profile-token-{}", case.profile);
+    let adapter = start_adapter(&profile_spec(case.profile, "test-engine", &address), &token).await?;
+
+    ensure!(
+        adapter.handshake.profile == case.profile,
+        "handshake echoes the profile: {}",
+        adapter.handshake.profile
+    );
+    ensure!(adapter.handshake.port > 0, "data-plane port assigned");
+
+    let caps: Vec<&str> = adapter.handshake.capabilities.iter().map(String::as_str).collect();
+    for required in ["passthrough", "abort", "diagnostics"] {
+        ensure!(caps.contains(&required), "{} declares {required}: {caps:?}", case.profile);
+    }
+    if case.lifecycle {
+        ensure!(
+            caps.contains(&"async_load") && caps.contains(&"unload"),
+            "{} declares the model lifecycle: {caps:?}",
+            case.profile
+        );
+        ensure!(!caps.contains(&"pinned"), "{} is not pinned: {caps:?}", case.profile);
+    } else {
+        ensure!(caps.contains(&"pinned"), "{} declares pinned: {caps:?}", case.profile);
+    }
+
+    let client = adapter.client()?;
+    let health = client.health().await?;
+    ensure!(
+        health.readiness == Readiness::Ready,
+        "{} ready while alive: {:?}",
+        case.profile,
+        health.readiness
+    );
+
+    let models = client.models().await?;
+    ensure!(models.len() == 2, "{} model listing: {models:?}", case.profile);
+    ensure!(
+        models.iter().all(|model| model.state == case.model_state),
+        "{} fresh model state: {models:?}",
+        case.profile
+    );
+
+    client.diagnostics().await.context("diagnostics endpoint reachable")?;
+
+    let raw = reqwest::Client::builder().no_proxy().build().context("build raw client")?;
+    let load_url = format!("http://127.0.0.1:{}/models/load", adapter.handshake.port);
+    if case.lifecycle {
+        let accepted = client.load_model("alpha").await?;
+        ensure!(!accepted.operation_id.is_empty(), "load returns an operation id");
+        let loaded = poll_until(Duration::from_secs(20), || async {
+            let models = client.models().await?;
+            let alpha = models.iter().find(|model| model.name == "alpha").context("alpha listed")?;
+            Ok((alpha.state == ModelState::Loaded).then_some(()))
+        })
+        .await?;
+        ensure!(loaded.is_some(), "{} never reached loaded through its own control plane", case.profile);
+        client.unload_model("alpha").await?;
+        let unloaded = poll_until(Duration::from_secs(20), || async {
+            let models = client.models().await?;
+            let alpha = models.iter().find(|model| model.name == "alpha").context("alpha listed")?;
+            Ok((alpha.state != ModelState::Loaded).then_some(()))
+        })
+        .await?;
+        ensure!(unloaded.is_some(), "{} never left the loaded state after unload", case.profile);
+    } else {
+        let response = raw
+            .post(&load_url)
+            .bearer_auth(&token)
+            .json(&json!({"model": "alpha"}))
+            .send()
+            .await
+            .context("pinned load probe")?;
+        ensure!(response.status().as_u16() == 501, "pinned engine refuses load with 501: {}", response.status());
+        let body: Value = response.json().await.context("pinned refusal body")?;
+        ensure!(
+            body.get("error").and_then(Value::as_str) == Some("pinned_engine"),
+            "pinned refusal carries its reason: {body:?}"
+        );
+    }
+
+    let completions_url = format!("http://127.0.0.1:{}/v1/chat/completions", adapter.handshake.port);
+    let response = raw
+        .post(&completions_url)
+        .bearer_auth(&token)
+        .json(&json!({"model": "alpha", "stream": true, "messages": []}))
+        .send()
+        .await
+        .context("stream request")?;
+    ensure!(response.status().is_success(), "{} stream status {}", case.profile, response.status());
+    let mut stream = response.bytes_stream();
+    let mut saw_chunk = false;
+    let stream_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < stream_deadline {
+        let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.context("stream stalled")? else {
+            break;
+        };
+        let bytes = chunk.context("stream chunk")?;
+        let text = String::from_utf8_lossy(&bytes);
+        saw_chunk |= text.contains("chunk0");
+    }
+    ensure!(saw_chunk, "{} streaming passthrough relayed a chunk", case.profile);
+
+    let response = raw
+        .post(&completions_url)
+        .bearer_auth(&token)
+        .json(&json!({"model": "alpha", "stream": false, "messages": []}))
+        .send()
+        .await
+        .context("buffered completion")?;
+    ensure!(response.status().is_success(), "{} completion status {}", case.profile, response.status());
+
+    let record = client.metrics().await?;
+    ensure!(record.profile == case.profile, "record profile: {}", record.profile);
+    ensure!(record.health.readiness == Readiness::Ready, "record health: {:?}", record.health.readiness);
+    ensure!(!record.models.is_empty(), "per-model rows present");
+    let decode = record
+        .decode_tok_per_sec
+        .context(format!("{} decode tok/s present (native timings or wall-clock usage)", case.profile))?;
+    ensure!(decode > 0.0, "decode tok/s is positive: {decode}");
+    match case.kv_used {
+        Some(expected) => {
+            let kv = record.kv.as_ref().context(format!("{} kv usage present", case.profile))?;
+            ensure!(kv.used_tokens == Some(expected), "kv used tokens: {:?}", kv.used_tokens);
+        }
+        None => ensure!(
+            record.kv.as_ref().and_then(|kv| kv.used_tokens).is_none(),
+            "{} does not fabricate absolute kv tokens: {:?}",
+            case.profile,
+            record.kv.as_ref()
+        ),
+    }
+    match case.kv_util {
+        Some(expected) => {
+            let kv = record.kv.as_ref().context(format!("{} kv utilization present", case.profile))?;
+            let util = kv.util_pct.context("kv utilization percent")?;
+            ensure!(
+                (util - expected).abs() < 1e-6,
+                "{} kv utilization was {util}, expected {expected}",
+                case.profile
+            );
+        }
+        None => ensure!(
+            record.kv.is_none(),
+            "{} does not fabricate kv utilization: {:?}",
+            case.profile,
+            record.kv.as_ref()
+        ),
+    }
+    ensure!(
+        record.requests_running == case.requests_running,
+        "{} requests_running {:?}, expected {:?}",
+        case.profile,
+        record.requests_running,
+        case.requests_running
+    );
+    ensure!(
+        record.requests_waiting == case.requests_waiting,
+        "{} requests_waiting {:?}, expected {:?}",
+        case.profile,
+        record.requests_waiting,
+        case.requests_waiting
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn profile_conformance_basalt() -> Result<()> {
+    run_profile_conformance(&ProfileCase {
+        profile: "basalt",
+        fake_args: &[],
+        lifecycle: true,
+        model_state: ModelState::NotLoaded,
+        kv_used: Some(4096),
+        kv_util: Some(50.0),
+        requests_running: Some(2),
+        requests_waiting: None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn profile_conformance_ollama() -> Result<()> {
+    run_profile_conformance(&ProfileCase {
+        profile: "ollama",
+        fake_args: &[],
+        lifecycle: true,
+        model_state: ModelState::NotLoaded,
+        kv_used: None,
+        kv_util: None,
+        requests_running: None,
+        requests_waiting: None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn profile_conformance_llama_cpp_router() -> Result<()> {
+    run_profile_conformance(&ProfileCase {
+        profile: "llama.cpp",
+        fake_args: &["--router"],
+        lifecycle: true,
+        model_state: ModelState::NotLoaded,
+        kv_used: None,
+        kv_util: None,
+        requests_running: Some(0),
+        requests_waiting: None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn profile_conformance_llama_cpp_single_model() -> Result<()> {
+    run_profile_conformance(&ProfileCase {
+        profile: "llama.cpp",
+        fake_args: &[],
+        lifecycle: false,
+        model_state: ModelState::Loaded,
+        kv_used: None,
+        kv_util: None,
+        requests_running: Some(0),
+        requests_waiting: None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn profile_conformance_vllm() -> Result<()> {
+    run_profile_conformance(&ProfileCase {
+        profile: "vllm",
+        fake_args: &[],
+        lifecycle: false,
+        model_state: ModelState::Loaded,
+        kv_used: None,
+        kv_util: Some(50.0),
+        requests_running: Some(0),
+        requests_waiting: Some(0),
+    })
+    .await
+}
+
+#[tokio::test]
+async fn profile_conformance_sglang() -> Result<()> {
+    run_profile_conformance(&ProfileCase {
+        profile: "sglang",
+        fake_args: &[],
+        lifecycle: false,
+        model_state: ModelState::Loaded,
+        kv_used: None,
+        kv_util: Some(50.0),
+        requests_running: None,
+        requests_waiting: None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn profile_conformance_lmstudio() -> Result<()> {
+    run_profile_conformance(&ProfileCase {
+        profile: "lmstudio",
+        fake_args: &[],
+        lifecycle: true,
+        model_state: ModelState::NotLoaded,
+        kv_used: None,
+        kv_util: None,
+        requests_running: None,
+        requests_waiting: None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn profile_conformance_mlx() -> Result<()> {
+    run_profile_conformance(&ProfileCase {
+        profile: "mlx",
+        fake_args: &[],
+        lifecycle: false,
+        model_state: ModelState::Unknown,
+        kv_used: None,
+        kv_util: None,
+        requests_running: None,
+        requests_waiting: None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn profile_conformance_generic_fallback() -> Result<()> {
+    run_profile_conformance(&ProfileCase {
+        profile: "generic",
+        fake_args: &[],
+        lifecycle: false,
+        model_state: ModelState::Unknown,
+        kv_used: None,
+        kv_util: None,
+        requests_running: None,
+        requests_waiting: None,
+    })
+    .await
+}
+
+#[tokio::test]
+async fn spawn_flag_injection_is_engine_specific() -> Result<()> {
+    let cases: [(&str, Vec<&str>, ModelState); 5] = [
+        ("ollama", vec![], ModelState::NotLoaded),
+        ("llama.cpp", vec![], ModelState::Loaded),
+        ("vllm", vec!["--tensor-parallel-size", "2"], ModelState::Loaded),
+        ("sglang", vec!["-m", "sglang.launch_server"], ModelState::Loaded),
+        ("mlx", vec![], ModelState::Unknown),
+    ];
+    for (profile, operator_args, expected_state) in cases {
+        let state_path = std::env::temp_dir().join(format!("aankh-spawn-inject-{}.json", profile.replace('.', "-")));
+        let _ = std::fs::remove_file(&state_path);
+        let mut engine_args: Vec<&str> = vec!["--engine", profile, "--models", "gamma"];
+        engine_args.extend_from_slice(&operator_args);
+        let spec = spawn_spec(profile, "spawn-inject", PYTHON, &engine_args, &state_path);
+        let adapter = start_adapter(&spec, "spawn-inject-token").await?;
+        ensure!(
+            adapter.handshake.profile == profile,
+            "handshake profile for {profile}: {}",
+            adapter.handshake.profile
+        );
+        ensure!(matches!(adapter.handshake.mode, EngineMode::Spawn), "{profile} spawned mode");
+        ensure!(adapter.handshake.engine_pid.is_some(), "{profile} reports the engine pid");
+        ensure!(adapter.handshake.engine_port.is_some(), "{profile} reports the allocated engine port");
+        let client = adapter.client()?;
+        poll_until(Duration::from_secs(20), || async {
+            let health = client.health().await?;
+            Ok((health.readiness == Readiness::Ready).then_some(()))
+        })
+        .await?
+        .context(format!("{profile} never became ready after spawn"))?;
+        let models = client.models().await?;
+        let gamma = models
+            .iter()
+            .find(|model| model.name == "gamma")
+            .context(format!("gamma listed for {profile}"))?;
+        ensure!(
+            gamma.state == expected_state,
+            "{profile} fresh state {:?}, expected {:?}",
+            gamma.state,
+            expected_state
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn desktop_and_attach_only_profiles_refuse_spawn() -> Result<()> {
+    for profile in ["lmstudio", "generic"] {
+        let state_path = std::env::temp_dir().join(format!("aankh-spawn-refuse-{profile}.json"));
+        let spec = spawn_spec(profile, "refuse", PYTHON, &["--engine", profile, "--models", "gamma"], &state_path);
+        let status = expect_adapter_exit(&spec, "refuse-token").await?;
+        ensure!(status.code() == Some(EXIT_PERMANENT), "{profile} spawn refusal exits permanently: {status}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_profile_is_a_permanent_failure() -> Result<()> {
+    let spec = profile_spec("no-such-engine", "gate", "http://127.0.0.1:1");
+    let status = expect_adapter_exit(&spec, "gate-token").await?;
+    ensure!(status.code() == Some(EXIT_PERMANENT), "unknown profile exits permanently: {status}");
     Ok(())
 }

@@ -51,12 +51,8 @@ impl FakeEngine {
 
     pub async fn wait_ready(&self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(15);
-        let client = reqwest::Client::builder().no_proxy().build().context("build probe client")?;
-        let url = format!("http://127.0.0.1:{}/health", self.port);
         loop {
-            if let Ok(response) = client.get(&url).send().await
-                && response.status().is_success()
-            {
+            if tokio::net::TcpStream::connect(("127.0.0.1", self.port)).await.is_ok() {
                 return Ok(());
             }
             if Instant::now() >= deadline {

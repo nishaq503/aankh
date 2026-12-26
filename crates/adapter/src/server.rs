@@ -2,6 +2,7 @@ use std::convert::Infallible;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 
 use axum::Json;
 use axum::Router;
@@ -29,8 +30,18 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::ReceiverStream;
 
-use crate::basalt;
-use crate::basalt::Shared;
+use crate::profiles;
+use crate::shared::EngineHealth;
+use crate::shared::Shared;
+use crate::shared::build_record;
+use crate::shared::fetch_engine_models;
+use crate::shared::fetch_models;
+use crate::shared::live_health;
+use crate::shared::lock;
+use crate::shared::model_name;
+use crate::shared::query_engine_health;
+use crate::shared::record_response;
+use crate::shared::record_wall_clock;
 use aankh_protocol::telemetry::EngineRecord;
 use aankh_protocol::telemetry::HealthRecord;
 use aankh_protocol::telemetry::ModelState;
@@ -82,16 +93,16 @@ async fn require_token(State(shared): State<Arc<Shared>>, request: Request, next
 }
 
 async fn health(State(shared): State<Arc<Shared>>) -> Json<HealthRecord> {
-    Json(basalt::live_health(&shared).await)
+    Json(live_health(&shared).await)
 }
 
 async fn models(State(shared): State<Arc<Shared>>) -> Json<serde_json::Value> {
-    let listing = basalt::fetch_models(&shared).await.unwrap_or_default();
+    let listing = fetch_models(&shared).await.unwrap_or_default();
     Json(serde_json::json!({ "models": listing }))
 }
 
 async fn metrics(State(shared): State<Arc<Shared>>) -> Json<EngineRecord> {
-    Json(basalt::build_record(&shared).await)
+    Json(build_record(&shared).await)
 }
 
 async fn diagnostics(State(shared): State<Arc<Shared>>) -> Json<DiagnosticsReport> {
@@ -118,7 +129,10 @@ struct ModelRequest {
 
 async fn load_model(State(shared): State<Arc<Shared>>, Json(body): Json<ModelRequest>) -> Response {
     let model = body.model;
-    let listing = match basalt::fetch_engine_models(&shared).await {
+    if let Err(reason) = profiles::load_supported(shared.profile, &shared).await {
+        return error_response(StatusCode::NOT_IMPLEMENTED, "pinned_engine", &reason);
+    }
+    let listing = match fetch_engine_models(&shared).await {
         Ok(listing) => listing,
         Err(error) => return error_response(StatusCode::SERVICE_UNAVAILABLE, "engine_unreachable", &error.to_string()),
     };
@@ -132,7 +146,7 @@ async fn load_model(State(shared): State<Arc<Shared>>, Json(body): Json<ModelReq
 
     let operation_id = shared.next_operation_id();
     let resolved = resolved_config(&shared, &model);
-    basalt::lock(&shared.overrides).insert(model.clone(), ModelState::Loading);
+    lock(&shared.overrides).insert(model.clone(), ModelState::Loading);
     let _ = shared.events.send(AdapterEvent::StatusChange {
         model: model.clone(),
         state: ModelState::Loading,
@@ -149,18 +163,13 @@ enum LoadPoll {
 }
 
 async fn run_load_operation(shared: Arc<Shared>, model: String) {
-    let load_call = shared
-        .engine_request(reqwest::Method::POST, "/v1/load")
-        .json(&serde_json::json!({ "model": model }))
-        .send()
-        .await;
-    if let Err(error) = load_call {
+    if let Err(error) = profiles::engine_load(shared.profile, &shared, &model).await {
         let _ = shared.events.send(AdapterEvent::Fault {
             model: Some(model.clone()),
             class: "engine_unreachable".to_owned(),
             detail: error.to_string(),
         });
-        basalt::lock(&shared.overrides).remove(&model);
+        lock(&shared.overrides).remove(&model);
         return;
     }
     let deadline = tokio::time::Instant::now() + shared.spec.ready_timeout();
@@ -177,7 +186,7 @@ async fn run_load_operation(shared: Arc<Shared>, model: String) {
                     state: ModelState::Loaded,
                     detail: None,
                 });
-                basalt::lock(&shared.overrides).remove(&model);
+                lock(&shared.overrides).remove(&model);
                 return;
             }
             LoadPoll::Pending(percent) => {
@@ -193,7 +202,7 @@ async fn run_load_operation(shared: Arc<Shared>, model: String) {
                     class: class.to_owned(),
                     detail,
                 });
-                basalt::lock(&shared.overrides).remove(&model);
+                lock(&shared.overrides).remove(&model);
                 return;
             }
         }
@@ -201,12 +210,12 @@ async fn run_load_operation(shared: Arc<Shared>, model: String) {
 }
 
 async fn poll_load_once(shared: &Shared, model: &str) -> LoadPoll {
-    match basalt::fetch_engine_models(shared).await {
+    match fetch_engine_models(shared).await {
         Err(error) => LoadPoll::Failed("engine_unreachable", error.to_string()),
         Ok(listing) => match listing.iter().find(|entry| entry.name == model).map(|entry| entry.state) {
             Some(ModelState::Loaded) => LoadPoll::Loaded,
-            Some(_) => match basalt::query_engine_health(shared).await {
-                basalt::EngineHealth::Loading(percent) => LoadPoll::Pending(percent),
+            Some(_) => match query_engine_health(shared).await {
+                EngineHealth::Loading(percent) => LoadPoll::Pending(percent),
                 _ => LoadPoll::Pending(None),
             },
             None => LoadPoll::Failed("model_vanished", format!("engine no longer lists {model:?}")),
@@ -216,7 +225,10 @@ async fn poll_load_once(shared: &Shared, model: &str) -> LoadPoll {
 
 async fn unload_model(State(shared): State<Arc<Shared>>, Json(body): Json<ModelRequest>) -> Response {
     let model = body.model;
-    let listing = match basalt::fetch_engine_models(&shared).await {
+    if let Err(reason) = profiles::load_supported(shared.profile, &shared).await {
+        return error_response(StatusCode::NOT_IMPLEMENTED, "pinned_engine", &reason);
+    }
+    let listing = match fetch_engine_models(&shared).await {
         Ok(listing) => listing,
         Err(error) => return error_response(StatusCode::SERVICE_UNAVAILABLE, "engine_unreachable", &error.to_string()),
     };
@@ -228,16 +240,8 @@ async fn unload_model(State(shared): State<Arc<Shared>>, Json(body): Json<ModelR
         return error_response(StatusCode::CONFLICT, "not_loaded", "model is not loaded");
     }
 
-    let request = shared
-        .engine_request(reqwest::Method::POST, "/v1/unload")
-        .json(&serde_json::json!({ "model": model }));
-    match request.send().await {
-        Ok(response) if response.status().is_success() => {}
-        Ok(response) => {
-            let status = response.status();
-            return error_response(StatusCode::BAD_GATEWAY, "unload_failed", &format!("engine returned {status}"));
-        }
-        Err(error) => return error_response(StatusCode::BAD_GATEWAY, "unload_failed", &error.to_string()),
+    if let Err(error) = profiles::engine_unload(shared.profile, &shared, &model).await {
+        return error_response(StatusCode::BAD_GATEWAY, "unload_failed", &error.to_string());
     }
 
     let operation_id = shared.next_operation_id();
@@ -267,7 +271,7 @@ async fn run_unload_operation(shared: Arc<Shared>, model: String) {
                 return;
             }
             _ = interval.tick() => {
-                let unloaded = match basalt::fetch_engine_models(&shared).await {
+                let unloaded = match fetch_engine_models(&shared).await {
                     Ok(listing) => listing.iter().find(|entry| entry.name == model).is_none_or(|entry| entry.state != ModelState::Loaded),
                     Err(_) => false,
                 };
@@ -289,7 +293,7 @@ fn resolved_config(shared: &Shared, model: &str) -> serde_json::Value {
         .spec
         .models
         .iter()
-        .find(|entry| basalt::model_name(entry) == model)
+        .find(|entry| model_name(entry) == model)
         .map_or_else(|| serde_json::Value::Null, |entry| serde_json::json!(entry))
 }
 
@@ -307,6 +311,7 @@ async fn forward(shared: &Arc<Shared>, path: &str, body: Bytes, request_id: Stri
         .and_then(|value| value.get("stream").and_then(serde_json::Value::as_bool).filter(|streaming| *streaming))
         .is_some();
 
+    let start = Instant::now();
     let request = shared
         .engine_request(reqwest::Method::POST, path)
         .header(CONTENT_TYPE, "application/json")
@@ -319,12 +324,18 @@ async fn forward(shared: &Arc<Shared>, path: &str, body: Bytes, request_id: Stri
         }
     };
     if streaming && response.status().is_success() {
-        return stream_passthrough(shared.clone(), response, request_id, abort_rx);
+        return stream_passthrough(shared.clone(), response, request_id, abort_rx, start);
     }
-    buffered_passthrough(shared.clone(), response, request_id, abort_rx).await
+    buffered_passthrough(shared.clone(), response, request_id, abort_rx, start).await
 }
 
-async fn buffered_passthrough(shared: Arc<Shared>, response: reqwest::Response, request_id: String, mut abort_rx: watch::Receiver<bool>) -> Response {
+async fn buffered_passthrough(
+    shared: Arc<Shared>,
+    response: reqwest::Response,
+    request_id: String,
+    mut abort_rx: watch::Receiver<bool>,
+    start: Instant,
+) -> Response {
     let status = response.status();
     let bytes = tokio::select! {
         bytes = response.bytes() => bytes,
@@ -340,10 +351,8 @@ async fn buffered_passthrough(shared: Arc<Shared>, response: reqwest::Response, 
             return error_response(StatusCode::BAD_GATEWAY, "engine_stream", &error.to_string());
         }
     };
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
-        && let Some(timing) = basalt::extract_timing(&value, adapter::contract::now_ms())
-    {
-        shared.stats.record(timing);
+    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        record_response(&shared, &value, start.elapsed());
     }
     shared.unregister_request(&request_id);
     let mut response = Response::new(axum::body::Body::from(bytes));
@@ -352,12 +361,19 @@ async fn buffered_passthrough(shared: Arc<Shared>, response: reqwest::Response, 
     response
 }
 
-fn stream_passthrough(shared: Arc<Shared>, response: reqwest::Response, request_id: String, mut abort_rx: watch::Receiver<bool>) -> Response {
+#[derive(Default)]
+struct StreamStats {
+    native_recorded: bool,
+    usage: Option<(u64, u64)>,
+}
+
+fn stream_passthrough(shared: Arc<Shared>, response: reqwest::Response, request_id: String, mut abort_rx: watch::Receiver<bool>, start: Instant) -> Response {
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
     let header_request_id = request_id.clone();
     tokio::spawn(async move {
         let mut stream = response.bytes_stream();
         let mut line_buffer: Vec<u8> = Vec::new();
+        let mut stats = StreamStats::default();
         loop {
             let keep_going = tokio::select! {
                 chunk = stream.next() => match chunk {
@@ -366,7 +382,7 @@ fn stream_passthrough(shared: Arc<Shared>, response: reqwest::Response, request_
                         let mut alive = true;
                         while let Some(position) = line_buffer.iter().position(|byte| *byte == b'\n') {
                             let line: Vec<u8> = line_buffer.drain(..=position).collect();
-                            if !handle_sse_line(&shared, &tx, &line).await {
+                            if !handle_sse_line(&shared, &tx, &line, &mut stats).await {
                                 alive = false;
                                 break;
                             }
@@ -387,6 +403,11 @@ fn stream_passthrough(shared: Arc<Shared>, response: reqwest::Response, request_
                 break;
             }
         }
+        if !stats.native_recorded
+            && let Some((prompt, completion)) = stats.usage
+        {
+            record_wall_clock(&shared, prompt, completion, start.elapsed());
+        }
         shared.unregister_request(&request_id);
     });
     let mut response = Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()).into_response();
@@ -394,7 +415,7 @@ fn stream_passthrough(shared: Arc<Shared>, response: reqwest::Response, request_
     response
 }
 
-async fn handle_sse_line(shared: &Arc<Shared>, tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, line: &[u8]) -> bool {
+async fn handle_sse_line(shared: &Arc<Shared>, tx: &tokio::sync::mpsc::Sender<Result<Event, Infallible>>, line: &[u8], stats: &mut StreamStats) -> bool {
     let Ok(text) = std::str::from_utf8(line) else {
         return true;
     };
@@ -406,10 +427,18 @@ async fn handle_sse_line(shared: &Arc<Shared>, tx: &tokio::sync::mpsc::Sender<Re
     if payload == "[DONE]" {
         return true;
     }
-    if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload)
-        && let Some(timing) = basalt::extract_timing(&value, adapter::contract::now_ms())
-    {
-        shared.stats.record(timing);
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) {
+        let now = adapter::contract::now_ms();
+        if let Some(timing) = profiles::extract_timing(shared.profile, &value, now) {
+            shared.stats.record(timing);
+            stats.native_recorded = true;
+        }
+        if let Some(usage) = value.get("usage")
+            && let Some(completion) = usage.get("completion_tokens").and_then(serde_json::Value::as_u64)
+        {
+            let prompt = usage.get("prompt_tokens").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            stats.usage = Some((prompt, completion));
+        }
     }
     tx.send(Ok(Event::default().data(payload))).await.is_ok()
 }

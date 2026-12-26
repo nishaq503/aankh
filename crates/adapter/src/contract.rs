@@ -27,6 +27,48 @@ pub struct ModelSpec {
     pub max_context: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EngineProfile {
+    Basalt,
+    Ollama,
+    LlamaCpp,
+    Vllm,
+    Sglang,
+    LmStudio,
+    Mlx,
+    Generic,
+}
+
+impl EngineProfile {
+    pub const ALL: [EngineProfile; 8] = [
+        EngineProfile::Basalt,
+        EngineProfile::Ollama,
+        EngineProfile::LlamaCpp,
+        EngineProfile::Vllm,
+        EngineProfile::Sglang,
+        EngineProfile::LmStudio,
+        EngineProfile::Mlx,
+        EngineProfile::Generic,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            EngineProfile::Basalt => "basalt",
+            EngineProfile::Ollama => "ollama",
+            EngineProfile::LlamaCpp => "llama.cpp",
+            EngineProfile::Vllm => "vllm",
+            EngineProfile::Sglang => "sglang",
+            EngineProfile::LmStudio => "lmstudio",
+            EngineProfile::Mlx => "mlx",
+            EngineProfile::Generic => "generic",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        EngineProfile::ALL.into_iter().find(|profile| profile.name() == name)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineSpec {
     pub contract: u32,
