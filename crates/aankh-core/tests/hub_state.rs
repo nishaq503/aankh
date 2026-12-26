@@ -96,8 +96,11 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
     };
+    let (dispatch_tx, dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let _ = hub::serve_with_listener(listener, roster, identity, hub_state).await;
+        let _dispatch_tx = dispatch_tx;
+        let _ = hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx).await;
     });
     Ok(format!("ws://127.0.0.1:{port}"))
 }

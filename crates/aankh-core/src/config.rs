@@ -42,6 +42,8 @@ pub struct Config {
 pub struct Hub {
     #[serde(default)]
     pub bind: Option<String>,
+    #[serde(default)]
+    pub step_cap: Option<usize>,
 }
 
 #[derive(Debug, Deserialize)]

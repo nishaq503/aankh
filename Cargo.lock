@@ -41,6 +41,7 @@ dependencies = [
  "aankh-protocol",
  "anyhow",
  "clap",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -25,6 +25,10 @@ use aankh_core::outbox::Outbox;
 use aankh_core::outbox::OutboxConfig;
 use aankh_core::probes::OsSnapshot;
 use aankh_core::roster::RosterStore;
+use aankh_core::run::StepExecution;
+use aankh_core::run::StepFuture;
+use aankh_core::run::StepRequest;
+use aankh_core::run::StepRunner;
 use aankh_core::telemetry;
 use aankh_core::telemetry::SamplePayload;
 use aankh_core::wire::admin;
@@ -136,8 +140,11 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
     };
+    let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let _ = hub::serve_with_listener(listener, roster, identity, hub_state).await;
+        let _dispatch_tx = dispatch_tx;
+        let _ = hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx).await;
     });
     Ok(format!("ws://127.0.0.1:{port}"))
 }
@@ -150,7 +157,8 @@ fn spawn_node(hub_address: &str, key: NodeKey, name: &str, outbox: Arc<Outbox>, 
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
     };
-    tokio::spawn(node::run(config, Arc::clone(&state), outbox, outgoing));
+    let runner: StepRunner = Arc::new(|_request: StepRequest| -> StepFuture { Box::pin(async { StepExecution::success("unused") }) });
+    tokio::spawn(node::run(config, Arc::clone(&state), outbox, outgoing, runner));
     state
 }
 
@@ -538,8 +546,11 @@ async fn telemetry_backfills_after_reconnect_without_losing_history() -> Result<
     };
     let hub_roster = Arc::clone(&roster);
     let hub_store = Arc::clone(&hub_state);
+    let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+    let (event_tx, _event_rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let _ = hub::serve_with_listener(listener, hub_roster, identity, hub_store).await;
+        let _dispatch_tx = dispatch_tx;
+        let _ = hub::serve_with_listener(listener, hub_roster, identity, hub_store, dispatch_rx, event_tx).await;
     });
 
     let connected = wait_until(|| state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;

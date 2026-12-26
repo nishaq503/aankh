@@ -59,6 +59,8 @@ pub enum Message {
     Refused(Refused),
     TelemetryBatch(TelemetryBatch),
     Ack(Ack),
+    StepDispatch(StepDispatch),
+    StepResult(StepResult),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +139,39 @@ pub struct TelemetryBatch {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ack {
     pub up_to: u64,
+    #[serde(default = "default_ack_kind")]
+    pub kind: String,
+}
+
+fn default_ack_kind() -> String {
+    "telemetry".to_owned()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepDispatch {
+    pub run_id: String,
+    pub step_id: String,
+    pub attempt: u32,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepResult {
+    pub run_id: String,
+    pub step_id: String,
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub outbox_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,7 +462,10 @@ mod tests {
             node_id: "h".to_owned(),
             seq: 4,
             ack: Some(3),
-            payload: Message::Ack(Ack { up_to: 7 }),
+            payload: Message::Ack(Ack {
+                up_to: 7,
+                kind: "telemetry".to_owned(),
+            }),
         };
         let text = serde_json::to_string(&ack);
         assert!(text.is_ok(), "{text:?}");
