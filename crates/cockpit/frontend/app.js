@@ -3,6 +3,12 @@ const tauri = window.__TAURI__;
 const fmt = (value, digits = 1) =>
   value == null ? "—" : Number(value).toFixed(digits);
 
+const esc = (value) =>
+  String(value).replace(
+    /[&<>"]/g,
+    (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[ch],
+  );
+
 function sparkline(points, width = 120, height = 26) {
   if (!points || points.length === 0) return "";
   const avgs = points.map((p) => p.avg);
@@ -27,9 +33,9 @@ function gaugeHtml(g, sparkWidth) {
     g.high_water == null
       ? ""
       : `<span class="bar-hwm" style="left:${Math.min(100, g.high_water).toFixed(1)}%"></span>`;
-  const detail = g.detail ? ` · ${g.detail}` : "";
-  return `<div class="gauge" data-gauge="${g.label}">
-    <div class="gauge-head"><span class="gauge-label">${g.label}</span><span class="gauge-value">${fmt(value)}${g.unit}${detail}</span></div>
+  const detail = g.detail ? ` · ${esc(g.detail)}` : "";
+  return `<div class="gauge" data-gauge="${esc(g.label)}">
+    <div class="gauge-head"><span class="gauge-label">${esc(g.label)}</span><span class="gauge-value">${fmt(value)}${esc(g.unit)}${detail}</span></div>
     <div class="gauge-row"><div class="bar"><span class="bar-fill ${tone}" style="width:${pct.toFixed(1)}%"></span>${tick}</div>${sparkline(g.spark, sparkWidth)}</div>
   </div>`;
 }
@@ -41,13 +47,13 @@ function engineHtml(e) {
         ? "st-up"
         : "st-loading"
       : "st-down";
-  const stText = e.liveness === "up" ? `up · ${e.readiness}` : "down";
-  const reason = e.reason ? ` (${e.reason})` : "";
-  const models = e.models.length ? e.models.join(", ") : "no models";
+  const stText = e.liveness === "up" ? `up · ${esc(e.readiness)}` : "down";
+  const reason = e.reason ? ` (${esc(e.reason)})` : "";
+  const models = e.models.length ? esc(e.models.join(", ")) : "no models";
   const kv =
     e.kv_pct == null
       ? ""
-      : `KV ${fmt(e.kv_pct, 0)}%${e.kv_detail ? " " + e.kv_detail : ""}`;
+      : `KV ${fmt(e.kv_pct, 0)}%${e.kv_detail ? " " + esc(e.kv_detail) : ""}`;
   const running =
     e.requests_running == null
       ? ""
@@ -60,8 +66,8 @@ function engineHtml(e) {
     e.prompt_tok_per_sec == null
       ? ""
       : `pre ${fmt(e.prompt_tok_per_sec, 0)} t/s`;
-  return `<div class="engine-row" data-engine="${e.engine}">
-    <div><span class="engine-name">${e.engine}</span> <span class="st ${stClass}">${stText}${reason}</span><div class="card-tags">${models}</div></div>
+  return `<div class="engine-row" data-engine="${esc(e.engine)}">
+    <div><span class="engine-name">${esc(e.engine)}</span> <span class="st ${stClass}">${stText}${reason}</span><div class="card-tags">${models}</div></div>
     <div class="engine-metrics"><span>${running}</span></div>
     <div class="engine-metrics"><span>${kv}</span><span>${decode}</span><span>${prompt}</span></div>
     <div>${sparkline(e.spark, 110)}</div>
@@ -69,18 +75,18 @@ function engineHtml(e) {
 }
 
 function nodeHtml(n) {
-  const tags = n.tags.length ? n.tags.join(" · ") : "";
+  const tags = n.tags.length ? esc(n.tags.join(" · ")) : "";
   const gpus = n.gpus
     .map(
       (g) =>
-        `<div class="gpu-line"><span class="gpu-name">GPU${g.index} ${g.name}</span><span>${fmt(g.util.value, 0)}%</span>${g.memory.value == null ? "" : `<span>mem ${fmt(g.memory.value, 0)}%</span>`}${g.power_watts == null ? "" : `<span>${fmt(g.power_watts, 0)} W</span>`}${g.temp_c == null ? "" : `<span>${fmt(g.temp_c, 0)} °C</span>`}${g.pcie ? `<span>${g.pcie}</span>` : ""}</div>`,
+        `<div class="gpu-line"><span class="gpu-name">GPU${g.index} ${esc(g.name)}</span><span>${fmt(g.util.value, 0)}%</span>${g.memory.value == null ? "" : `<span>mem ${fmt(g.memory.value, 0)}%</span>`}${g.power_watts == null ? "" : `<span>${fmt(g.power_watts, 0)} W</span>`}${g.temp_c == null ? "" : `<span>${fmt(g.temp_c, 0)} °C</span>`}${g.pcie ? `<span>${esc(g.pcie)}</span>` : ""}</div>`,
     )
     .join("");
   const engines = n.engines.length
     ? `<div class="engines">${n.engines.map(engineHtml).join("")}</div>`
     : "";
-  return `<article class="card" data-node="${n.node_id}">
-    <div class="card-head"><span class="dot ${n.connected ? "on" : ""}"></span><span class="card-title">${n.name}</span><span class="card-tags">${tags}</span><span class="card-id">${n.node_id.slice(0, 8)}</span><button class="btn btn-danger btn-sm" type="button" data-revoke="${n.node_id}" aria-label="revoke ${n.name}">Revoke</button></div>
+  return `<article class="card" data-node="${esc(n.node_id)}">
+    <div class="card-head"><span class="dot ${n.connected ? "on" : ""}"></span><span class="card-title">${esc(n.name)}</span><span class="card-tags">${tags}</span><span class="card-id">${esc(n.node_id.slice(0, 8))}</span><button class="btn btn-danger btn-sm" type="button" data-revoke="${esc(n.node_id)}" aria-label="revoke ${esc(n.name)}">Revoke</button></div>
     ${gaugeHtml(n.os.cpu, 140)}
     ${gaugeHtml(n.os.memory, 140)}
     ${n.os.swap ? gaugeHtml(n.os.swap, 140) : ""}
@@ -180,7 +186,7 @@ function renderStorageAlert(storage) {
   }
   pushAlert(
     "disk",
-    `<strong>Disk pressure on ${storage.node_id.slice(0, 8)}:</strong> ${gib(storage.free_bytes)} GiB free, under the ${gib(storage.threshold_bytes)} GiB threshold. Purge weights or run trees on the storage machine (<code>aankhd storage purge</code>).`,
+    `<strong>Disk pressure on ${esc(storage.node_id.slice(0, 8))}:</strong> ${gib(storage.free_bytes)} GiB free, under the ${gib(storage.threshold_bytes)} GiB threshold. Purge weights or run trees on the storage machine (<code>aankhd storage purge</code>).`,
     "bad",
   );
 }
@@ -195,7 +201,7 @@ function onRosterOutcome(outcome) {
     const reason = String(outcome.refused).replaceAll("_", " ");
     pushAlert(
       "join",
-      `<strong>Introduction refused:</strong> ${reason}. <button class="btn btn-sm" type="button" data-retry-admit>Retry</button> <button class="btn btn-sm" type="button" data-dismiss-admit>Proceed degraded</button>`,
+      `<strong>Introduction refused:</strong> ${esc(reason)}. <button class="btn btn-sm" type="button" data-retry-admit>Retry</button> <button class="btn btn-sm" type="button" data-dismiss-admit>Proceed degraded</button>`,
       "warn",
     );
   }
@@ -218,7 +224,11 @@ async function admitSubmit(event) {
     });
     setStatus(`introduction sent for ${public_key.slice(0, 16)}…`);
   } catch (error) {
-    pushAlert("join-fail", `<strong>Admit failed:</strong> ${error}`, "bad");
+    pushAlert(
+      "join-fail",
+      `<strong>Admit failed:</strong> ${esc(error)}`,
+      "bad",
+    );
   }
 }
 
@@ -236,7 +246,7 @@ async function revokeClick(event) {
   } catch (error) {
     pushAlert(
       "revoke-fail",
-      `<strong>Revocation failed:</strong> ${error}`,
+      `<strong>Revocation failed:</strong> ${esc(error)}`,
       "bad",
     );
   }
