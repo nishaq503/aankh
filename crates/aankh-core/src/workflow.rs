@@ -40,6 +40,7 @@ pub struct StepDef {
 pub enum StepKind {
     Inference,
     Pool,
+    Hitl,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +104,7 @@ impl Workflow {
             ensure!(index.insert(step.id.as_str(), step).is_none(), "duplicate step id {}", step.id);
             ensure!(!step.prompt.trim().is_empty(), "step {} prompt is empty", step.id);
             match step.kind {
-                StepKind::Inference => ensure!(step.cap.is_none(), "step {} is not a pool; cap does not apply", step.id),
+                StepKind::Inference | StepKind::Hitl => ensure!(step.cap.is_none(), "step {} is not a pool; cap does not apply", step.id),
                 StepKind::Pool => {
                     let cap = step.cap.context("pool step must author an instance cap")?;
                     ensure!(cap >= 1, "pool step {} cap must be at least 1", step.id);
@@ -451,16 +452,17 @@ mod tests {
     }
 
     #[test]
-    fn rejects_hitl_kind_until_m7() -> Result<()> {
-        let parsed = toml::from_str::<Workflow>(
+    fn accepts_hitl_gate_kind() -> Result<()> {
+        let parsed = workflow(
             r#"
             [[step]]
             id = "gate"
             kind = "hitl"
             prompt = "gate"
             "#,
-        );
-        ensure!(parsed.is_err(), "assertion failed");
+        )?;
+        let classified = parsed.validate().context("validate")?;
+        ensure!(classified.steps[0].kind == StepKind::Hitl, "assertion failed");
         Ok(())
     }
 }

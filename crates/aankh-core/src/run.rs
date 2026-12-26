@@ -22,6 +22,7 @@ use crate::workflow::ClassifiedWorkflow;
 use crate::workflow::EdgeKind;
 use crate::workflow::Hardness;
 use crate::workflow::StepDef;
+use crate::workflow::StepKind;
 use crate::workflow::Workflow;
 
 use aankh_protocol::Message;
@@ -144,6 +145,146 @@ impl StepOrigin {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionKind {
+    Gate,
+    Recovery,
+    Request,
+}
+
+impl DecisionKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Gate => "gate",
+            Self::Recovery => "recovery",
+            Self::Request => "request",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "gate" => Some(Self::Gate),
+            "recovery" => Some(Self::Recovery),
+            "request" => Some(Self::Request),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecisionState {
+    Open,
+    Resolved,
+    Applied,
+}
+
+impl DecisionState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Resolved => "resolved",
+            Self::Applied => "applied",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "open" => Some(Self::Open),
+            "resolved" => Some(Self::Resolved),
+            "applied" => Some(Self::Applied),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolution {
+    Cancel,
+    Rerun,
+    ForceProceed,
+    Edit,
+    Approve,
+    Reject,
+    Answer,
+    Superseded,
+}
+
+impl Resolution {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cancel => "cancel",
+            Self::Rerun => "rerun",
+            Self::ForceProceed => "force_proceed",
+            Self::Edit => "edit",
+            Self::Approve => "approve",
+            Self::Reject => "reject",
+            Self::Answer => "answer",
+            Self::Superseded => "superseded",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "cancel" => Some(Self::Cancel),
+            "rerun" => Some(Self::Rerun),
+            "force_proceed" => Some(Self::ForceProceed),
+            "edit" => Some(Self::Edit),
+            "approve" => Some(Self::Approve),
+            "reject" => Some(Self::Reject),
+            "answer" => Some(Self::Answer),
+            "superseded" => Some(Self::Superseded),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HitlDecision {
+    pub decision_id: String,
+    pub run_id: String,
+    pub step_id: Option<String>,
+    pub kind: DecisionKind,
+    pub state: DecisionState,
+    pub prompt: String,
+    pub created_ms: u64,
+    pub resolved_ms: Option<u64>,
+    pub resolution: Option<Resolution>,
+    pub note: Option<String>,
+    pub model: Option<String>,
+    pub edit_definition: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExchangeAuthor {
+    Agent,
+    Operator,
+}
+
+impl ExchangeAuthor {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Operator => "operator",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "agent" => Some(Self::Agent),
+            "operator" => Some(Self::Operator),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HitlExchange {
+    pub seq: u32,
+    pub author: ExchangeAuthor,
+    pub text: String,
+    pub created_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepRecord {
     pub step_id: String,
@@ -222,6 +363,7 @@ pub struct StepExecution {
     pub output: Option<String>,
     pub port: Option<String>,
     pub error: Option<String>,
+    pub request: Option<String>,
 }
 
 impl StepExecution {
@@ -230,6 +372,7 @@ impl StepExecution {
             output: Some(output.into()),
             port: None,
             error: None,
+            request: None,
         }
     }
 
@@ -238,6 +381,7 @@ impl StepExecution {
             output: Some(output.into()),
             port: Some(port.into()),
             error: None,
+            request: None,
         }
     }
 
@@ -246,6 +390,16 @@ impl StepExecution {
             output: None,
             port: None,
             error: Some(error.into()),
+            request: None,
+        }
+    }
+
+    pub fn request(question: impl Into<String>) -> Self {
+        Self {
+            output: None,
+            port: None,
+            error: None,
+            request: Some(question.into()),
         }
     }
 }
@@ -253,11 +407,19 @@ impl StepExecution {
 pub type StepFuture = Pin<Box<dyn Future<Output = StepExecution> + Send>>;
 pub type StepRunner = Arc<dyn Fn(StepRequest) -> StepFuture + Send + Sync>;
 
-pub fn new_run_id() -> String {
+fn random_hex() -> String {
     use rand_core::RngCore;
     let mut bytes = [0u8; 16];
     rand_core::OsRng.fill_bytes(&mut bytes);
     aankh_protocol::hex::encode(&bytes)
+}
+
+pub fn new_run_id() -> String {
+    random_hex()
+}
+
+pub fn new_decision_id() -> String {
+    random_hex()
 }
 
 struct StepRuntime {
@@ -283,11 +445,19 @@ impl StepRuntime {
     }
 }
 
+struct OpenDecision {
+    kind: DecisionKind,
+    step_id: Option<String>,
+    seen_turns: usize,
+}
+
 struct RunRuntime {
     workflow: ClassifiedWorkflow,
     state: RunState,
     steps: HashMap<String, StepRuntime>,
     budgets: HashMap<usize, u32>,
+    decisions: HashMap<String, OpenDecision>,
+    retry_overrides: HashMap<String, String>,
 }
 
 struct EngineInner {
@@ -330,6 +500,17 @@ impl RunEngine {
                             step.orphan_deadline = Some(deadline_after(config.orphan_grace));
                         }
                     }
+                    for decision in hub_state.open_decisions(&loaded.record.run_id).context("load open decisions")? {
+                        let seen_turns = hub_state.exchanges(&decision.decision_id).context("load decision exchanges")?.len();
+                        runtime.decisions.insert(
+                            decision.decision_id.clone(),
+                            OpenDecision {
+                                kind: decision.kind,
+                                step_id: decision.step_id.clone(),
+                                seen_turns,
+                            },
+                        );
+                    }
                     inner.runs.insert(loaded.record.run_id.clone(), runtime);
                 }
                 Err(error) => {
@@ -365,6 +546,8 @@ impl RunEngine {
                 .map(|record| (record.step_id.clone(), StepRuntime::from_record(record)))
                 .collect(),
             budgets: budgets.into_iter().collect(),
+            decisions: HashMap::new(),
+            retry_overrides: HashMap::new(),
         };
         lock(&self.inner).runs.insert(run_id.clone(), runtime);
         info!(run_id = %run_id, "run submitted");
@@ -392,6 +575,7 @@ impl RunEngine {
     fn tick(&self) {
         let mut inner = lock(&self.inner);
         self.pickup_queued_runs(&mut inner);
+        self.poll_decisions(&mut inner);
         let due: Vec<(String, String)> = {
             let mut due = Vec::new();
             for (run_id, run) in &inner.runs {
@@ -566,18 +750,22 @@ impl RunEngine {
             assignments.retain(|(rid, sid)| !(rid == &run_id && sid == &step_id));
         }
 
-        match (&result.error, &result.output) {
-            (Some(error), _) => {
-                warn!(run_id = %run_id, step_id = %step_id, %error, "step reported a retryable failure");
-                self.record_retryable_failure(&mut inner, &run_id, &step_id);
-            }
-            (None, Some(output)) => match &result.port {
-                None => self.record_success(&mut inner, &run_id, &step_id, output),
-                Some(port) => self.record_fail_port(&mut inner, &run_id, &step_id, port, output),
-            },
-            (None, None) => {
-                warn!(run_id = %run_id, step_id = %step_id, "empty step result; treating as retryable failure");
-                self.record_retryable_failure(&mut inner, &run_id, &step_id);
+        if let Some(question) = result.request.as_deref() {
+            self.park_for_request(&mut inner, &run_id, &step_id, question);
+        } else {
+            match (&result.error, &result.output) {
+                (Some(error), _) => {
+                    warn!(run_id = %run_id, step_id = %step_id, %error, "step reported a retryable failure");
+                    self.record_retryable_failure(&mut inner, &run_id, &step_id);
+                }
+                (None, Some(output)) => match &result.port {
+                    None => self.record_success(&mut inner, &run_id, &step_id, output),
+                    Some(port) => self.record_fail_port(&mut inner, &run_id, &step_id, port, output),
+                },
+                (None, None) => {
+                    warn!(run_id = %run_id, step_id = %step_id, "empty step result; treating as retryable failure");
+                    self.record_retryable_failure(&mut inner, &run_id, &step_id);
+                }
             }
         }
 
@@ -590,6 +778,7 @@ impl RunEngine {
                 step.record.state = StepState::Queued;
                 step.record.attempts = 0;
                 step.record.iterations += 1;
+                run.retry_overrides.remove(&step_id);
                 step.record.injected = Some(output);
                 step.record.port = None;
                 step.record.output = None;
@@ -758,6 +947,7 @@ impl RunEngine {
                     step.record.state = StepState::Queued;
                     step.record.attempts = 0;
                     step.record.iterations += 1;
+                    run.retry_overrides.remove(target_id);
                     step.record.injected = Some(output.to_owned());
                     step.record.port = None;
                     step.record.output = None;
@@ -864,6 +1054,7 @@ impl RunEngine {
                 let _ = self.hub_state.update_run_state(run_id, run.state);
             }
         }
+        self.ensure_recovery_decision(inner, run_id);
         let step_id = step_id.to_owned();
         self.evaluate_outgoing(inner, run_id, &step_id);
     }
@@ -888,6 +1079,7 @@ impl RunEngine {
             step.record.state = StepState::Queued;
             step.record.attempts = 0;
             step.record.iterations += 1;
+            run.retry_overrides.remove(step_id);
             step.record.port = None;
             step.record.output = None;
             step.retry_at = None;
@@ -902,14 +1094,14 @@ impl RunEngine {
         if !actionable {
             return;
         }
-        let is_pool = {
+        let kind = {
             let Some(run) = inner.runs.get(run_id) else { return };
-            run.workflow.step(step_id).is_some_and(StepDef::is_pool)
+            run.workflow.step(step_id).map(|def| def.kind)
         };
-        if is_pool {
-            self.materialize_pool(inner, run_id, step_id);
-        } else {
-            self.dispatch(inner, run_id, step_id);
+        match kind {
+            Some(StepKind::Hitl) => self.open_gate(inner, run_id, step_id),
+            Some(StepKind::Pool) => self.materialize_pool(inner, run_id, step_id),
+            _ => self.dispatch(inner, run_id, step_id),
         }
     }
 
@@ -1015,7 +1207,17 @@ impl RunEngine {
                     .and_then(|pool_id| run.workflow.step(pool_id))
             });
             let prompt = def.map_or(String::new(), |def| def.prompt.clone());
-            let model = def.and_then(|def| def.model.clone());
+            let model = run
+                .retry_overrides
+                .get(step_id)
+                .or_else(|| {
+                    run.steps
+                        .get(step_id)
+                        .and_then(|step| step.record.pool_id.as_deref())
+                        .and_then(|pool_id| run.retry_overrides.get(pool_id))
+                })
+                .cloned()
+                .or_else(|| def.and_then(|def| def.model.clone()));
             let context = run.steps.get(step_id).and_then(|step| step.record.injected.clone());
             (prompt, context, model)
         };
@@ -1134,6 +1336,525 @@ impl RunEngine {
         };
         info!(run_id = %run_id, state = ?run.state, "run settled");
         let _ = self.hub_state.update_run_state(run_id, run.state);
+        if run.state == RunState::AwaitingDecision {
+            self.ensure_recovery_decision(inner, run_id);
+        }
+    }
+
+    fn ensure_recovery_decision(&self, inner: &mut EngineInner, run_id: &str) {
+        let has_open = {
+            let Some(run) = inner.runs.get(run_id) else { return };
+            run.decisions.values().any(|tracked| tracked.kind == DecisionKind::Recovery)
+        };
+        if has_open {
+            return;
+        }
+        let prompt =
+            "run paused for recovery: a dependency minimum went unmet and downstream steps were skipped; choose cancel, re-run, force-proceed, or edit";
+        match self.hub_state.open_decision(run_id, None, DecisionKind::Recovery, prompt) {
+            Ok(decision_id) => {
+                info!(run_id = %run_id, decision_id = %decision_id, "recovery decision opened");
+                if let Some(run) = inner.runs.get_mut(run_id) {
+                    run.decisions.insert(
+                        decision_id,
+                        OpenDecision {
+                            kind: DecisionKind::Recovery,
+                            step_id: None,
+                            seen_turns: 0,
+                        },
+                    );
+                }
+            }
+            Err(error) => warn!(run_id = %run_id, %error, "recovery decision insert failed"),
+        }
+    }
+
+    fn open_gate(&self, inner: &mut EngineInner, run_id: &str, step_id: &str) {
+        let prompt = {
+            let Some(run) = inner.runs.get(run_id) else { return };
+            run.workflow.step(step_id).map_or(String::new(), |def| def.prompt.clone())
+        };
+        let decision_id = match self.hub_state.open_decision(run_id, Some(step_id), DecisionKind::Gate, &prompt) {
+            Ok(decision_id) => decision_id,
+            Err(error) => {
+                warn!(run_id = %run_id, step_id = %step_id, %error, "gate decision insert failed");
+                return;
+            }
+        };
+        {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            let Some(step) = run.steps.get_mut(step_id) else { return };
+            step.record.state = StepState::AwaitingDecision;
+            step.orphan_deadline = None;
+            let _ = self.hub_state.upsert_step(run_id, &step.record);
+            if run.state == RunState::Running || run.state == RunState::Queued {
+                run.state = RunState::AwaitingDecision;
+                let _ = self.hub_state.update_run_state(run_id, run.state);
+            }
+            run.decisions.insert(
+                decision_id.clone(),
+                OpenDecision {
+                    kind: DecisionKind::Gate,
+                    step_id: Some(step_id.to_owned()),
+                    seen_turns: 0,
+                },
+            );
+        }
+        info!(run_id = %run_id, step_id = %step_id, decision_id = %decision_id, "hitl gate opened a decision");
+    }
+
+    fn park_for_request(&self, inner: &mut EngineInner, run_id: &str, step_id: &str, question: &str) {
+        {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            let Some(step) = run.steps.get_mut(step_id) else { return };
+            step.record.state = StepState::AwaitingDecision;
+            step.record.node_id = None;
+            step.retry_at = None;
+            step.orphan_deadline = None;
+            step.awaiting_refire = false;
+            let _ = self.hub_state.upsert_step(run_id, &step.record);
+            if run.state == RunState::Running || run.state == RunState::Queued {
+                run.state = RunState::AwaitingDecision;
+                let _ = self.hub_state.update_run_state(run_id, run.state);
+            }
+        }
+        let existing = {
+            let Some(run) = inner.runs.get(run_id) else { return };
+            run.decisions
+                .iter()
+                .find(|(_, tracked)| tracked.kind == DecisionKind::Request && tracked.step_id.as_deref() == Some(step_id))
+                .map(|(decision_id, _)| decision_id.clone())
+        };
+        let decision_id = match existing {
+            Some(decision_id) => {
+                if let Err(error) = self.hub_state.update_decision_prompt(&decision_id, question) {
+                    warn!(run_id = %run_id, decision_id = %decision_id, %error, "decision re-presentation update failed");
+                }
+                decision_id
+            }
+            None => match self.hub_state.open_decision(run_id, Some(step_id), DecisionKind::Request, question) {
+                Ok(decision_id) => decision_id,
+                Err(error) => {
+                    warn!(run_id = %run_id, step_id = %step_id, %error, "request decision insert failed");
+                    return;
+                }
+            },
+        };
+        if let Err(error) = self.hub_state.add_exchange(&decision_id, ExchangeAuthor::Agent, question) {
+            warn!(run_id = %run_id, decision_id = %decision_id, %error, "request exchange append failed");
+        }
+        if let Some(run) = inner.runs.get_mut(run_id) {
+            match run.decisions.get_mut(&decision_id) {
+                Some(tracked) => tracked.seen_turns += 1,
+                None => {
+                    run.decisions.insert(
+                        decision_id.clone(),
+                        OpenDecision {
+                            kind: DecisionKind::Request,
+                            step_id: Some(step_id.to_owned()),
+                            seen_turns: 1,
+                        },
+                    );
+                }
+            }
+        }
+        info!(run_id = %run_id, step_id = %step_id, decision_id = %decision_id, "agent request parked the step for a human answer");
+    }
+
+    fn poll_decisions(&self, inner: &mut EngineInner) {
+        let tracked: Vec<(String, String)> = {
+            let mut tracked = Vec::new();
+            for (run_id, run) in &inner.runs {
+                if run.state.is_terminal() {
+                    continue;
+                }
+                for decision_id in run.decisions.keys() {
+                    tracked.push((run_id.clone(), decision_id.clone()));
+                }
+            }
+            tracked
+        };
+        let mut snapshot: Vec<(String, String, HitlDecision, Vec<HitlExchange>)> = Vec::new();
+        for (run_id, decision_id) in &tracked {
+            let fetched = self.hub_state.decision(decision_id);
+            match fetched {
+                Ok(Some(decision)) => match self.hub_state.exchanges(decision_id) {
+                    Ok(exchanges) => snapshot.push((run_id.clone(), decision_id.clone(), decision, exchanges)),
+                    Err(error) => warn!(decision_id = %decision_id, %error, "decision poll failed"),
+                },
+                Ok(None) => {
+                    if let Some(run) = inner.runs.get_mut(run_id) {
+                        run.decisions.remove(decision_id);
+                    }
+                }
+                Err(error) => warn!(decision_id = %decision_id, %error, "decision poll failed"),
+            }
+        }
+        let mut resolved_runs: BTreeSet<String> = BTreeSet::new();
+        for (run_id, decision_id, decision, exchanges) in &snapshot {
+            match decision.state {
+                DecisionState::Resolved => {
+                    self.apply_resolution(inner, run_id, decision);
+                    if let Err(error) = self.hub_state.mark_applied(decision_id) {
+                        warn!(decision_id = %decision_id, %error, "mark decision applied failed");
+                    }
+                    if let Some(run) = inner.runs.get_mut(run_id) {
+                        run.decisions.remove(decision_id);
+                    }
+                    resolved_runs.insert(run_id.clone());
+                }
+                DecisionState::Open => self.poll_open_decision(inner, run_id, decision_id, decision, exchanges),
+                DecisionState::Applied => {
+                    if let Some(run) = inner.runs.get_mut(run_id) {
+                        run.decisions.remove(decision_id);
+                    }
+                }
+            }
+        }
+        let superseded: Vec<(String, String)> = {
+            let mut superseded = Vec::new();
+            for (run_id, run) in &inner.runs {
+                if run.state.is_terminal() {
+                    continue;
+                }
+                for (decision_id, tracked) in &run.decisions {
+                    let Some(step_id) = &tracked.step_id else { continue };
+                    if run.steps.get(step_id).is_some_and(|step| step.record.state.is_terminal()) {
+                        superseded.push((run_id.clone(), decision_id.clone()));
+                    }
+                }
+            }
+            superseded
+        };
+        for (run_id, decision_id) in superseded {
+            if let Err(error) = self.hub_state.close_decision(&decision_id, Resolution::Superseded) {
+                warn!(decision_id = %decision_id, %error, "supersede close failed");
+            }
+            if let Some(run) = inner.runs.get_mut(&run_id) {
+                run.decisions.remove(&decision_id);
+            }
+            info!(run_id = %run_id, decision_id = %decision_id, "decision superseded: its step reached a terminal state");
+        }
+        for run_id in resolved_runs {
+            self.after_decision_resolved(inner, &run_id);
+        }
+    }
+
+    fn poll_open_decision(&self, inner: &mut EngineInner, run_id: &str, decision_id: &str, decision: &HitlDecision, exchanges: &[HitlExchange]) {
+        let seen = {
+            let Some(run) = inner.runs.get(run_id) else { return };
+            run.decisions.get(decision_id).map_or(0, |tracked| tracked.seen_turns)
+        };
+        let operator_turn = exchanges.len() > seen && exchanges.last().is_some_and(|turn| turn.author == ExchangeAuthor::Operator);
+        if operator_turn
+            && decision.kind == DecisionKind::Request
+            && let Some(step_id) = &decision.step_id
+        {
+            let parked = {
+                let Some(run) = inner.runs.get(run_id) else { return };
+                run.steps.get(step_id).is_some_and(|step| step.record.state == StepState::AwaitingDecision)
+            };
+            if parked {
+                info!(run_id = %run_id, decision_id = %decision_id, step_id = %step_id, "decision reframed; re-presented to the requesting agent");
+                self.resume_parked_step(inner, run_id, step_id, format_thread(exchanges));
+            }
+        }
+        if let Some(run) = inner.runs.get_mut(run_id)
+            && let Some(tracked) = run.decisions.get_mut(decision_id)
+        {
+            tracked.seen_turns = exchanges.len();
+        }
+    }
+
+    fn apply_resolution(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {
+        match (decision.kind, decision.resolution) {
+            (DecisionKind::Recovery, Some(Resolution::Cancel)) => self.cancel_run(inner, run_id),
+            (DecisionKind::Recovery, Some(Resolution::Rerun)) => self.rerun_run(inner, run_id, decision.model.as_deref()),
+            (DecisionKind::Recovery, Some(Resolution::ForceProceed)) => self.force_proceed(inner, run_id),
+            (DecisionKind::Recovery, Some(Resolution::Edit)) => self.edit_run(inner, run_id, decision),
+            (DecisionKind::Gate, Some(Resolution::Approve)) => self.approve_gate(inner, run_id, decision),
+            (DecisionKind::Gate, Some(Resolution::Reject)) => self.reject_gate(inner, run_id, decision),
+            (DecisionKind::Request, Some(Resolution::Answer)) => self.answer_request(inner, run_id, decision),
+            _ => {}
+        }
+    }
+
+    fn cancel_run(&self, inner: &mut EngineInner, run_id: &str) {
+        {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            run.state = RunState::Cancelled;
+            let _ = self.hub_state.update_run_state(run_id, run.state);
+            let live: Vec<String> = run
+                .steps
+                .iter()
+                .filter(|(_, step)| !step.record.state.is_terminal())
+                .map(|(step_id, _)| step_id.clone())
+                .collect();
+            for step_id in live {
+                if let Some(step) = run.steps.get_mut(&step_id) {
+                    step.record.state = StepState::Cancelled;
+                    step.in_flight = false;
+                    step.awaiting_refire = false;
+                    step.pending_refire = None;
+                    step.retry_at = None;
+                    step.orphan_deadline = None;
+                    let _ = self.hub_state.upsert_step(run_id, &step.record);
+                }
+            }
+            let open: Vec<String> = run.decisions.keys().cloned().collect();
+            for decision_id in open {
+                if let Err(error) = self.hub_state.close_decision(&decision_id, Resolution::Superseded) {
+                    warn!(decision_id = %decision_id, %error, "cancel decision close failed");
+                }
+            }
+            run.decisions.clear();
+        }
+        for assignments in inner.in_flight_by_node.values_mut() {
+            assignments.retain(|(rid, _)| rid != run_id);
+        }
+        info!(run_id = %run_id, "run cancelled by its recovery decision");
+    }
+
+    fn rerun_run(&self, inner: &mut EngineInner, run_id: &str, model: Option<&str>) {
+        let (reset, failed): (Vec<String>, Vec<String>) = {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            let ids: Vec<String> = run
+                .steps
+                .iter()
+                .filter(|(_, step)| {
+                    step.record.origin == StepOrigin::Authored && matches!(step.record.state, StepState::Failed | StepState::Skipped | StepState::Inactive)
+                })
+                .map(|(step_id, _)| step_id.clone())
+                .collect();
+            let failed: Vec<String> = ids
+                .iter()
+                .filter(|step_id| run.steps.get(*step_id).is_some_and(|step| step.record.state == StepState::Failed))
+                .cloned()
+                .collect();
+            for step_id in &ids {
+                if let Some(step) = run.steps.get_mut(step_id) {
+                    step.record.state = StepState::Queued;
+                    step.record.attempts = 0;
+                    step.record.port = None;
+                    step.record.output = None;
+                    step.record.injected = None;
+                    step.record.node_id = None;
+                    step.awaiting_refire = false;
+                    step.pending_refire = None;
+                    step.retry_at = None;
+                    step.orphan_deadline = None;
+                    let _ = self.hub_state.upsert_step(run_id, &step.record);
+                }
+            }
+            (ids, failed)
+        };
+        {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            run.budgets = initial_budgets(&run.workflow).into_iter().collect();
+            let budget_rows: Vec<(usize, u32)> = run.budgets.iter().map(|(index, remaining)| (*index, *remaining)).collect();
+            let _ = self.hub_state.save_budgets(run_id, &budget_rows);
+            run.retry_overrides.clear();
+            if let Some(model) = model {
+                for step_id in &failed {
+                    run.retry_overrides.insert(step_id.clone(), model.to_owned());
+                }
+            }
+            run.state = RunState::Running;
+            let _ = self.hub_state.update_run_state(run_id, run.state);
+        }
+        info!(run_id = %run_id, steps = reset.len(), "run re-running after its recovery decision");
+    }
+
+    fn force_proceed(&self, inner: &mut EngineInner, run_id: &str) {
+        let forced: Vec<String> = {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            let ids: Vec<String> = run
+                .steps
+                .iter()
+                .filter(|(_, step)| step.record.state == StepState::Skipped)
+                .map(|(step_id, _)| step_id.clone())
+                .collect();
+            for step_id in &ids {
+                if let Some(step) = run.steps.get_mut(step_id) {
+                    step.record.state = StepState::Queued;
+                    step.record.attempts = 0;
+                    step.record.port = None;
+                    step.record.output = None;
+                    step.record.node_id = None;
+                    step.retry_at = None;
+                    step.orphan_deadline = None;
+                    let _ = self.hub_state.upsert_step(run_id, &step.record);
+                }
+            }
+            ids
+        };
+        {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            run.state = RunState::Running;
+            let _ = self.hub_state.update_run_state(run_id, run.state);
+        }
+        info!(run_id = %run_id, steps = forced.len(), "run force-proceeding skipped steps with missing input");
+    }
+
+    fn edit_run(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {
+        let Some(definition) = decision.edit_definition.as_deref() else { return };
+        let workflow: Workflow = match serde_json::from_str(definition) {
+            Ok(workflow) => workflow,
+            Err(error) => {
+                warn!(run_id = %run_id, %error, "edited definition unparseable; run stays paused");
+                return;
+            }
+        };
+        let classified = match workflow.validate() {
+            Ok(classified) => classified,
+            Err(error) => {
+                warn!(run_id = %run_id, %error, "edited definition invalid; run stays paused");
+                return;
+            }
+        };
+        {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            let new_ids: BTreeSet<String> = classified.steps.iter().map(|step| step.id.clone()).collect();
+            let stale: Vec<String> = run
+                .steps
+                .iter()
+                .filter(|(step_id, step)| match &step.record.pool_id {
+                    Some(pool_id) => !new_ids.contains(pool_id.as_str()),
+                    None => !new_ids.contains(step_id.as_str()),
+                })
+                .map(|(step_id, _)| step_id.clone())
+                .collect();
+            for step_id in stale {
+                run.steps.remove(&step_id);
+                if let Err(error) = self.hub_state.delete_step(run_id, &step_id) {
+                    warn!(run_id = %run_id, step_id = %step_id, %error, "step row delete failed");
+                }
+            }
+            for def in &classified.steps {
+                let completed = run.steps.get(&def.id).is_some_and(|step| step.record.state == StepState::Completed);
+                if completed {
+                    continue;
+                }
+                if let Some(step) = run.steps.get_mut(&def.id) {
+                    step.record.state = StepState::Queued;
+                    step.record.attempts = 0;
+                    step.record.port = None;
+                    step.record.output = None;
+                    step.record.injected = None;
+                    step.record.node_id = None;
+                    step.in_flight = false;
+                    step.awaiting_refire = false;
+                    step.pending_refire = None;
+                    step.retry_at = None;
+                    step.orphan_deadline = None;
+                    let _ = self.hub_state.upsert_step(run_id, &step.record);
+                } else {
+                    let record = StepRecord::new(&def.id, StepOrigin::Authored);
+                    run.steps.insert(def.id.clone(), StepRuntime::from_record(record.clone()));
+                    if let Err(error) = self.hub_state.insert_step(run_id, &record) {
+                        warn!(run_id = %run_id, step_id = %def.id, %error, "step row insert failed");
+                    }
+                }
+            }
+            let open: Vec<String> = run.decisions.keys().cloned().collect();
+            for decision_id in open {
+                if let Err(error) = self.hub_state.close_decision(&decision_id, Resolution::Superseded) {
+                    warn!(decision_id = %decision_id, %error, "edit decision close failed");
+                }
+            }
+            run.decisions.clear();
+            run.workflow = classified;
+            run.budgets = initial_budgets(&run.workflow).into_iter().collect();
+            let budget_rows: Vec<(usize, u32)> = run.budgets.iter().map(|(index, remaining)| (*index, *remaining)).collect();
+            let _ = self.hub_state.save_budgets(run_id, &budget_rows);
+            run.retry_overrides.clear();
+            run.state = RunState::Running;
+            let _ = self.hub_state.update_run_state(run_id, run.state);
+        }
+        for assignments in inner.in_flight_by_node.values_mut() {
+            assignments.retain(|(rid, _)| rid != run_id);
+        }
+        info!(run_id = %run_id, "run definition edited; resuming on the edited definition");
+    }
+
+    fn approve_gate(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {
+        let Some(step_id) = decision.step_id.as_deref() else { return };
+        {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            let Some(step) = run.steps.get_mut(step_id) else { return };
+            step.record.state = StepState::Completed;
+            step.record.output.clone_from(&decision.note);
+            step.record.node_id = None;
+            step.retry_at = None;
+            step.orphan_deadline = None;
+            let _ = self.hub_state.upsert_step(run_id, &step.record);
+        }
+        info!(run_id = %run_id, step_id = %step_id, "hitl gate approved");
+        self.evaluate_outgoing(inner, run_id, step_id);
+    }
+
+    fn reject_gate(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {
+        let Some(step_id) = decision.step_id.as_deref() else { return };
+        info!(run_id = %run_id, step_id = %step_id, "hitl gate rejected");
+        self.crystallize(inner, run_id, step_id, None);
+    }
+
+    fn answer_request(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {
+        let Some(step_id) = decision.step_id.as_deref() else { return };
+        let exchanges = match self.hub_state.exchanges(&decision.decision_id) {
+            Ok(exchanges) => exchanges,
+            Err(error) => {
+                warn!(decision_id = %decision.decision_id, %error, "exchange read failed; resuming without thread context");
+                Vec::new()
+            }
+        };
+        info!(run_id = %run_id, step_id = %step_id, decision_id = %decision.decision_id, "request answered; re-presenting the step with the exchange");
+        self.resume_parked_step(inner, run_id, step_id, format_thread(&exchanges));
+    }
+
+    fn resume_parked_step(&self, inner: &mut EngineInner, run_id: &str, step_id: &str, context: String) {
+        let ready = {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            let Some(step) = run.steps.get_mut(step_id) else { return };
+            if step.record.state == StepState::AwaitingDecision {
+                step.record.state = StepState::Queued;
+                step.record.attempts = 0;
+                step.record.injected = Some(context);
+                step.retry_at = None;
+                step.orphan_deadline = None;
+                step.awaiting_refire = false;
+                let _ = self.hub_state.upsert_step(run_id, &step.record);
+                true
+            } else {
+                false
+            }
+        };
+        if ready {
+            self.run_step(inner, run_id, step_id);
+        }
+    }
+
+    fn after_decision_resolved(&self, inner: &mut EngineInner, run_id: &str) {
+        let has_open = {
+            let Some(run) = inner.runs.get(run_id) else { return };
+            !run.decisions.is_empty()
+        };
+        if has_open {
+            return;
+        }
+        let resumed = {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            if run.state == RunState::AwaitingDecision {
+                run.state = RunState::Running;
+                let _ = self.hub_state.update_run_state(run_id, run.state);
+                true
+            } else {
+                false
+            }
+        };
+        if resumed {
+            self.settle_check(inner, run_id);
+        }
     }
 }
 
@@ -1163,5 +1884,15 @@ fn load_runtime(loaded: &LoadedRun) -> Result<RunRuntime> {
         state: loaded.record.state,
         steps,
         budgets,
+        decisions: HashMap::new(),
+        retry_overrides: HashMap::new(),
     })
+}
+
+fn format_thread(exchanges: &[HitlExchange]) -> String {
+    exchanges
+        .iter()
+        .map(|turn| format!("{}: {}", turn.author.as_str(), turn.text))
+        .collect::<Vec<_>>()
+        .join("\n")
 }

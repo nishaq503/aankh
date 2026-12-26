@@ -140,6 +140,7 @@ fn ok(dispatch: &StepDispatch, output: &str) -> StepResult {
         output: Some(output.to_owned()),
         port: None,
         error: None,
+        request: None,
         outbox_id: 0,
     }
 }
@@ -152,6 +153,7 @@ fn port(dispatch: &StepDispatch, port: &str, output: &str) -> StepResult {
         output: Some(output.to_owned()),
         port: Some(port.to_owned()),
         error: None,
+        request: None,
         outbox_id: 0,
     }
 }
@@ -164,6 +166,7 @@ fn crash(dispatch: &StepDispatch, error: &str) -> StepResult {
         output: None,
         port: None,
         error: Some(error.to_owned()),
+        request: None,
         outbox_id: 0,
     }
 }

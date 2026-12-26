@@ -130,6 +130,7 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                         output: execution.output,
                         port: execution.port,
                         error: execution.error,
+                        request: execution.request,
                         outbox_id: 0,
                     };
                     match serde_json::to_string(&result) {

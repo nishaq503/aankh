@@ -12,6 +12,9 @@ use anyhow::ensure;
 use aankh_core::hub_state::HubState;
 use aankh_core::hub_state::db_path;
 use aankh_core::identity::NodeKey;
+use aankh_core::run::DecisionKind;
+use aankh_core::run::DecisionState;
+use aankh_core::run::Resolution;
 
 const AANKHD_BIN: &str = env!("CARGO_BIN_EXE_aankhd");
 const WAIT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -228,5 +231,45 @@ fn lab_config_cli_round_trip() -> Result<()> {
     rig.lab(&["lab", "remove-tier", "orchestrator"])?;
     let output = rig.lab(&["lab", "show"])?;
     ensure!(!output.contains("orchestrator"), "tier survived removal: {output}");
+    Ok(())
+}
+
+#[test]
+fn hitl_cli_round_trip() -> Result<()> {
+    let rig = HubRig::start("hitl")?;
+    let state = HubState::open(&db_path(&rig.data_dir)).context("open hub state")?;
+    let gate_id = state.open_decision("run-x", Some("step-x"), DecisionKind::Gate, "approve?")?;
+    let request_id = state.open_decision("run-y", None, DecisionKind::Request, "which model?")?;
+    let listed = rig.lab(&["hitl", "list"])?;
+    ensure!(listed.contains(&gate_id) && listed.contains(&request_id), "list missing decisions: {listed}");
+    ensure!(listed.contains("gate") && listed.contains("request"), "list missing kinds: {listed}");
+    let filtered = rig.lab(&["hitl", "list", "--run", "run-x"])?;
+    ensure!(filtered.contains(&gate_id) && !filtered.contains(&request_id), "run filter leaked: {filtered}");
+    let shown = rig.lab(&["hitl", "show", &gate_id])?;
+    ensure!(shown.contains("approve?"), "show missing prompt: {shown}");
+    let reframed = rig.lab(&["hitl", "reframe", &request_id, "--note", "think again"])?;
+    ensure!(reframed.contains("note recorded"), "reframe failed: {reframed}");
+    let shown = rig.lab(&["hitl", "show", &request_id])?;
+    ensure!(shown.contains("operator") && shown.contains("think again"), "show missing exchange: {shown}");
+    let resolved = rig.lab(&["hitl", "resolve", &gate_id, "--choice", "approve", "--note", "ship it"])?;
+    ensure!(resolved.contains("resolved"), "resolve failed: {resolved}");
+    let decision = state.decision(&gate_id)?.context("decision vanished")?;
+    ensure!(
+        decision.state == DecisionState::Resolved && decision.resolution == Some(Resolution::Approve),
+        "decision ended {:?}",
+        decision.state
+    );
+    ensure!(state.exchanges(&gate_id)?.len() == 1, "resolve note was not recorded");
+    let data_dir = rig.data_dir.to_str().context("data dir is not valid UTF-8")?;
+    let status = Command::new(AANKHD_BIN)
+        .args(["hitl", "resolve", &request_id, "--choice", "approve", "--data-dir", data_dir])
+        .status()
+        .context("run mismatched resolve")?;
+    ensure!(!status.success(), "approve must not resolve a request decision");
+    let status = Command::new(AANKHD_BIN)
+        .args(["hitl", "resolve", &gate_id, "--choice", "approve", "--data-dir", data_dir])
+        .status()
+        .context("run double resolve")?;
+    ensure!(!status.success(), "resolving a closed decision must fail");
     Ok(())
 }

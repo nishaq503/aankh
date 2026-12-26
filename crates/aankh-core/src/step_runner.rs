@@ -63,5 +63,13 @@ fn classify_output(output: String) -> StepExecution {
             return StepExecution::fail_port(port, remainder);
         }
     }
+    if let Some(last) = lines.last()
+        && let Some(request) = last.strip_prefix("request:")
+    {
+        let request = request.trim();
+        if !request.is_empty() {
+            return StepExecution::request(request);
+        }
+    }
     StepExecution::success(output)
 }
