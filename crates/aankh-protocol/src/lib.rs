@@ -93,6 +93,9 @@ pub enum Message {
     CockpitSnapshot(CockpitSnapshot),
     CockpitTelemetry(CockpitTelemetry),
     CockpitNodeStatus(CockpitNodeStatus),
+    WorkflowSubmit(WorkflowSubmit),
+    WorkflowStored(WorkflowStored),
+    WorkflowRejected(WorkflowRejected),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,6 +160,23 @@ pub struct Revoke {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refused {
     pub code: RefusalCode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowSubmit {
+    pub name: String,
+    pub definition: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowStored {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowRejected {
+    pub name: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -527,6 +547,33 @@ mod tests {
         let json = serde_json::to_string(&RefusalCode::VersionMismatch);
         assert_eq!(json.ok().as_deref(), Some("\"version_mismatch\""));
         assert_eq!(RefusalCode::ProtocolViolation.to_string(), "protocol violation");
+    }
+
+    #[test]
+    fn workflow_messages_round_trip_as_snake_case() {
+        let submitted = Message::WorkflowSubmit(WorkflowSubmit {
+            name: "m6-demo".to_owned(),
+            definition: "{\"step\":[],\"edge\":[]}".to_owned(),
+        });
+        let json = serde_json::to_string(&submitted);
+        assert!(json.is_ok(), "{json:?}");
+        let text = json.unwrap_or_default();
+        assert!(text.contains("\"workflow_submit\""), "{text}");
+        let parsed: Result<Message, _> = serde_json::from_str(&text);
+        assert_eq!(parsed.ok().as_ref(), Some(&submitted));
+        let replies = [
+            Message::WorkflowStored(WorkflowStored { name: "m6-demo".to_owned() }),
+            Message::WorkflowRejected(WorkflowRejected {
+                name: "m6-demo".to_owned(),
+                reason: "step a prompt is empty".to_owned(),
+            }),
+        ];
+        for reply in replies {
+            let json = serde_json::to_string(&reply);
+            assert!(json.is_ok(), "{json:?}");
+            let parsed: Result<Message, _> = serde_json::from_str(&json.unwrap_or_default());
+            assert_eq!(parsed.ok().as_ref(), Some(&reply));
+        }
     }
 
     #[test]

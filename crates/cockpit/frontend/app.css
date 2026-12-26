@@ -9,8 +9,8 @@ body {
 }
 body {
   font-family: var(--font-sans, system-ui, sans-serif);
-  background: var(--bg, #0b0f0e);
-  color: var(--fg, #e6edeb);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
   display: flex;
   flex-direction: column;
 }
@@ -22,16 +22,42 @@ body {
   align-items: center;
   gap: 12px;
   padding: 10px 16px;
-  border-bottom: 1px solid var(--border, #1e2a27);
-  background: var(--bg-raised, #101614);
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
 }
 .brand {
   font-weight: 700;
   letter-spacing: 0.02em;
 }
 .brand-sub {
-  color: var(--fg-muted, #7d8f8a);
+  color: var(--text-muted);
   font-weight: 400;
+}
+.tabs {
+  display: flex;
+  gap: 4px;
+}
+.tab {
+  padding: 6px 12px;
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+}
+.tab:hover {
+  color: var(--text-primary);
+}
+.tab-active {
+  color: var(--text-primary);
+  border-bottom-color: var(--accent-primary);
+}
+.tab:focus-visible,
+.btn:focus-visible {
+  outline: 2px solid var(--accent-primary);
+  outline-offset: 1px;
 }
 .topbar-spacer,
 .statusbar-spacer {
@@ -45,9 +71,9 @@ body {
 .hub-input {
   width: 260px;
   padding: 6px 10px;
-  background: var(--bg, #0b0f0e);
-  color: var(--fg, #e6edeb);
-  border: 1px solid var(--border, #1e2a27);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
   border-radius: 6px;
   font-family: var(--font-mono, monospace);
   font-size: 12px;
@@ -55,38 +81,38 @@ body {
 .btn {
   padding: 6px 14px;
   border-radius: 6px;
-  border: 1px solid var(--border, #1e2a27);
-  background: var(--bg-raised, #101614);
-  color: var(--fg, #e6edeb);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
   cursor: pointer;
   font-size: 13px;
 }
 .btn-primary {
-  background: var(--accent, #10b981);
-  border-color: var(--accent, #10b981);
-  color: #04110c;
+  background: var(--accent-primary);
+  border-color: var(--accent-primary);
+  color: var(--accent-primary-contrast);
   font-weight: 600;
 }
 .chip {
   padding: 4px 10px;
   border-radius: 999px;
   font-size: 12px;
-  border: 1px solid var(--border, #1e2a27);
+  border: 1px solid var(--border-subtle);
 }
 .chip-muted {
-  color: var(--fg-muted, #7d8f8a);
+  color: var(--text-muted);
 }
 .chip-ok {
-  color: var(--accent, #10b981);
-  border-color: var(--accent, #10b981);
+  color: var(--accent-primary);
+  border-color: var(--accent-primary);
 }
 .chip-warn {
-  color: var(--warn, #f59e0b);
-  border-color: var(--warn, #f59e0b);
+  color: var(--status-busy);
+  border-color: var(--status-busy);
 }
 .chip-bad {
-  color: var(--bad, #ef4444);
-  border-color: var(--bad, #ef4444);
+  color: var(--status-error);
+  border-color: var(--status-error);
 }
 #main {
   flex: 1;
@@ -97,10 +123,10 @@ body {
   max-width: 640px;
   margin: 80px auto;
   text-align: center;
-  color: var(--fg-muted, #7d8f8a);
+  color: var(--text-muted);
 }
 .empty h1 {
-  color: var(--fg, #e6edeb);
+  color: var(--text-primary);
   margin-bottom: 12px;
   font-size: 20px;
 }
@@ -118,9 +144,9 @@ body {
   gap: 16px;
 }
 .card {
-  border: 1px solid var(--border, #1e2a27);
+  border: 1px solid var(--border-subtle);
   border-radius: 10px;
-  background: var(--bg-raised, #101614);
+  background: var(--bg-surface);
   padding: 14px 16px;
 }
 .card-head {
@@ -133,22 +159,22 @@ body {
   width: 9px;
   height: 9px;
   border-radius: 50%;
-  background: var(--bad, #ef4444);
+  background: var(--status-error);
   flex: none;
 }
 .dot.on {
-  background: var(--accent, #10b981);
+  background: var(--accent-primary);
 }
 .card-title {
   font-weight: 600;
 }
 .card-tags {
-  color: var(--fg-muted, #7d8f8a);
+  color: var(--text-muted);
   font-size: 12px;
 }
 .card-id {
   margin-left: auto;
-  color: var(--fg-muted, #7d8f8a);
+  color: var(--text-muted);
   font-family: var(--font-mono, monospace);
   font-size: 11px;
 }
@@ -162,7 +188,7 @@ body {
   margin-bottom: 3px;
 }
 .gauge-label {
-  color: var(--fg-muted, #7d8f8a);
+  color: var(--text-muted);
 }
 .gauge-value {
   font-family: var(--font-mono, monospace);
@@ -171,22 +197,22 @@ body {
   position: relative;
   height: 8px;
   border-radius: 4px;
-  background: var(--bg, #0b0f0e);
+  background: var(--bg-canvas);
   overflow: hidden;
 }
 .bar-fill {
   position: absolute;
   inset: 0 auto 0 0;
   width: 0%;
-  background: var(--accent, #10b981);
+  background: var(--accent-primary);
   border-radius: 4px;
   transition: width 0.4s ease;
 }
 .bar-fill.hot {
-  background: var(--warn, #f59e0b);
+  background: var(--status-busy);
 }
 .bar-fill.crit {
-  background: var(--bad, #ef4444);
+  background: var(--status-error);
 }
 .bar-hwm {
   position: absolute;
@@ -213,16 +239,16 @@ body {
   align-items: center;
   font-size: 12px;
   margin-top: 6px;
-  color: var(--fg-muted, #7d8f8a);
+  color: var(--text-muted);
   font-family: var(--font-mono, monospace);
 }
 .gpu-name {
-  color: var(--fg, #e6edeb);
+  color: var(--text-primary);
   font-weight: 600;
 }
 .engines {
   margin-top: 10px;
-  border-top: 1px solid var(--border, #1e2a27);
+  border-top: 1px solid var(--border-subtle);
 }
 .engine-row {
   display: grid;
@@ -231,7 +257,7 @@ body {
   align-items: center;
   padding: 8px 0;
   font-size: 12px;
-  border-bottom: 1px solid var(--border, #1e2a27);
+  border-bottom: 1px solid var(--border-subtle);
 }
 .engine-row:last-child {
   border-bottom: none;
@@ -245,22 +271,22 @@ body {
   font-size: 11px;
 }
 .st-up {
-  color: var(--accent, #10b981);
-  background: color-mix(in srgb, var(--accent, #10b981) 15%, transparent);
+  color: var(--accent-primary);
+  background: color-mix(in srgb, var(--accent-primary) 15%, transparent);
 }
 .st-down {
-  color: var(--bad, #ef4444);
-  background: color-mix(in srgb, var(--bad, #ef4444) 15%, transparent);
+  color: var(--status-error);
+  background: color-mix(in srgb, var(--status-error) 15%, transparent);
 }
 .st-loading {
-  color: var(--warn, #f59e0b);
-  background: color-mix(in srgb, var(--warn, #f59e0b) 15%, transparent);
+  color: var(--status-busy);
+  background: color-mix(in srgb, var(--status-busy) 15%, transparent);
 }
 .engine-metrics {
   display: flex;
   gap: 10px;
   font-family: var(--font-mono, monospace);
-  color: var(--fg-muted, #7d8f8a);
+  color: var(--text-muted);
 }
 .statusbar {
   display: flex;
@@ -268,9 +294,9 @@ body {
   gap: 12px;
   padding: 6px 16px;
   font-size: 12px;
-  border-top: 1px solid var(--border, #1e2a27);
-  background: var(--bg-raised, #101614);
-  color: var(--fg-muted, #7d8f8a);
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
 }
 .statusbar-note {
   font-family: var(--font-mono, monospace);

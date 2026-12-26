@@ -6,10 +6,17 @@
     <title>aankh — cockpit</title>
     <link rel="stylesheet" href="tokens.css" />
     <link rel="stylesheet" href="app.css" />
+    <link rel="stylesheet" href="editor.css" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand">aankh <span class="brand-sub">cockpit</span></div>
+      <nav class="tabs" aria-label="views">
+        <button id="tab-nodes" class="tab tab-active" type="button">
+          Nodes
+        </button>
+        <button id="tab-workflows" class="tab" type="button">Workflows</button>
+      </nav>
       <div class="topbar-spacer"></div>
       <div class="chip-group">
         <input
@@ -37,6 +44,72 @@
         </p>
       </section>
       <section id="nodes" class="nodes hidden"></section>
+      <section id="workflows" class="workflows hidden">
+        <div class="editor-bar">
+          <input
+            id="wf-name"
+            class="hub-input wf-name"
+            type="text"
+            value="untitled"
+            spellcheck="false"
+            aria-label="workflow name"
+          />
+          <button id="wf-new" class="btn" type="button">New</button>
+          <button id="wf-demo" class="btn" type="button">Load M6 demo</button>
+          <span class="editor-bar-gap"></span>
+          <select
+            id="wf-add-kind"
+            class="hub-input wf-select"
+            aria-label="new step kind"
+          >
+            <option value="inference">Inference</option>
+            <option value="pool">Pool</option>
+            <option value="hitl">Gate</option>
+          </select>
+          <button id="wf-add" class="btn" type="button">Add step</button>
+          <button id="wf-layout" class="btn" type="button">Auto layout</button>
+          <span class="editor-bar-gap"></span>
+          <button id="wf-wire" class="btn" type="button" aria-pressed="false">
+            Wire
+          </button>
+          <button
+            id="wf-zoom-out"
+            class="btn"
+            type="button"
+            aria-label="zoom out"
+          >
+            &minus;
+          </button>
+          <span id="wf-zoom" class="chip chip-muted">100%</span>
+          <button
+            id="wf-zoom-in"
+            class="btn"
+            type="button"
+            aria-label="zoom in"
+          >
+            +
+          </button>
+          <button id="wf-save" class="btn btn-primary" type="button">
+            Save to hub
+          </button>
+        </div>
+        <div id="wf-hint" class="wf-hint">
+          drag boxes · wheel zooms toward the cursor · click an edge to tune it
+        </div>
+        <ul id="wf-errors" class="wf-errors hidden"></ul>
+        <div class="editor-body">
+          <div id="wf-canvas" class="wf-canvas">
+            <div id="wf-world" class="wf-world">
+              <svg id="wf-edges" class="wf-edges" aria-hidden="true"></svg>
+            </div>
+          </div>
+          <aside
+            id="wf-inspector"
+            class="wf-inspector"
+            aria-label="step inspector"
+          ></aside>
+        </div>
+      </section>
     </main>
     <footer id="statusbar" class="statusbar">
       <span id="status-text">idle</span>
@@ -47,5 +120,6 @@
       >
     </footer>
     <script src="app.js"></script>
+    <script src="editor.js"></script>
   </body>
 </html>

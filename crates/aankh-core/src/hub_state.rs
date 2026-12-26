@@ -117,6 +117,12 @@ CREATE TABLE IF NOT EXISTS hitl_exchanges (
     created_ms INTEGER NOT NULL,
     PRIMARY KEY (decision_id, seq)
 );
+CREATE TABLE IF NOT EXISTS workflow_defs (
+    name TEXT PRIMARY KEY,
+    definition TEXT NOT NULL,
+    created_ms INTEGER NOT NULL,
+    updated_ms INTEGER NOT NULL
+);
 ";
 
 const DECISION_COLS: &str =
@@ -168,9 +174,12 @@ pub struct HubSnapshot {
     pub high_water: Vec<HighWaterMark>,
     pub rollups: Vec<RollupSnapshotRow>,
     pub telemetry_durable: Vec<(String, u64)>,
+    #[serde(default)]
+    pub workflow_defs: Vec<WorkflowDefRecord>,
 }
 
 pub type RollupSnapshotRow = (String, String, String, u64, f64, f64, u64);
+pub type WorkflowDefRecord = (String, String, u64, u64);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotMapping {
@@ -756,6 +765,45 @@ impl HubState {
         Ok(())
     }
 
+    pub fn save_workflow_def(&self, name: &str, definition: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        let now = i64::try_from(now_ms()).context("now out of i64 range")?;
+        conn.execute(
+            "INSERT INTO workflow_defs (name, definition, created_ms, updated_ms) VALUES (?1, ?2, ?3, ?3)
+             ON CONFLICT(name) DO UPDATE SET definition = ?2, updated_ms = ?3",
+            params![name, definition, now],
+        )
+        .with_context(|| format!("save workflow definition {name}"))?;
+        Ok(())
+    }
+
+    pub fn load_workflow_def(&self, name: &str) -> Result<Option<String>> {
+        let conn = lock(&self.conn);
+        let definition = conn
+            .query_row("SELECT definition FROM workflow_defs WHERE name = ?1", params![name], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()
+            .with_context(|| format!("load workflow definition {name}"))?;
+        Ok(definition)
+    }
+
+    pub fn list_workflow_defs(&self) -> Result<Vec<(String, u64)>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare("SELECT name, updated_ms FROM workflow_defs ORDER BY name")
+            .context("prepare workflow definition scan")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .context("scan workflow definitions")?;
+        let mut listed = Vec::new();
+        for row in rows {
+            let (name, updated_ms) = row.context("read workflow definition row")?;
+            listed.push((name, u64::try_from(updated_ms).context("updated_ms out of u64 range")?));
+        }
+        Ok(listed)
+    }
+
     pub fn snapshot(&self) -> Result<HubSnapshot> {
         let conn = lock(&self.conn);
         Ok(HubSnapshot {
@@ -769,6 +817,7 @@ impl HubState {
             high_water: crate::telemetry::high_water_marks(&conn)?,
             rollups: snapshot_rollups(&conn)?,
             telemetry_durable: snapshot_telemetry_durable(&conn)?,
+            workflow_defs: snapshot_workflow_defs(&conn)?,
         })
     }
 
@@ -788,6 +837,7 @@ impl HubState {
             "high_water",
             "rollups",
             "telemetry_durable",
+            "workflow_defs",
         ] {
             transaction
                 .execute(&format!("DELETE FROM {table}"), [])
@@ -954,6 +1004,19 @@ impl HubState {
                     params![node_id, i64::try_from(*up_to).context("up_to out of i64 range")?],
                 )
                 .with_context(|| format!("restore telemetry watermark for {node_id}"))?;
+        }
+        for (name, definition, created_ms, updated_ms) in &snapshot.workflow_defs {
+            transaction
+                .execute(
+                    "INSERT INTO workflow_defs (name, definition, created_ms, updated_ms) VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        name,
+                        definition,
+                        i64::try_from(*created_ms).context("created_ms out of i64 range")?,
+                        i64::try_from(*updated_ms).context("updated_ms out of i64 range")?,
+                    ],
+                )
+                .with_context(|| format!("restore workflow definition {name}"))?;
         }
         transaction.commit().context("commit snapshot restore")?;
         Ok(())
@@ -1395,4 +1458,26 @@ fn snapshot_telemetry_durable(conn: &Connection) -> Result<Vec<(String, u64)>> {
         watermarks.push((node_id, u64::try_from(up_to).context("up_to out of u64 range")?));
     }
     Ok(watermarks)
+}
+
+fn snapshot_workflow_defs(conn: &Connection) -> Result<Vec<WorkflowDefRecord>> {
+    let mut stmt = conn
+        .prepare("SELECT name, definition, created_ms, updated_ms FROM workflow_defs ORDER BY name")
+        .context("prepare workflow definition snapshot scan")?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?))
+        })
+        .context("scan workflow definitions for snapshot")?;
+    let mut defs = Vec::new();
+    for row in rows {
+        let (name, definition, created_ms, updated_ms) = row.context("read workflow definition row")?;
+        defs.push((
+            name,
+            definition,
+            u64::try_from(created_ms).context("created_ms out of u64 range")?,
+            u64::try_from(updated_ms).context("updated_ms out of u64 range")?,
+        ));
+    }
+    Ok(defs)
 }
