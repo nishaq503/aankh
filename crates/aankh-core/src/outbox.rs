@@ -185,6 +185,10 @@ impl Outbox {
         self.shed_total.load(Ordering::Relaxed)
     }
 
+    pub fn disk_bytes(&self) -> u64 {
+        self.config.disk_bytes
+    }
+
     fn enforce_disk_quota(&self) -> Result<u64> {
         let conn = lock(&self.conn);
         let mut total: i64 = conn
@@ -192,18 +196,22 @@ impl Outbox {
             .context("measure outbox size")?;
         let limit = i64::try_from(self.config.disk_bytes).context("disk quota out of i64 range")?;
         let mut shed = 0u64;
+        let mut shed_weights = 0u64;
         while total > limit {
             let oldest = conn
-                .query_row("SELECT id, LENGTH(payload) FROM outbox ORDER BY id LIMIT 1", [], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+                .query_row("SELECT id, kind, LENGTH(payload) FROM outbox ORDER BY id LIMIT 1", [], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
                 })
                 .optional()?;
-            let Some((id, size)) = oldest else {
+            let Some((id, kind, size)) = oldest else {
                 break;
             };
             conn.execute("DELETE FROM outbox WHERE id = ?1", params![id]).context("delete shed row")?;
             total -= size;
             shed += 1;
+            if kind == KIND_WEIGHTS {
+                shed_weights += 1;
+            }
         }
         if shed > 0 {
             self.shed_total.fetch_add(shed, Ordering::Relaxed);
@@ -211,6 +219,12 @@ impl Outbox {
                 shed,
                 disk_bytes = self.config.disk_bytes,
                 "shed-telemetry gap: outbox disk quota exceeded; oldest entries dropped"
+            );
+        }
+        if shed_weights > 0 {
+            error!(
+                shed_weights,
+                "weight upload shed: outbox disk quota exceeded; the storage cache misses these weights until the next registry pull"
             );
         }
         Ok(shed)
