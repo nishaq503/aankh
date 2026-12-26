@@ -254,6 +254,46 @@ impl Resolution {
     }
 }
 
+pub fn choice_allowed(kind: DecisionKind, resolution: Resolution) -> bool {
+    matches!(
+        (kind, resolution),
+        (
+            DecisionKind::Recovery,
+            Resolution::Cancel | Resolution::Rerun | Resolution::ForceProceed | Resolution::Edit
+        ) | (DecisionKind::Gate, Resolution::Approve | Resolution::Reject)
+            | (DecisionKind::Request, Resolution::Answer)
+    )
+}
+
+pub fn validate_resolution(
+    kind: DecisionKind,
+    resolution: Resolution,
+    note: Option<&str>,
+    model: Option<&str>,
+    role: Option<&str>,
+    edit_definition: Option<&str>,
+) -> Result<(), String> {
+    if !choice_allowed(kind, resolution) {
+        return Err(format!("a {} decision does not accept choice {}", kind.as_str(), resolution.as_str()));
+    }
+    if model.is_some() && resolution != Resolution::Rerun {
+        return Err("model applies only to re-run".to_owned());
+    }
+    if role.is_some() && resolution != Resolution::Rerun {
+        return Err("role applies only to re-run".to_owned());
+    }
+    if role.is_some() && model.is_some() {
+        return Err("role and model cannot combine".to_owned());
+    }
+    if resolution == Resolution::Edit && edit_definition.is_none() {
+        return Err("edit requires a definition".to_owned());
+    }
+    if resolution == Resolution::Answer && note.is_none_or(|note| note.trim().is_empty()) {
+        return Err("answer requires a note".to_owned());
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HitlDecision {
     pub decision_id: String,

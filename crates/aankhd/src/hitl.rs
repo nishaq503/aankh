@@ -11,11 +11,11 @@ use tracing::info;
 use aankh_core::hub_state::DecisionResolution;
 use aankh_core::hub_state::HubState;
 use aankh_core::hub_state::db_path;
-use aankh_core::run::DecisionKind;
 use aankh_core::run::DecisionState;
 use aankh_core::run::ExchangeAuthor;
 use aankh_core::run::Resolution;
-use aankh_core::workflow::Workflow;
+use aankh_core::run::validate_resolution;
+use aankh_core::workflow::canonicalize;
 
 #[derive(Debug, Args)]
 pub struct HitlOptions {
@@ -139,15 +139,6 @@ fn resolve(opts: &ResolveOptions) -> Result<()> {
         .context(format!("no such decision: {}", opts.decision_id))?;
     ensure!(decision.state == DecisionState::Open, "decision {} is not open", opts.decision_id);
     let resolution = Resolution::parse(&opts.choice).with_context(|| format!("unknown choice {}", opts.choice))?;
-    ensure!(
-        choice_allowed(decision.kind, resolution),
-        "a {} decision does not accept choice {}",
-        decision.kind.as_str(),
-        opts.choice
-    );
-    ensure!(opts.model.is_none() || resolution == Resolution::Rerun, "--model applies only to re-run");
-    ensure!(opts.role.is_none() || resolution == Resolution::Rerun, "--role applies only to re-run");
-    ensure!(opts.role.is_none() || opts.model.is_none(), "--role and --model cannot combine");
     ensure!(resolution != Resolution::Edit || opts.definition.is_some(), "edit requires --definition");
     ensure!(
         resolution != Resolution::Answer || opts.note.as_deref().is_some_and(|note| !note.trim().is_empty()),
@@ -156,12 +147,23 @@ fn resolve(opts: &ResolveOptions) -> Result<()> {
     let edit_definition = match &opts.definition {
         Some(path) => {
             let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-            let workflow: Workflow = serde_json::from_str(&text).with_context(|| format!("parse workflow definition {}", path.display()))?;
-            workflow.validate().context("validate edited workflow definition")?;
-            Some(serde_json::to_string(&workflow).context("serialize edited workflow definition")?)
+            Some(
+                canonicalize(&text)
+                    .map_err(anyhow::Error::msg)
+                    .with_context(|| format!("canonicalize workflow definition {}", path.display()))?,
+            )
         }
         None => None,
     };
+    validate_resolution(
+        decision.kind,
+        resolution,
+        opts.note.as_deref(),
+        opts.model.as_deref(),
+        opts.role.as_deref(),
+        edit_definition.as_deref(),
+    )
+    .map_err(anyhow::Error::msg)?;
     let resolution = DecisionResolution {
         resolution,
         note: opts.note.clone(),
@@ -187,17 +189,6 @@ fn reframe(opts: &ReframeOptions) -> Result<()> {
         .context("append reframe note")?;
     info!(decision_id = %opts.decision_id, "note recorded; the hub engine re-presents the decision on its next tick");
     Ok(())
-}
-
-fn choice_allowed(kind: DecisionKind, resolution: Resolution) -> bool {
-    matches!(
-        (kind, resolution),
-        (
-            DecisionKind::Recovery,
-            Resolution::Cancel | Resolution::Rerun | Resolution::ForceProceed | Resolution::Edit
-        ) | (DecisionKind::Gate, Resolution::Approve | Resolution::Reject)
-            | (DecisionKind::Request, Resolution::Answer)
-    )
 }
 
 fn open(data_dir: &Path) -> Result<HubState> {

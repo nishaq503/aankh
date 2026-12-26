@@ -25,6 +25,17 @@
   --status-error: #dc2626;
   --status-idle: #64748b;
 
+  /* Run and step state palette — dots, strips, edges; label text stays neutral */
+  --run-queued: #64748b;
+  --run-running: #0284c7;
+  --run-awaiting: #d97706;
+  --run-completed: #059669;
+  --run-cwfail: #ea580c;
+  --run-failed: #dc2626;
+  --run-cancelled: #7c3aed;
+  --run-skipped: #94a3b8;
+  --run-inactive: #94a3b8;
+
   /* Typography */
   --font-sans:
     ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
@@ -61,6 +72,15 @@
     --status-busy: #f59e0b;
     --status-error: #f87171;
     --status-idle: #64748b;
+    --run-queued: #94a3b8;
+    --run-running: #38bdf8;
+    --run-awaiting: #f59e0b;
+    --run-completed: #34d399;
+    --run-cwfail: #fb923c;
+    --run-failed: #f87171;
+    --run-cancelled: #a78bfa;
+    --run-skipped: #64748b;
+    --run-inactive: #64748b;
   }
 }
 
@@ -85,4 +105,13 @@
   --status-busy: #f59e0b;
   --status-error: #f87171;
   --status-idle: #64748b;
+  --run-queued: #94a3b8;
+  --run-running: #38bdf8;
+  --run-awaiting: #f59e0b;
+  --run-completed: #34d399;
+  --run-cwfail: #fb923c;
+  --run-failed: #f87171;
+  --run-cancelled: #a78bfa;
+  --run-skipped: #64748b;
+  --run-inactive: #64748b;
 }

@@ -4,6 +4,12 @@ pub mod telemetry;
 use crate::cockpit::CockpitNodeStatus;
 use crate::cockpit::CockpitSnapshot;
 use crate::cockpit::CockpitTelemetry;
+use crate::cockpit::HitlReframe;
+use crate::cockpit::HitlReframed;
+use crate::cockpit::HitlRejected;
+use crate::cockpit::HitlResolve;
+use crate::cockpit::HitlResolved;
+use crate::cockpit::RunsSnapshot;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest;
@@ -96,6 +102,13 @@ pub enum Message {
     WorkflowSubmit(WorkflowSubmit),
     WorkflowStored(WorkflowStored),
     WorkflowRejected(WorkflowRejected),
+    RunsRequest,
+    RunsSnapshot(RunsSnapshot),
+    HitlResolve(HitlResolve),
+    HitlReframe(HitlReframe),
+    HitlResolved(HitlResolved),
+    HitlReframed(HitlReframed),
+    HitlRejected(HitlRejected),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,6 +507,11 @@ pub mod hex {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cockpit::DecisionSnapshot;
+    use crate::cockpit::ExchangeSnapshot;
+    use crate::cockpit::LoopBudget;
+    use crate::cockpit::RunSnapshot;
+    use crate::cockpit::StepSnapshot;
 
     fn sample_hello() -> Hello {
         Hello {
@@ -863,5 +881,92 @@ mod tests {
         let json = serde_json::to_string(&RefusalCode::WeightNotFound);
         assert_eq!(json.ok().as_deref(), Some("\"weight_not_found\""));
         assert!(RefusalCode::WeightNotFound.to_string().contains("weight not found"));
+    }
+
+    #[test]
+    fn runs_and_hitl_messages_roundtrip_as_snake_case() {
+        let snapshot = RunsSnapshot {
+            runs: vec![RunSnapshot {
+                run_id: "r1".to_owned(),
+                state: "completed_with_failures".to_owned(),
+                created_ms: 1,
+                updated_ms: 2,
+                definition: "{}".to_owned(),
+                steps: vec![StepSnapshot {
+                    step_id: "s1".to_owned(),
+                    origin: "authored".to_owned(),
+                    pool_id: None,
+                    state: "failed".to_owned(),
+                    attempts: 3,
+                    iterations: 1,
+                    node_id: Some("n1".to_owned()),
+                    port: Some("fail".to_owned()),
+                    output: Some("boom".to_owned()),
+                    injected: None,
+                    queued_reason: Some("no eligible node".to_owned()),
+                }],
+                budgets: vec![LoopBudget { edge_index: 0, remaining: 2 }],
+            }],
+            decisions: vec![DecisionSnapshot {
+                decision_id: "d1".to_owned(),
+                run_id: "r1".to_owned(),
+                step_id: Some("s1".to_owned()),
+                kind: "recovery".to_owned(),
+                state: "open".to_owned(),
+                prompt: "proceed?".to_owned(),
+                created_ms: 3,
+                exchanges: vec![ExchangeSnapshot {
+                    seq: 1,
+                    author: "agent".to_owned(),
+                    text: "need guidance".to_owned(),
+                    created_ms: 4,
+                }],
+            }],
+        };
+        let json = serde_json::to_string(&Message::RunsSnapshot(snapshot.clone()));
+        assert!(json.is_ok(), "{json:?}");
+        let json = json.unwrap_or_default();
+        assert!(json.contains("\"runs_snapshot\""), "{json}");
+        assert!(json.contains("\"completed_with_failures\""), "{json}");
+        assert!(json.contains("\"queued_reason\""), "{json}");
+        let parsed: Result<Message, _> = serde_json::from_str(&json);
+        assert_eq!(parsed.ok(), Some(Message::RunsSnapshot(snapshot)));
+
+        let resolve = HitlResolve {
+            decision_id: "d1".to_owned(),
+            choice: "rerun".to_owned(),
+            note: None,
+            model: Some("m".to_owned()),
+            role: None,
+            definition: None,
+        };
+        let json = serde_json::to_string(&Message::HitlResolve(resolve.clone())).unwrap_or_default();
+        assert!(!json.contains("\"note\""), "{json}");
+        let parsed: Result<Message, _> = serde_json::from_str(&json);
+        assert_eq!(parsed.ok(), Some(Message::HitlResolve(resolve)));
+
+        let reframe = HitlReframe {
+            decision_id: "d1".to_owned(),
+            note: "try harder".to_owned(),
+        };
+        let json = serde_json::to_string(&Message::HitlReframe(reframe.clone())).unwrap_or_default();
+        assert!(json.contains("\"hitl_reframe\""), "{json}");
+        let parsed: Result<Message, _> = serde_json::from_str(&json);
+        assert_eq!(parsed.ok(), Some(Message::HitlReframe(reframe)));
+
+        let parsed: Result<Message, _> = serde_json::from_str("{\"type\":\"runs_request\"}");
+        assert_eq!(parsed.ok(), Some(Message::RunsRequest));
+        let parsed: Result<Message, _> = serde_json::from_str("{\"type\":\"hitl_resolved\",\"decision_id\":\"d1\"}");
+        assert_eq!(parsed.ok(), Some(Message::HitlResolved(HitlResolved { decision_id: "d1".to_owned() })));
+        let parsed: Result<Message, _> = serde_json::from_str("{\"type\":\"hitl_reframed\",\"decision_id\":\"d1\"}");
+        assert_eq!(parsed.ok(), Some(Message::HitlReframed(HitlReframed { decision_id: "d1".to_owned() })));
+        let parsed: Result<Message, _> = serde_json::from_str("{\"type\":\"hitl_rejected\",\"decision_id\":\"d1\",\"reason\":\"not open\"}");
+        assert_eq!(
+            parsed.ok(),
+            Some(Message::HitlRejected(HitlRejected {
+                decision_id: "d1".to_owned(),
+                reason: "not open".to_owned()
+            }))
+        );
     }
 }

@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="tokens.css" />
     <link rel="stylesheet" href="app.css" />
     <link rel="stylesheet" href="editor.css" />
+    <link rel="stylesheet" href="runs.css" />
   </head>
   <body>
     <header class="topbar">
@@ -16,6 +17,10 @@
           Nodes
         </button>
         <button id="tab-workflows" class="tab" type="button">Workflows</button>
+        <button id="tab-runs" class="tab" type="button">Runs</button>
+        <button id="tab-hitl" class="tab" type="button">
+          HITL <span id="hitl-badge" class="hitl-badge hidden">0</span>
+        </button>
       </nav>
       <div class="topbar-spacer"></div>
       <div class="chip-group">
@@ -110,6 +115,30 @@
           ></aside>
         </div>
       </section>
+      <section id="runs" class="runs hidden">
+        <div class="panel-bar">
+          <h2 class="panel-title">Runs</h2>
+          <span class="editor-bar-gap"></span>
+          <button id="runs-refresh" class="btn" type="button">Refresh</button>
+        </div>
+        <div id="runs-table" class="runs-table"></div>
+        <div id="runs-detail" class="runs-detail hidden"></div>
+      </section>
+      <section id="hitl" class="hitl hidden">
+        <div class="panel-bar">
+          <h2 class="panel-title">Decisions</h2>
+          <span class="editor-bar-gap"></span>
+          <button id="hitl-refresh" class="btn" type="button">Refresh</button>
+        </div>
+        <div id="hitl-cards" class="hitl-cards"></div>
+      </section>
+      <div
+        id="hitl-modal"
+        class="modal hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="hitl-modal-title"
+      ></div>
     </main>
     <footer id="statusbar" class="statusbar">
       <span id="status-text">idle</span>
@@ -121,5 +150,6 @@
     </footer>
     <script src="app.js"></script>
     <script src="editor.js"></script>
+    <script src="runs.js"></script>
   </body>
 </html>

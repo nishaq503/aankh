@@ -24,6 +24,9 @@ use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::cockpit::CockpitNodeStatus;
 use aankh_protocol::cockpit::CockpitSnapshot;
 use aankh_protocol::cockpit::CockpitTelemetry;
+use aankh_protocol::cockpit::HitlReframe;
+use aankh_protocol::cockpit::HitlResolve;
+use aankh_protocol::cockpit::RunsSnapshot;
 use aankh_protocol::hello_sign_bytes;
 
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
@@ -40,11 +43,31 @@ pub enum WireEvent {
     Lost { reason: String },
     WorkflowStored { name: String },
     WorkflowRejected { name: String, reason: String },
+    Runs(RunsSnapshot),
+    HitlResolved { decision_id: String },
+    HitlReframed { decision_id: String },
+    HitlRejected { decision_id: String, reason: String },
 }
 
 #[derive(Debug, Clone)]
 pub enum WireCommand {
-    SubmitWorkflow { name: String, definition: String },
+    SubmitWorkflow {
+        name: String,
+        definition: String,
+    },
+    RequestRuns,
+    ResolveHitl {
+        decision_id: String,
+        choice: String,
+        note: Option<String>,
+        model: Option<String>,
+        role: Option<String>,
+        definition: Option<String>,
+    },
+    ReframeHitl {
+        decision_id: String,
+        note: String,
+    },
 }
 
 pub async fn run(
@@ -121,6 +144,7 @@ async fn session(
     });
 
     send_frame(&mut ws, &mut seq, epoch, &node_id, Message::CockpitRequest).await?;
+    send_frame(&mut ws, &mut seq, epoch, &node_id, Message::RunsRequest).await?;
     let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -149,6 +173,21 @@ async fn session(
                             reason: rejected.reason,
                         });
                     }
+                    Message::RunsSnapshot(snapshot) => {
+                        let _ = events.send(WireEvent::Runs(snapshot));
+                    }
+                    Message::HitlResolved(resolved) => {
+                        let _ = events.send(WireEvent::HitlResolved { decision_id: resolved.decision_id });
+                    }
+                    Message::HitlReframed(reframed) => {
+                        let _ = events.send(WireEvent::HitlReframed { decision_id: reframed.decision_id });
+                    }
+                    Message::HitlRejected(rejected) => {
+                        let _ = events.send(WireEvent::HitlRejected {
+                            decision_id: rejected.decision_id,
+                            reason: rejected.reason,
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -156,17 +195,37 @@ async fn session(
                 send_frame(&mut ws, &mut seq, epoch, &node_id, Message::CockpitRequest).await?;
             }
             command = commands.recv() => {
-                let Some(WireCommand::SubmitWorkflow { name, definition }) = command else {
+                let Some(command) = command else {
                     return Ok(());
                 };
-                send_frame(
-                    &mut ws,
-                    &mut seq,
-                    epoch,
-                    &node_id,
-                    Message::WorkflowSubmit(WorkflowSubmit { name, definition }),
-                )
-                .await?;
+                match command {
+                    WireCommand::SubmitWorkflow { name, definition } => {
+                        send_frame(
+                            &mut ws,
+                            &mut seq,
+                            epoch,
+                            &node_id,
+                            Message::WorkflowSubmit(WorkflowSubmit { name, definition }),
+                        )
+                        .await?;
+                    }
+                    WireCommand::RequestRuns => {
+                        send_frame(&mut ws, &mut seq, epoch, &node_id, Message::RunsRequest).await?;
+                    }
+                    WireCommand::ResolveHitl { decision_id, choice, note, model, role, definition } => {
+                        send_frame(
+                            &mut ws,
+                            &mut seq,
+                            epoch,
+                            &node_id,
+                            Message::HitlResolve(HitlResolve { decision_id, choice, note, model, role, definition }),
+                        )
+                        .await?;
+                    }
+                    WireCommand::ReframeHitl { decision_id, note } => {
+                        send_frame(&mut ws, &mut seq, epoch, &node_id, Message::HitlReframe(HitlReframe { decision_id, note })).await?;
+                    }
+                }
             }
             _ = shutdown.changed() => return Ok(()),
         }
@@ -212,6 +271,12 @@ mod tests {
     use aankh_protocol::WorkflowRejected;
     use aankh_protocol::WorkflowStored;
     use aankh_protocol::cockpit::CockpitNode;
+    use aankh_protocol::cockpit::DecisionSnapshot;
+    use aankh_protocol::cockpit::HitlReframed;
+    use aankh_protocol::cockpit::HitlRejected;
+    use aankh_protocol::cockpit::HitlResolved;
+    use aankh_protocol::cockpit::RunSnapshot;
+    use aankh_protocol::cockpit::StepSnapshot;
     use anyhow::ensure;
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
@@ -315,6 +380,41 @@ mod tests {
                         Err(reason) => send_envelope(&mut ws, HUB_EPOCH, Message::WorkflowRejected(WorkflowRejected { name: submit.name, reason })).await?,
                     }
                 }
+                Message::RunsRequest => {
+                    send_envelope(&mut ws, HUB_EPOCH, Message::RunsSnapshot(sample_runs_snapshot())).await?;
+                }
+                Message::HitlResolve(resolve) => {
+                    if resolve.choice == "approve" {
+                        send_envelope(
+                            &mut ws,
+                            HUB_EPOCH,
+                            Message::HitlResolved(HitlResolved {
+                                decision_id: resolve.decision_id,
+                            }),
+                        )
+                        .await?;
+                    } else {
+                        send_envelope(
+                            &mut ws,
+                            HUB_EPOCH,
+                            Message::HitlRejected(HitlRejected {
+                                decision_id: resolve.decision_id,
+                                reason: "a gate decision does not accept choice rerun".to_owned(),
+                            }),
+                        )
+                        .await?;
+                    }
+                }
+                Message::HitlReframe(reframe) => {
+                    send_envelope(
+                        &mut ws,
+                        HUB_EPOCH,
+                        Message::HitlReframed(HitlReframed {
+                            decision_id: reframe.decision_id,
+                        }),
+                    )
+                    .await?;
+                }
                 _ => {}
             }
         }
@@ -403,6 +503,122 @@ mod tests {
             if let WireEvent::WorkflowRejected { name, reason } = next_event(&mut events_rx).await? {
                 ensure!(name == "broken", "rejected under {name}");
                 ensure!(reason.contains("no steps"), "unexpected reason: {reason}");
+                break;
+            }
+        }
+        let viewer = timeout(Duration::from_secs(10), viewer_rx).await.context("viewer flag timeout")?;
+        ensure!(viewer.context("viewer channel")?, "viewer flag must be set");
+        shutdown_tx.send(true).context("shutdown send")?;
+        client.await.context("client join")?;
+        hub.await.context("hub join")??;
+        Ok(())
+    }
+
+    fn sample_runs_snapshot() -> RunsSnapshot {
+        RunsSnapshot {
+            runs: vec![RunSnapshot {
+                run_id: "run-1".to_owned(),
+                state: "awaiting_decision".to_owned(),
+                created_ms: 1,
+                updated_ms: 2,
+                definition: "{}".to_owned(),
+                steps: vec![StepSnapshot {
+                    step_id: "gate".to_owned(),
+                    origin: "authored".to_owned(),
+                    pool_id: None,
+                    state: "awaiting_decision".to_owned(),
+                    attempts: 0,
+                    iterations: 0,
+                    node_id: None,
+                    port: None,
+                    output: None,
+                    injected: None,
+                    queued_reason: None,
+                }],
+                budgets: vec![],
+            }],
+            decisions: vec![DecisionSnapshot {
+                decision_id: "dec-1".to_owned(),
+                run_id: "run-1".to_owned(),
+                step_id: Some("gate".to_owned()),
+                kind: "gate".to_owned(),
+                state: "open".to_owned(),
+                prompt: "ship it?".to_owned(),
+                created_ms: 3,
+                exchanges: vec![],
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn viewer_requests_runs_and_round_trips_hitl() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.context("bind")?;
+        let port = listener.local_addr().context("local addr")?.port();
+        let key = NodeKey::generate();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<WireEvent>();
+        let (commands_tx, commands_rx) = mpsc::unbounded_channel::<WireCommand>();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (viewer_tx, viewer_rx) = oneshot::channel::<bool>();
+        let hub = tokio::spawn(fake_hub(listener, viewer_tx));
+        let client = tokio::spawn(run(format!("ws://127.0.0.1:{port}/ws"), key, events_tx, commands_rx, shutdown_rx));
+        ensure!(matches!(next_event(&mut events_rx).await?, WireEvent::Connected { .. }));
+        loop {
+            if let WireEvent::Runs(snapshot) = next_event(&mut events_rx).await? {
+                ensure!(snapshot.runs.len() == 1 && snapshot.runs[0].run_id == "run-1", "run missing: {snapshot:?}");
+                ensure!(
+                    snapshot.decisions.len() == 1 && snapshot.decisions[0].decision_id == "dec-1",
+                    "decision missing: {snapshot:?}"
+                );
+                break;
+            }
+        }
+        commands_tx.send(WireCommand::RequestRuns).context("runs send")?;
+        loop {
+            if let WireEvent::Runs(_) = next_event(&mut events_rx).await? {
+                break;
+            }
+        }
+        commands_tx
+            .send(WireCommand::ReframeHitl {
+                decision_id: "dec-1".to_owned(),
+                note: "look again".to_owned(),
+            })
+            .context("reframe send")?;
+        loop {
+            if let WireEvent::HitlReframed { decision_id } = next_event(&mut events_rx).await? {
+                ensure!(decision_id == "dec-1", "reframed {decision_id}");
+                break;
+            }
+        }
+        commands_tx
+            .send(WireCommand::ResolveHitl {
+                decision_id: "dec-1".to_owned(),
+                choice: "rerun".to_owned(),
+                note: None,
+                model: None,
+                role: None,
+                definition: None,
+            })
+            .context("resolve send")?;
+        loop {
+            if let WireEvent::HitlRejected { decision_id, reason } = next_event(&mut events_rx).await? {
+                ensure!(decision_id == "dec-1" && reason.contains("does not accept"), "rejected: {decision_id} {reason}");
+                break;
+            }
+        }
+        commands_tx
+            .send(WireCommand::ResolveHitl {
+                decision_id: "dec-1".to_owned(),
+                choice: "approve".to_owned(),
+                note: None,
+                model: None,
+                role: None,
+                definition: None,
+            })
+            .context("resolve send")?;
+        loop {
+            if let WireEvent::HitlResolved { decision_id } = next_event(&mut events_rx).await? {
+                ensure!(decision_id == "dec-1", "resolved {decision_id}");
                 break;
             }
         }
