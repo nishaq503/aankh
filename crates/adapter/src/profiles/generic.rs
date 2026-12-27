@@ -3,6 +3,7 @@ use aankh_protocol::telemetry::ModelState;
 use anyhow::Context;
 use anyhow::Result;
 
+use crate::shared;
 use crate::shared::EngineHealth;
 use crate::shared::Shared;
 
@@ -27,7 +28,7 @@ pub(crate) async fn engine_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
         .await
         .context("engine /v1/models")?;
     let status = response.status();
-    let value: serde_json::Value = response.json().await.context("engine /v1/models body")?;
+    let value: serde_json::Value = shared::response_json(response).await.context("engine /v1/models body")?;
     if !status.is_success() {
         anyhow::bail!("engine /v1/models returned {status}");
     }

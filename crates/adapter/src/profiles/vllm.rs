@@ -15,19 +15,23 @@ const DEFAULT_EXECUTABLE: &str = "vllm";
 
 pub(crate) const PINNED: &str = "vllm fixes the model at startup; a swap is a supervised restart in spawn mode or an operator action in attach mode";
 
-pub(crate) fn spawn_command(spec: &EngineSpec, engine_port: u16) -> Result<tokio::process::Child> {
-    shared::spawn_engine(build_command(spec, engine_port), &spec.engine)
+pub(crate) fn spawn_command(spec: &EngineSpec, engine_port: u16, socket: Option<&std::path::Path>) -> Result<tokio::process::Child> {
+    shared::spawn_engine(build_command(spec, engine_port, socket), &spec.engine)
 }
 
-fn build_command(spec: &EngineSpec, engine_port: u16) -> std::process::Command {
+fn build_command(spec: &EngineSpec, engine_port: u16, socket: Option<&std::path::Path>) -> std::process::Command {
     let mut command = shared::engine_command(spec.executable.as_deref().unwrap_or(DEFAULT_EXECUTABLE));
     command.args(&spec.args).arg("serve");
     if let Some(path) = shared::first_model_path(spec) {
         command.arg("--model").arg(path);
     }
-    command.arg("--host").arg(shared::LOOPBACK).arg("--port").arg(engine_port.to_string());
+    if let Some(socket) = socket {
+        command.arg("--uds").arg(socket);
+    } else {
+        command.arg("--host").arg(shared::LOOPBACK).arg("--port").arg(engine_port.to_string());
+    }
     if let Some(key) = &spec.api_key {
-        command.arg("--api-key").arg(key);
+        command.env("VLLM_API_KEY", key);
     }
     command
 }
@@ -40,7 +44,8 @@ pub(crate) async fn health_probe(shared: &Shared) -> EngineHealth {
     match response.status().as_u16() {
         200 => EngineHealth::Ready,
         503 => {
-            let body = response.text().await.unwrap_or_default();
+            let body = shared::response_bytes(response).await.unwrap_or_default();
+            let body = String::from_utf8_lossy(&body);
             if body.contains("engine_dead") {
                 EngineHealth::Unreachable
             } else {
@@ -58,7 +63,7 @@ pub(crate) async fn engine_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
         .await
         .context("engine /v1/models")?;
     let status = response.status();
-    let value: serde_json::Value = response.json().await.context("engine /v1/models body")?;
+    let value: serde_json::Value = shared::response_json(response).await.context("engine /v1/models body")?;
     if !status.is_success() {
         anyhow::bail!("engine /v1/models returned {status}");
     }
@@ -123,9 +128,9 @@ mod tests {
 
     #[test]
     fn spawn_uses_the_serve_subcommand_with_model_and_port() {
-        let command = build_command(&test_spec(), 8000);
+        let command = build_command(&test_spec(), 8000, Some(std::path::Path::new("/tmp/private/engine.sock")));
         let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        assert!(args.windows(2).any(|window| window == ["--host", "127.0.0.1"]), "loopback host: {args:?}");
+        assert!(args.windows(2).any(|window| window == ["--uds", "/tmp/private/engine.sock"]));
         assert_eq!(command.get_program(), std::path::Path::new("vllm"));
         let serve = args.iter().position(|arg| arg == "serve");
         assert!(serve.is_some(), "serve subcommand injected: {args:?}");
@@ -137,8 +142,12 @@ mod tests {
             "serve subcommand injected: {args:?}"
         );
         assert!(args.windows(2).any(|window| window == ["--model", "/models/qwen.gguf"]), "model flag: {args:?}");
-        assert!(args.windows(2).any(|window| window == ["--port", "8000"]), "port flag: {args:?}");
-        assert!(args.windows(2).any(|window| window == ["--api-key", "sekret"]), "api key flag: {args:?}");
+        assert!(!args.iter().any(|arg| arg.contains("sekret")));
+        assert!(
+            command
+                .get_envs()
+                .any(|(name, value)| name == "VLLM_API_KEY" && value.is_some_and(|value| value == "sekret"))
+        );
     }
 
     #[test]

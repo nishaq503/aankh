@@ -42,11 +42,11 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Harness {
     hub_state: Arc<HubState>,
-    dispatch_tx: mpsc::UnboundedSender<(String, Message)>,
-    dispatch_rx: mpsc::UnboundedReceiver<(String, Message)>,
+    dispatch_tx: mpsc::Sender<(String, Message)>,
+    dispatch_rx: mpsc::Receiver<(String, Message)>,
 }
 
-type EngineBundle = (Arc<RunEngine>, mpsc::UnboundedSender<HubEvent>, JoinHandle<()>);
+type EngineBundle = (Arc<RunEngine>, mpsc::Sender<HubEvent>, JoinHandle<()>);
 
 fn scratch_dir(name: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("aankh-routing-{name}-{}", std::process::id()));
@@ -134,7 +134,7 @@ impl Harness {
             8 * 1024 * 1024 * 1024,
             vec![fake_engine("fake-engine", HealthRecord::ready(), &[])],
         )?;
-        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+        let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
         Ok(Self {
             hub_state,
             dispatch_tx,
@@ -143,7 +143,7 @@ impl Harness {
     }
 
     fn build_engine(&self, node_step_cap: usize) -> Result<EngineBundle> {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(128);
         let config = RunEngineConfig {
             tick: Duration::from_millis(20),
             retry_delay: Duration::from_millis(10),
@@ -207,20 +207,20 @@ impl Harness {
     }
 }
 
-fn connect(event_tx: &mpsc::UnboundedSender<HubEvent>) -> Result<()> {
-    event_tx.send(HubEvent::NodeConnected(NODE.to_owned())).context("send connect event")
+fn connect(event_tx: &mpsc::Sender<HubEvent>) -> Result<()> {
+    event_tx.try_send(HubEvent::NodeConnected(NODE.to_owned())).context("send connect event")
 }
 
-fn connect_node(event_tx: &mpsc::UnboundedSender<HubEvent>, node_id: &str) -> Result<()> {
-    event_tx.send(HubEvent::NodeConnected(node_id.to_owned())).context("send connect event")
+fn connect_node(event_tx: &mpsc::Sender<HubEvent>, node_id: &str) -> Result<()> {
+    event_tx.try_send(HubEvent::NodeConnected(node_id.to_owned())).context("send connect event")
 }
 
-fn send(event_tx: &mpsc::UnboundedSender<HubEvent>, result: StepResult) -> Result<()> {
+fn send(event_tx: &mpsc::Sender<HubEvent>, result: StepResult) -> Result<()> {
     send_from(event_tx, NODE, result)
 }
 
-fn send_from(event_tx: &mpsc::UnboundedSender<HubEvent>, node_id: &str, result: StepResult) -> Result<()> {
-    event_tx.send(HubEvent::StepResult(node_id.to_owned(), result)).context("send step result")
+fn send_from(event_tx: &mpsc::Sender<HubEvent>, node_id: &str, result: StepResult) -> Result<()> {
+    event_tx.try_send(HubEvent::StepResult(node_id.to_owned(), result)).context("send step result")
 }
 
 fn ok(dispatch: &StepDispatch, output: &str) -> StepResult {
@@ -286,6 +286,70 @@ fn dep(from: &str, to: &str) -> EdgeDef {
         minimum: None,
         budget: None,
     }
+}
+
+#[tokio::test]
+async fn model_pin_and_unpin_use_verified_content_id() -> Result<()> {
+    let mut harness = Harness::new("content-pin")?;
+    harness.hub_state.add_tier("heavy")?;
+    let digest = "ab".repeat(32);
+    let source = aankh_protocol::SourceSpec {
+        registry: "registry".to_owned(),
+        repo: "repo".to_owned(),
+        tag: None,
+        quant: None,
+        sha256: digest.clone(),
+    };
+    harness.hub_state.set_role_mapping(
+        "heavy",
+        &[RoleMappingEntry {
+            model: "display-model".to_owned(),
+            footprint_bytes: None,
+            source: Some(source),
+        }],
+    )?;
+    seed_node(
+        &harness.hub_state,
+        NODE,
+        2,
+        64 * 1024 * 1024 * 1024,
+        8 * 1024 * 1024 * 1024,
+        vec![fake_engine("fake-engine", HealthRecord::ready(), &[("display-model", ModelState::NotLoaded)])],
+    )?;
+    let (engine, event_tx, _task) = harness.build_engine(2)?;
+    connect(&event_tx)?;
+    let mut step = step_def("alpha", "do work");
+    step.role = Some("heavy".to_owned());
+    engine.submit(&Workflow {
+        steps: vec![step],
+        edges: vec![],
+    })?;
+    let expected = format!("sha256:{digest}");
+    let mut pin_seen = false;
+    let dispatch = loop {
+        let (_, message) = tokio::time::timeout(DISPATCH_TIMEOUT, harness.dispatch_rx.recv())
+            .await?
+            .context("dispatch channel closed")?;
+        match message {
+            Message::WeightUse(pin) => {
+                ensure!(pin.in_use && pin.model == expected, "wrong content pin");
+                pin_seen = true;
+            }
+            Message::StepDispatch(dispatch) => break dispatch,
+            _ => {}
+        }
+    };
+    ensure!(pin_seen, "content pin missing");
+    ensure!(dispatch.model.as_deref() == Some("display-model"), "display model changed");
+    send(&event_tx, ok(&dispatch, "done"))?;
+    let (_, message) = tokio::time::timeout(DISPATCH_TIMEOUT, harness.dispatch_rx.recv())
+        .await?
+        .context("unpin channel closed")?;
+    ensure!(
+        matches!(message, Message::WeightUse(unpin) if !unpin.in_use && unpin.model == expected),
+        "wrong content unpin"
+    );
+    Ok(())
 }
 
 #[tokio::test]

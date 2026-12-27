@@ -29,21 +29,7 @@ pub const WEIGHT_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_se
 const UPLOAD_CHUNK_QUOTA_DIVISOR: u64 = 8;
 
 pub fn safe_key(name: &str) -> String {
-    let cleaned: String = name
-        .chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-' {
-                ch
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned == name && !matches!(name, "" | "." | "..") {
-        return name.to_owned();
-    }
-    let digest = <sha2::Sha256 as Digest>::digest(name);
-    format!("{cleaned}-{}", aankh_protocol::hex::encode(&digest[..8]))
+    format!("k{}", aankh_protocol::hex::encode(name.as_bytes()))
 }
 
 pub fn free_space_bytes(path: &Path) -> Result<u64> {
@@ -201,25 +187,36 @@ pub(crate) fn touch(path: &Path) -> Result<()> {
 pub fn registry_url(spec: &SourceSpec) -> Result<String> {
     ensure!(!spec.registry.trim().is_empty(), "source spec registry is empty");
     ensure!(!spec.repo.trim().is_empty(), "source spec repo is empty");
-    let mut url = spec.registry.trim_end_matches('/').to_owned();
-    url.push('/');
-    url.push_str(spec.repo.trim_matches('/'));
-    for part in [spec.tag.as_deref(), spec.quant.as_deref()] {
-        if let Some(part) = part.map(str::trim).filter(|part| !part.is_empty()) {
-            url.push('/');
-            url.push_str(part);
+    let mut url = reqwest::Url::parse(&spec.registry).context("invalid registry URL")?;
+    {
+        let mut segments = url.path_segments_mut().map_err(|()| anyhow::anyhow!("registry URL cannot contain a path"))?;
+        segments.pop_if_empty();
+        segments.extend(spec.repo.trim_matches('/').split('/'));
+        for part in [spec.tag.as_deref(), spec.quant.as_deref()] {
+            if let Some(part) = part.map(str::trim).filter(|part| !part.is_empty()) {
+                segments.push(part);
+            }
         }
     }
-    Ok(url)
+    Ok(url.into())
 }
 
 pub async fn pull_registry(spec: &SourceSpec) -> Result<Vec<u8>> {
     let url = registry_url(spec)?;
-    let response = reqwest::get(&url).await.with_context(|| format!("pull weight from {url}"))?;
+    let response = reqwest::get(&url)
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("pull weight from registry")?;
     let status = response.status();
-    let bytes = response.bytes().await.context("read weight body")?;
-    ensure!(status.is_success(), "registry {url} responded {status}");
+    ensure!(status.is_success(), "registry responded {status}");
+    let bytes = response.bytes().await.map_err(reqwest::Error::without_url).context("read weight body")?;
     Ok(bytes.to_vec())
+}
+
+fn verify_weight(spec: &SourceSpec, data: &[u8]) -> Result<()> {
+    let actual = aankh_protocol::hex::encode(&sha2::Sha256::digest(data));
+    ensure!(actual == spec.sha256, "weight does not match the approved content identity");
+    Ok(())
 }
 
 pub async fn ensure_weight(
@@ -230,47 +227,48 @@ pub async fn ensure_weight(
     spec: Option<&SourceSpec>,
     model: &str,
 ) -> Result<PathBuf> {
-    if let Some(data) = cache.get(model).context("read the weight cache")? {
+    let spec = spec.with_context(|| format!("weight '{model}' has no approved source"))?;
+    let content_id = spec.content_id().context("weight source requires a lowercase SHA-256 digest")?;
+    if let Some(data) = cache.get(&content_id).context("read the weight cache")? {
+        verify_weight(spec, &data).context("verify cached weight")?;
         debug!(model, size_bytes = data.len(), "weight cache hit");
-        return Ok(cache.path_for(model));
+        return Ok(cache.path_for(&content_id));
     }
     if let Some(address) = storage_address {
-        match storage::weight_get(address, key, model, WEIGHT_GET_TIMEOUT).await {
+        match storage::weight_get(address, key, &content_id, WEIGHT_GET_TIMEOUT).await {
             Ok(Some(data)) => {
-                cache.put(model, &data).context("cache the storage-served weight")?;
+                verify_weight(spec, &data).context("verify storage-served weight")?;
+                cache.put(&content_id, &data).context("cache the storage-served weight")?;
                 info!(model, size_bytes = data.len(), "weight filled from the storage cache");
                 let _ = cache.evict();
-                return Ok(cache.path_for(model));
+                return Ok(cache.path_for(&content_id));
             }
             Ok(None) => debug!(model, "storage cache miss"),
             Err(error) => debug!(%error, model, "storage weight fetch failed; falling through to the registry"),
         }
     }
-    let Some(spec) = spec else {
-        anyhow::bail!("weight '{model}' is not cached and no source spec is known for it");
-    };
     let data = pull_registry(spec).await?;
-    cache.put(model, &data).context("cache the pulled weight")?;
+    verify_weight(spec, &data).context("verify registry weight")?;
+    cache.put(&content_id, &data).context("cache the pulled weight")?;
     info!(model, size_bytes = data.len(), "weight pulled from the native registry");
     if let Some(outbox) = outbox {
-        queue_upload(outbox, model, &data)?;
+        queue_upload(outbox, &content_id, &data)?;
     }
     let _ = cache.evict();
-    Ok(cache.path_for(model))
+    Ok(cache.path_for(&content_id))
 }
 
 pub fn queue_weight_upload(outbox: &Outbox, model: &str, data: &[u8], chunk_bytes: usize) -> Result<()> {
     ensure!(chunk_bytes > 0, "weight chunk size must be positive");
+    ensure!(!data.is_empty(), "weight must not be empty");
+    let actual = format!("sha256:{}", aankh_protocol::hex::encode(&sha2::Sha256::digest(data)));
+    ensure!(model == actual, "weight does not match the approved content identity");
     let size_bytes = u64::try_from(data.len()).context("weight size out of range")?;
-    let chunk_count = if data.is_empty() { 1 } else { data.len().div_ceil(chunk_bytes) };
+    let chunk_count = data.len().div_ceil(chunk_bytes);
     let chunks = u32::try_from(chunk_count).context("weight chunk count out of range")?;
-    if data.is_empty() {
-        queue_weight_chunk(outbox, model, 0, chunks, size_bytes, String::new())?;
-    } else {
-        for (seq, chunk) in data.chunks(chunk_bytes).enumerate() {
-            let seq = u32::try_from(seq).context("weight chunk index out of range")?;
-            queue_weight_chunk(outbox, model, seq, chunks, size_bytes, aankh_protocol::hex::encode(chunk))?;
-        }
+    for (seq, chunk) in data.chunks(chunk_bytes).enumerate() {
+        let seq = u32::try_from(seq).context("weight chunk index out of range")?;
+        queue_weight_chunk(outbox, model, seq, chunks, size_bytes, aankh_protocol::hex::encode(chunk))?;
     }
     outbox.commit().context("commit the weight upload")?;
     debug!(model, chunks, size_bytes, "weight upload queued for the storage cache");
@@ -329,7 +327,7 @@ mod tests {
         assert!(cache.put("new", &[2u8; 100]).is_ok(), "put");
         cache.pin("old");
         let evicted = cache.evict_with(0).ok();
-        assert_eq!(evicted.as_deref(), Some(&["mid".to_owned(), "new".to_owned()][..]));
+        assert_eq!(evicted.as_deref(), Some(&[safe_key("mid"), safe_key("new")][..]));
         assert!(cache.get("old").ok().flatten().is_some(), "pinned weight survives");
         assert!(cache.get("mid").ok().flatten().is_none(), "unpinned weight evicted");
         assert_eq!(cache.pinned(), vec!["old".to_owned()]);
@@ -343,7 +341,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(10));
         assert!(cache.put("b", &[1u8; 100]).is_ok(), "put");
         let evicted = cache.evict_with(100).ok();
-        assert_eq!(evicted.as_deref(), Some(&["a".to_owned()][..]));
+        assert_eq!(evicted.as_deref(), Some(&[safe_key("a")][..]));
         assert!(cache.get("b").ok().flatten().is_some(), "newest weight survives");
     }
 
@@ -363,14 +361,53 @@ mod tests {
 
     #[test]
     fn safe_keys_stay_injective() {
-        assert_eq!(safe_key("qwen2.5-7b_q4"), "qwen2.5-7b_q4");
-        let hashed = safe_key("org/model v1");
-        assert_ne!(hashed, safe_key("org/model v2"));
-        assert!(!hashed.contains('/'));
-        assert!(!hashed.contains(' '));
+        let encoded = safe_key("org/model v1");
+        assert_ne!(encoded, safe_key("org/model v2"));
+        assert_ne!(encoded, safe_key(&encoded));
+        assert!(!encoded.contains('/'));
+        assert!(!encoded.contains(' '));
+        assert!(!safe_key("m.staging").ends_with(".staging"));
         for reserved in ["", ".", ".."] {
             assert!(!matches!(safe_key(reserved).as_str(), "" | "." | ".."), "{reserved:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn cached_weight_must_match_approved_content() {
+        let Some(dir) = scratch_dir("approved-content") else { return };
+        let Some(cache) = WeightCache::open(&dir, 0).ok() else { return };
+        let source = SourceSpec {
+            registry: "http://127.0.0.1:1".to_owned(),
+            repo: "model".to_owned(),
+            sha256: aankh_protocol::hex::encode(&sha2::Sha256::digest(b"approved")),
+            tag: None,
+            quant: None,
+        };
+        let Some(content_id) = source.content_id() else { return };
+        assert!(cache.put(&content_id, b"tampered").is_ok());
+        let key = NodeKey::generate();
+        let rejected = ensure_weight(&cache, None, None, &key, Some(&source), "model").await;
+        assert!(rejected.is_err());
+        assert!(cache.put(&content_id, b"approved").is_ok());
+        let accepted = ensure_weight(&cache, None, None, &key, Some(&source), "model").await;
+        assert_eq!(accepted.ok(), Some(cache.path_for(&content_id)));
+        assert!(ensure_weight(&cache, None, None, &key, None, "model").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn registry_errors_do_not_expose_credentials() {
+        let source = SourceSpec {
+            registry: "http://reader:password@127.0.0.1:0?token=secret".to_owned(),
+            repo: "model".to_owned(),
+            sha256: "a".repeat(64),
+            tag: None,
+            quant: None,
+        };
+        let error = pull_registry(&source).await.err().map(|error| format!("{error:#}"));
+        assert!(error.is_some());
+        let text = error.unwrap_or_default();
+        assert!(!text.contains("password"));
+        assert!(!text.contains("secret"));
     }
 
     #[test]
@@ -378,6 +415,7 @@ mod tests {
         let spec = SourceSpec {
             registry: "http://reg.internal:8080/".to_owned(),
             repo: "org/model".to_owned(),
+            sha256: "a".repeat(64),
             tag: Some("v1".to_owned()),
             quant: Some("q4".to_owned()),
         };
@@ -386,6 +424,7 @@ mod tests {
         let bare = SourceSpec {
             registry: "http://reg".to_owned(),
             repo: "model".to_owned(),
+            sha256: "a".repeat(64),
             tag: None,
             quant: None,
         };
@@ -393,6 +432,7 @@ mod tests {
         let empty = SourceSpec {
             registry: "  ".to_owned(),
             repo: "model".to_owned(),
+            sha256: "a".repeat(64),
             tag: None,
             quant: None,
         };

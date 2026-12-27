@@ -106,10 +106,11 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
     };
-    let (dispatch_tx, dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (dispatch_tx, dispatch_rx) = tokio::sync::mpsc::channel(128);
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(128);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
+        let _event_rx = event_rx;
         let _dispatch_tx = dispatch_tx;
         let _shutdown_tx = shutdown_tx;
         let _ = hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx, shutdown_rx).await;

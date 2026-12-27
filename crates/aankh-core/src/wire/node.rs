@@ -25,6 +25,7 @@ use crate::outbox::KIND_STEP;
 use crate::outbox::KIND_TELEMETRY;
 use crate::outbox::KIND_WEIGHTS;
 use crate::outbox::Outbox;
+use crate::promotion::read_last_epoch;
 use crate::promotion::write_last_epoch;
 use crate::run::StepRequest;
 use crate::run::StepRunner;
@@ -37,6 +38,7 @@ use crate::wire::storage;
 use crate::wire::tls;
 
 use aankh_protocol::Auth;
+use aankh_protocol::Envelope;
 use aankh_protocol::Hello;
 use aankh_protocol::HubRecord;
 use aankh_protocol::Message;
@@ -81,8 +83,11 @@ impl NodeState {
         self.epoch.load(Ordering::Relaxed)
     }
 
-    pub fn set_epoch_file(&self, path: PathBuf) {
+    pub fn set_epoch_file(&self, path: PathBuf) -> Result<()> {
+        let epoch = read_last_epoch(&path)?;
+        self.epoch.fetch_max(epoch, Ordering::Relaxed);
         *lock(&self.epoch_file) = Some(path);
+        Ok(())
     }
 
     pub fn roster(&self) -> Vec<RosterEntry> {
@@ -97,16 +102,15 @@ impl NodeState {
         *lock(&self.last_refusal)
     }
 
-    fn note_epoch(&self, epoch: u64) {
-        let previous = self.epoch.fetch_max(epoch, Ordering::Relaxed);
-        if epoch <= previous {
-            return;
+    fn note_epoch(&self, epoch: u64) -> Result<()> {
+        let path = lock(&self.epoch_file);
+        if epoch > self.epoch() {
+            if let Some(path) = path.as_ref() {
+                write_last_epoch(path, epoch).context("persist last hub epoch")?;
+            }
+            self.epoch.store(epoch, Ordering::Relaxed);
         }
-        if let Some(path) = lock(&self.epoch_file).clone()
-            && let Err(error) = write_last_epoch(&path, epoch)
-        {
-            debug!(%error, "last hub epoch not persisted");
-        }
+        Ok(())
     }
 
     fn note_refusal(&self, code: RefusalCode) {
@@ -144,7 +148,7 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
             storage::push_loop(&address, &push_key, push_outbox).await;
         });
     }
-    let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<StepDispatch>();
+    let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<(StepDispatch, HubRecord)>();
     let (result_tx, _result_rx) = broadcast::channel::<StepResult>(STEP_RESULT_CHANNEL);
     let (fetch_tx, _fetch_rx) = broadcast::channel::<WeightFetchResult>(STEP_RESULT_CHANNEL);
     {
@@ -153,19 +157,43 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
         let weights = config.weights.clone();
         let storage_address = config.storage_address.clone();
         let node_key = config.node_key.clone();
+        let authority_config = config.clone();
         tokio::spawn(async move {
-            while let Some(dispatch) = dispatch_rx.recv().await {
+            while let Some((dispatch, authority)) = dispatch_rx.recv().await {
                 let result_tx = exec_result_tx.clone();
                 let exec_outbox = Arc::clone(&exec_outbox);
                 let runner = Arc::clone(&runner);
                 let weights = weights.clone();
                 let storage_address = storage_address.clone();
                 let node_key = node_key.clone();
+                let authority_config = authority_config.clone();
                 let model = dispatch.model.clone();
                 tokio::spawn(async move {
+                    if let Err(error) = confirm_authority(&authority_config, &authority.address, authority.epoch, &authority.node_id).await {
+                        error!(%error, "queued dispatch rejected: hub authority cannot be confirmed");
+                        return;
+                    }
+                    if model.is_some() && (weights.is_none() || dispatch.source.as_ref().and_then(|source| source.content_id()).is_none()) {
+                        let result = StepResult {
+                            run_id: dispatch.run_id,
+                            step_id: dispatch.step_id,
+                            attempt: dispatch.attempt,
+                            dispatch_id: dispatch.dispatch_id,
+                            output: None,
+                            port: None,
+                            error: Some("weight acquisition requires a cache and a valid content digest".to_owned()),
+                            request: None,
+                            outbox_id: 0,
+                        };
+                        publish_step_result(&exec_outbox, &result_tx, result);
+                        return;
+                    }
                     let ensure = match (&weights, model.as_deref()) {
                         (Some(cache), Some(model_name)) => {
-                            cache.pin(model_name);
+                            let content_id = dispatch.source.as_ref().and_then(|source| source.content_id());
+                            if let Some(content_id) = &content_id {
+                                cache.pin(content_id);
+                            }
                             let outcome = weights::ensure_weight(
                                 cache,
                                 Some(&exec_outbox),
@@ -175,11 +203,11 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                                 model_name,
                             )
                             .await;
-                            Some((Arc::clone(cache), model_name.to_owned(), outcome))
+                            Some((Arc::clone(cache), model_name.to_owned(), content_id, outcome))
                         }
                         _ => None,
                     };
-                    if let Some((cache, model_name, Err(error))) = ensure {
+                    if let Some((cache, model_name, content_id, Err(error))) = ensure {
                         error!(%error, model = %model_name, "weight acquisition failed before step execution");
                         let result = StepResult {
                             run_id: dispatch.run_id,
@@ -193,7 +221,16 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                             outbox_id: 0,
                         };
                         publish_step_result(&exec_outbox, &result_tx, result);
-                        cache.unpin(&model_name);
+                        if let Some(content_id) = content_id {
+                            cache.unpin(&content_id);
+                        }
+                        return;
+                    }
+                    if let Err(error) = confirm_authority(&authority_config, &authority.address, authority.epoch, &authority.node_id).await {
+                        if let Some((cache, _, Some(content_id), _)) = &ensure {
+                            cache.unpin(content_id);
+                        }
+                        error!(%error, "dispatch rejected before execution: hub authority cannot be confirmed");
                         return;
                     }
                     let request = StepRequest {
@@ -215,8 +252,8 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                         outbox_id: 0,
                     };
                     publish_step_result(&exec_outbox, &result_tx, result);
-                    if let Some((cache, model_name, _)) = ensure {
-                        cache.unpin(&model_name);
+                    if let Some((cache, _, Some(content_id), _)) = ensure {
+                        cache.unpin(&content_id);
                     }
                 });
             }
@@ -315,13 +352,63 @@ struct SessionChannels {
     fetch_rx: broadcast::Receiver<WeightFetchResult>,
 }
 
+async fn confirm_authority(config: &NodeClientConfig, hub_address: &str, epoch: u64, node_id: &str) -> Result<()> {
+    let record = discover_hub(config).await?.context("current hub authority unavailable")?;
+    anyhow::ensure!(
+        record.address == hub_address && record.epoch == epoch && record.node_id == node_id,
+        "hub authority does not match storage"
+    );
+    let address = tls::parse_address(hub_address)?;
+    anyhow::ensure!(
+        aankh_protocol::derive_node_id(&address.public_key) == node_id,
+        "hub identity does not match its pinned key"
+    );
+    Ok(())
+}
+
+async fn handshake(hub_address: &str, config: &NodeClientConfig, timeout: Duration) -> Result<(tls::ClientStream, SeqState, Envelope)> {
+    tokio::time::timeout(timeout, async {
+        let mut ws = tls::connect(hub_address, None).await.context("dial hub")?;
+        let node_id = config.node_key.node_id();
+        let mut seq = SeqState::default();
+        let mut hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            node_id: node_id.clone(),
+            public_key: config.node_key.public_hex(),
+            name: config.name.clone(),
+            tags: config.tags.clone(),
+            viewer: false,
+            signature: String::new(),
+        };
+        let hello_signature = config.node_key.sign(&hello_sign_bytes(&hello));
+        hello.signature = aankh_protocol::hex::encode(&hello_signature.to_bytes());
+        send_envelope(&mut ws, &envelope_for(0, &node_id, &mut seq, Message::Hello(hello))).await?;
+        let challenge_frame = next_frame(&mut ws, &mut seq, "challenge").await?;
+        let nonce = match challenge_frame.payload {
+            Message::Challenge(challenge) => challenge.nonce,
+            Message::Refused(_) => return Ok((ws, seq, challenge_frame)),
+            other => anyhow::bail!("hub sent {other:?} instead of a challenge"),
+        };
+        let challenge_bytes = challenge_sign_bytes(&node_id, &nonce);
+        let auth_signature = config.node_key.sign(&challenge_bytes);
+        let auth = Message::Auth(Auth {
+            signature: aankh_protocol::hex::encode(&auth_signature.to_bytes()),
+        });
+        send_envelope(&mut ws, &envelope_for(0, &node_id, &mut seq, auth)).await?;
+        let welcome_frame = next_frame(&mut ws, &mut seq, "welcome").await?;
+        Ok((ws, seq, welcome_frame))
+    })
+    .await
+    .context("hub handshake timed out")?
+}
+
 async fn session(
     hub_address: &str,
     config: &NodeClientConfig,
     state: &NodeState,
     outbox: &Arc<Outbox>,
     outgoing: &mut mpsc::Receiver<TelemetryBatch>,
-    dispatch_tx: &mpsc::UnboundedSender<StepDispatch>,
+    dispatch_tx: &mpsc::UnboundedSender<(StepDispatch, HubRecord)>,
     channels: SessionChannels,
 ) -> Result<SessionOutcome> {
     let SessionChannels {
@@ -329,67 +416,39 @@ async fn session(
         fetch_tx,
         mut fetch_rx,
     } = channels;
-    let mut ws = tokio::time::timeout(tls::HANDSHAKE_TIMEOUT, tls::connect(hub_address, None))
-        .await
-        .context("dial hub timed out")?
-        .context("dial hub")?;
     let node_id = config.node_key.node_id();
-    let mut seq = SeqState::default();
-    let mut hello = Hello {
-        protocol_version: PROTOCOL_VERSION,
-        node_id: node_id.clone(),
-        public_key: config.node_key.public_hex(),
-        name: config.name.clone(),
-        tags: config.tags.clone(),
-        viewer: false,
-        signature: String::new(),
-    };
-    let hello_signature = config.node_key.sign(&hello_sign_bytes(&hello));
-    hello.signature = aankh_protocol::hex::encode(&hello_signature.to_bytes());
-    send_envelope(&mut ws, &envelope_for(0, &node_id, &mut seq, Message::Hello(hello))).await?;
-    let challenge_frame = next_frame(&mut ws, &mut seq, "challenge").await?;
-    let nonce = match challenge_frame.payload {
-        Message::Challenge(challenge) => challenge.nonce,
-        Message::Refused(refused) => return Ok(SessionOutcome::Refused(refused.code)),
-        other => anyhow::bail!("hub sent {other:?} instead of a challenge"),
-    };
-    let challenge_bytes = challenge_sign_bytes(&node_id, &nonce);
-    let auth_signature = config.node_key.sign(&challenge_bytes);
-    let auth = Message::Auth(Auth {
-        signature: aankh_protocol::hex::encode(&auth_signature.to_bytes()),
-    });
-    send_envelope(&mut ws, &envelope_for(0, &node_id, &mut seq, auth)).await?;
-    let welcome_frame = next_frame(&mut ws, &mut seq, "welcome").await?;
+    let (mut ws, mut seq, welcome_frame) = handshake(hub_address, config, tls::HANDSHAKE_TIMEOUT).await?;
+    let hub_node_id = welcome_frame.node_id.clone();
     let (Welcome { roster }, welcome_epoch) = match (welcome_frame.payload, welcome_frame.epoch) {
         (Message::Welcome(welcome), epoch) => (welcome, epoch),
         (Message::Refused(refused), _) => return Ok(SessionOutcome::Refused(refused.code)),
         (other, _) => anyhow::bail!("hub sent {other:?} instead of a welcome"),
     };
     let known_epoch = state.epoch();
-    if known_epoch > 0 && is_implausible_epoch(welcome_epoch, known_epoch) {
-        error!(welcome_epoch, known_epoch, "implausible hub epoch rejected");
+    if is_stale_epoch(welcome_epoch, known_epoch) || (known_epoch > 0 && is_implausible_epoch(welcome_epoch, known_epoch)) {
+        state.stale_rejections.fetch_add(1, Ordering::Relaxed);
+        error!(welcome_epoch, known_epoch, "stale or implausible hub epoch rejected");
         return Ok(SessionOutcome::StaleAuthority);
     }
-    state.note_epoch(welcome_epoch);
+    confirm_authority(config, hub_address, welcome_epoch, &hub_node_id).await?;
+    state.note_epoch(welcome_epoch)?;
     let entries = roster.len();
     *lock(&state.roster) = roster;
     info!(hub = %hub_address, entries, epoch = welcome_epoch, "hub backbone established");
     drain_step_results(&mut ws, welcome_epoch, &node_id, &mut seq, outbox).await?;
     let mut pressure_tick = tokio::time::interval(PRESSURE_REPORT_INTERVAL);
     pressure_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut authority_tick = tokio::time::interval(Duration::from_secs(1));
+    authority_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
             incoming = recv_envelope(&mut ws) => {
                 let Some(frame) = incoming.context("read hub frame")? else {
                     return Ok(SessionOutcome::Established);
                 };
-                if is_stale_epoch(frame.epoch, state.epoch()) {
+                confirm_authority(config, hub_address, welcome_epoch, &hub_node_id).await?;
+                if frame.node_id != hub_node_id || frame.epoch != welcome_epoch {
                     state.stale_rejections.fetch_add(1, Ordering::Relaxed);
-                    error!(frame_epoch = frame.epoch, known_epoch = state.epoch(), "stale-epoch hub frame rejected; dropping the session");
-                    return Ok(SessionOutcome::StaleAuthority);
-                }
-                if is_implausible_epoch(frame.epoch, state.epoch()) {
-                    error!(frame_epoch = frame.epoch, known_epoch = state.epoch(), "implausible hub epoch rejected; dropping the session");
                     return Ok(SessionOutcome::StaleAuthority);
                 }
                 if !seq.observe(frame.seq) {
@@ -409,7 +468,12 @@ async fn session(
                         tracing::debug!(removed, up_to = ack.up_to, kind = %ack.kind, "hub acked outbox rows");
                     }
                     Message::StepDispatch(dispatch) => {
-                        if dispatch_tx.send(dispatch).is_err() {
+                        let authority = HubRecord {
+                            node_id: hub_node_id.clone(),
+                            address: hub_address.to_owned(),
+                            epoch: welcome_epoch,
+                        };
+                        if dispatch_tx.send((dispatch, authority)).is_err() {
                             error!("step dispatch executor gone; ending the session");
                             return Ok(SessionOutcome::Established);
                         }
@@ -469,6 +533,7 @@ async fn session(
             outbound = outgoing.recv() => {
                 match outbound {
                     Some(batch) => {
+                        confirm_authority(config, hub_address, welcome_epoch, &hub_node_id).await?;
                         let envelope = envelope_for(state.epoch(), &node_id, &mut seq, Message::TelemetryBatch(batch));
                         send_envelope(&mut ws, &envelope).await?;
                     }
@@ -478,6 +543,7 @@ async fn session(
             result = result_rx.recv() => {
                 match result {
                     Ok(result) => {
+                        confirm_authority(config, hub_address, welcome_epoch, &hub_node_id).await?;
                         let envelope = envelope_for(state.epoch(), &node_id, &mut seq, Message::StepResult(result));
                         send_envelope(&mut ws, &envelope).await?;
                     },
@@ -490,6 +556,7 @@ async fn session(
             fetch_result = fetch_rx.recv() => {
                 match fetch_result {
                     Ok(result) => {
+                        confirm_authority(config, hub_address, welcome_epoch, &hub_node_id).await?;
                         let envelope = envelope_for(state.epoch(), &node_id, &mut seq, Message::WeightFetchResult(result));
                         send_envelope(&mut ws, &envelope).await?;
                     }
@@ -499,8 +566,12 @@ async fn session(
                     Err(broadcast::error::RecvError::Closed) => return Ok(SessionOutcome::Established),
                 }
             }
+            _ = authority_tick.tick() => {
+                confirm_authority(config, hub_address, welcome_epoch, &hub_node_id).await?;
+            }
             _ = pressure_tick.tick() => {
                 if let Some(store) = &config.pressure {
+                    confirm_authority(config, hub_address, welcome_epoch, &hub_node_id).await?;
                     if let Some(sample) = pressure_sample(store) {
                         let envelope = envelope_for(state.epoch(), &node_id, &mut seq, Message::StoragePressure(sample));
                         send_envelope(&mut ws, &envelope).await?;
@@ -554,6 +625,49 @@ fn apply_update(state: &NodeState, update: &RosterUpdate) {
     }
     for node_id in &update.revoked {
         roster.retain(|entry| entry.node_id != *node_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aankh_protocol::Challenge;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn handshake_times_out_while_waiting_for_challenge_or_welcome() -> Result<()> {
+        for send_challenge in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let hub_key = NodeKey::generate();
+            let address = tls::format_address(&listener.local_addr()?.to_string(), &hub_key.public_hex());
+            let acceptor = tls::acceptor(&hub_key)?;
+            let server = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await?;
+                let mut ws = tls::accept(&acceptor, stream, None).await?;
+                let mut seq = SeqState::default();
+                next_frame(&mut ws, &mut seq, "hello").await?;
+                if send_challenge {
+                    let challenge = Message::Challenge(Challenge { nonce: "00".repeat(32) });
+                    send_envelope(&mut ws, &envelope_for(1, &hub_key.node_id(), &mut seq, challenge)).await?;
+                    next_frame(&mut ws, &mut seq, "auth").await?;
+                }
+                let _ = recv_envelope(&mut ws).await;
+                Ok::<_, anyhow::Error>(())
+            });
+            let config = NodeClientConfig {
+                hub_address: address.clone(),
+                storage_address: None,
+                node_key: NodeKey::generate(),
+                name: None,
+                tags: vec![],
+                weights: None,
+                pressure: None,
+            };
+            let result = handshake(&address, &config, Duration::from_millis(250)).await;
+            assert!(result.is_err_and(|error| error.to_string().contains("timed out")));
+            server.await??;
+        }
+        Ok(())
     }
 }
 

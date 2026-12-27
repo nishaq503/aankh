@@ -28,7 +28,7 @@ pub(crate) async fn engine_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
         .await
         .context("engine /api/v1/models")?;
     let status = response.status();
-    let value: serde_json::Value = response.json().await.context("engine /api/v1/models body")?;
+    let value: serde_json::Value = shared::response_json(response).await.context("engine /api/v1/models body")?;
     if !status.is_success() {
         anyhow::bail!("engine /api/v1/models returned {status}");
     }
@@ -78,7 +78,7 @@ pub(crate) async fn engine_load(shared: &Shared, model: &str) -> Result<()> {
         .await
         .context("engine /api/v1/models/load")?;
     let status = response.status();
-    let value: serde_json::Value = response.json().await.context("engine load body")?;
+    let value: serde_json::Value = shared::response_json(response).await.context("engine load body")?;
     if !status.is_success() {
         anyhow::bail!("engine /api/v1/models/load returned {status}");
     }

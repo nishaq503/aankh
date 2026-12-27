@@ -1,4 +1,5 @@
 use std::net::IpAddr;
+use std::path::Path;
 
 use aankh_protocol::telemetry::ModelInfo;
 use aankh_protocol::telemetry::ModelState;
@@ -130,23 +131,25 @@ pub enum SpecError {
     AttachWithoutAddress,
     #[error("attach-mode engine address is not a valid URL")]
     AttachAddressInvalid,
-    #[error("attach-mode engine address must use http:// or https://")]
+    #[error("attach-mode engine address must use http://, https://, or unix://")]
     AttachAddressScheme,
     #[error("attach-mode engine address must target localhost or a loopback IP")]
     AttachAddressNotLoopback,
 }
 
 fn validate_attach_address(address: &str) -> Result<(), SpecError> {
+    if let Some(path) = address.strip_prefix("unix://") {
+        if !Path::new(path).is_absolute() || path.contains(['?', '#', '\0']) || path == "/" {
+            return Err(SpecError::AttachAddressInvalid);
+        }
+        return Ok(());
+    }
     let url = reqwest::Url::parse(address).map_err(|_| SpecError::AttachAddressInvalid)?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(SpecError::AttachAddressScheme);
     }
     let host = url.host_str().ok_or(SpecError::AttachAddressInvalid)?;
-    if host.eq_ignore_ascii_case("localhost") {
-        return Ok(());
-    }
-    let ip = host.parse::<IpAddr>().map_err(|_| SpecError::AttachAddressNotLoopback)?;
-    if ip.is_loopback() {
+    if host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()) {
         return Ok(());
     }
     Err(SpecError::AttachAddressNotLoopback)
@@ -292,7 +295,7 @@ mod tests {
         assert!(matches!(spec.validate(), Err(SpecError::AttachWithoutAddress)));
 
         let mut value = base;
-        value["address"] = serde_json::json!("http://127.0.0.1:8080");
+        value["address"] = serde_json::json!("unix:///tmp/private/engine.sock");
         let deserialized = serde_json::from_value::<EngineSpec>(value);
         assert!(deserialized.is_ok(), "deserialize attach spec with address: {:?}", deserialized.as_ref().err());
         let Ok(spec) = deserialized else { return };

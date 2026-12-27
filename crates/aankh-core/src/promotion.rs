@@ -132,7 +132,6 @@ pub fn local_wire_address_for(bind: &str, public_key_hex: &str) -> Result<String
 pub enum HandoffChannel {
     Direct,
     Storage,
-    Outbox,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,18 +151,22 @@ pub struct PromoteRequest<'a> {
 
 pub async fn promote(request: PromoteRequest<'_>) -> Result<PromotionReport> {
     let node_id = request.key.node_id();
-    let (channel, epoch, snapshot_json) = acquire(request.old_hub, request.storage, request.data_dir, request.key).await?;
+    let address = tls::parse_address(request.hub_address).context("parse promoted hub address")?;
+    ensure!(
+        !address.authority.is_empty() && aankh_protocol::derive_node_id(&address.public_key) == node_id,
+        "promoted hub address must pin the candidate key"
+    );
+    let (channel, epoch, snapshot_json) = acquire(request.old_hub, request.storage, request.key).await?;
     let record = HubRecord {
         node_id: node_id.clone(),
         address: request.hub_address.to_owned(),
         epoch,
     };
     let base_epoch = epoch.saturating_sub(1);
-    if let Some(snapshot_json) = snapshot_json.as_deref() {
-        apply_snapshot(request.data_dir, snapshot_json)?;
-    }
+    let snapshot = snapshot_json.as_deref().map(stage_snapshot).transpose()?;
     let record_published = match wire::storage::cas_record(request.storage, request.key, base_epoch, &record, STORAGE_TIMEOUT).await {
-        Ok(CasOutcome::Swapped(epoch)) => {
+        Ok(CasOutcome::Swapped(swapped_epoch)) => {
+            ensure!(swapped_epoch == epoch, "storage confirmed a different hub epoch");
             info!(epoch, "current-hub record swapped at storage");
             true
         }
@@ -171,11 +174,13 @@ pub async fn promote(request: PromoteRequest<'_>) -> Result<PromotionReport> {
             anyhow::bail!("epoch conflict: epoch {base_epoch} is already held; another promotion won the arbitration");
         }
         Ok(CasOutcome::Refused(code)) => anyhow::bail!("storage refused the record swap: {code}"),
-        Err(error) => {
-            warn!(%error, "storage unreachable; the record publication defers to replication healing");
-            false
-        }
+        Err(error) => return Err(error).context("current hub authority arbitration failed"),
     };
+    confirm_record(request.storage, request.key, &record).await?;
+    if let Some(snapshot) = snapshot.as_ref() {
+        apply_snapshot(request.data_dir, snapshot)?;
+    }
+    confirm_record(request.storage, request.key, &record).await?;
     let claim = HubClaim {
         node_id,
         address: request.hub_address.to_owned(),
@@ -190,37 +195,60 @@ pub async fn promote(request: PromoteRequest<'_>) -> Result<PromotionReport> {
     })
 }
 
-fn apply_snapshot(data_dir: &Path, snapshot_json: &str) -> Result<()> {
+async fn confirm_record(storage: &str, key: &NodeKey, expected: &HubRecord) -> Result<()> {
+    let current = wire::storage::discover(storage, key, STORAGE_TIMEOUT)
+        .await
+        .context("confirm promoted hub authority")?;
+    ensure!(current.as_ref() == Some(expected), "promoted hub authority changed or is unavailable");
+    Ok(())
+}
+
+fn stage_snapshot(snapshot_json: &str) -> Result<HubSnapshot> {
     let snapshot: HubSnapshot = serde_json::from_str(snapshot_json).context("parse the acquired hub snapshot")?;
+    let hub_state = HubState::open(Path::new(":memory:")).context("stage hub state")?;
+    hub_state.restore(&snapshot).context("validate the acquired hub state")?;
+    let roster = RosterStore::open(Path::new(":memory:")).context("stage roster")?;
+    roster.replace(&snapshot.registry).context("validate the acquired roster")?;
+    Ok(snapshot)
+}
+
+fn apply_snapshot(data_dir: &Path, snapshot: &HubSnapshot) -> Result<()> {
     let hub_state = HubState::open(&crate::hub_state::db_path(data_dir)).context("open the local hub state db")?;
-    hub_state.restore(&snapshot).context("restore the acquired hub state")?;
+    hub_state.restore(snapshot).context("restore the acquired hub state")?;
     let roster = RosterStore::open(&crate::roster::db_path(data_dir)).context("open the local roster db")?;
     roster.replace(&snapshot.registry).context("replace the local roster")
 }
 
-async fn acquire(old_hub: Option<&str>, storage: &str, data_dir: &Path, key: &NodeKey) -> Result<(HandoffChannel, u64, Option<String>)> {
+async fn acquire(old_hub: Option<&str>, storage: &str, key: &NodeKey) -> Result<(HandoffChannel, u64, Option<String>)> {
     if let Some(hub_address) = old_hub {
-        match handoff_from_hub(hub_address, key).await {
-            Ok(Some((epoch, snapshot_json))) => {
-                info!(hub = %hub_address, epoch, "direct handoff acquired");
-                return Ok((HandoffChannel::Direct, epoch.saturating_add(1), Some(snapshot_json)));
+        let current = wire::storage::discover(storage, key, STORAGE_TIMEOUT)
+            .await
+            .context("confirm the old hub authority")?;
+        let address = tls::parse_address(hub_address).context("parse the old hub address")?;
+        if let Some(record) = current.filter(|record| record.address == hub_address && record.node_id == aankh_protocol::derive_node_id(&address.public_key)) {
+            match handoff_from_hub(hub_address, key).await {
+                Ok(Some((epoch, snapshot_json))) if epoch == record.epoch => {
+                    info!(hub = %hub_address, epoch, "direct handoff acquired");
+                    return Ok((HandoffChannel::Direct, epoch.saturating_add(1), Some(snapshot_json)));
+                }
+                Ok(Some(_)) => warn!(hub = %hub_address, "the old hub handoff epoch does not match storage"),
+                Ok(None) => warn!(hub = %hub_address, "the old hub refused the handoff; falling back to storage"),
+                Err(error) => warn!(%error, hub = %hub_address, "direct handoff failed; falling back to storage"),
             }
-            Ok(None) => warn!(hub = %hub_address, "the old hub refused the handoff; falling back to storage"),
-            Err(error) => warn!(%error, hub = %hub_address, "direct handoff failed; falling back to storage"),
+        } else {
+            warn!(hub = %hub_address, "the old hub is not the current storage authority");
         }
     }
-    match wire::storage::fetch_state(storage, key, STORAGE_TIMEOUT).await {
-        Ok(state) => {
-            let epoch = state.record.map_or(wire::hub::INITIAL_EPOCH, |record| record.epoch.saturating_add(1));
-            info!(epoch, has_snapshot = state.snapshot_json.is_some(), "storage fallback acquired");
-            return Ok((HandoffChannel::Storage, epoch, state.snapshot_json));
-        }
-        Err(error) => warn!(%error, "storage fallback failed; the node-outbox last resort promotes from buffered state"),
-    }
-    let last_known = read_last_epoch(&epoch_path(data_dir))?;
-    let epoch = last_known.saturating_add(1);
-    info!(epoch, "promoting from the node-outbox last resort");
-    Ok((HandoffChannel::Outbox, epoch, None))
+    let state = wire::storage::fetch_state(storage, key, STORAGE_TIMEOUT)
+        .await
+        .context("acquire hub state from storage")?;
+    ensure!(
+        state.record.is_some() == state.snapshot_json.is_some(),
+        "current hub record and snapshot are incomplete"
+    );
+    let epoch = state.record.map_or(wire::hub::INITIAL_EPOCH, |record| record.epoch.saturating_add(1));
+    info!(epoch, has_snapshot = state.snapshot_json.is_some(), "storage fallback acquired");
+    Ok((HandoffChannel::Storage, epoch, state.snapshot_json))
 }
 
 async fn handoff_from_hub(hub_address: &str, key: &NodeKey) -> Result<Option<(u64, String)>> {
@@ -262,6 +290,9 @@ async fn handoff_inner(hub_address: &str, key: &NodeKey) -> Result<Option<(u64, 
     });
     wire::send_envelope(&mut ws, &wire::envelope_for(0, &node_id, &mut seq, auth)).await?;
     let welcome_frame = wire::next_frame(&mut ws, &mut seq, "welcome").await?;
+    let hub_id = aankh_protocol::derive_node_id(&tls::parse_address(hub_address)?.public_key);
+    ensure!(welcome_frame.node_id == hub_id, "the old hub welcome has a different identity");
+    let welcome_epoch = welcome_frame.epoch;
     match welcome_frame.payload {
         Message::Welcome(_) => {}
         Message::Refused(refused) => {
@@ -272,8 +303,13 @@ async fn handoff_inner(hub_address: &str, key: &NodeKey) -> Result<Option<(u64, 
     }
     wire::send_envelope(&mut ws, &wire::envelope_for(0, &node_id, &mut seq, Message::HubHandoffRequest)).await?;
     let response = wire::next_frame(&mut ws, &mut seq, "hub handoff").await?;
+    ensure!(
+        response.node_id == hub_id && response.epoch == welcome_epoch,
+        "the old hub handoff authority changed"
+    );
     match response.payload {
-        Message::HubHandoff(handoff) => Ok(Some((handoff.epoch, handoff.snapshot_json))),
+        Message::HubHandoff(handoff) if handoff.epoch == welcome_epoch => Ok(Some((handoff.epoch, handoff.snapshot_json))),
+        Message::HubHandoff(_) => anyhow::bail!("the old hub handoff epoch does not match its welcome"),
         Message::Refused(refused) => {
             info!(code = %refused.code, "the old hub refused the handoff request");
             Ok(None)
@@ -316,16 +352,21 @@ impl HubCapability {
                     None
                 }
             };
-            let claim_epoch = claim.as_ref().filter(|claim| claim.node_id == node_id).map(|claim| claim.epoch);
-            let serving_epoch = serving.as_ref().map(|serving| serving.epoch);
-            let desired = match &record {
-                Ok(Some(record)) if record.node_id == node_id => Some(record.epoch),
-                Ok(Some(record)) => claim_epoch.filter(|epoch| *epoch > record.epoch),
-                Ok(None) => claim_epoch,
-                Err(error) => {
-                    debug!(%error, "storage unreachable; hub authority arbitration degraded");
-                    serving_epoch.or(claim_epoch)
+            let desired = match (&record, claim.as_ref()) {
+                (Ok(Some(record)), Some(claim))
+                    if record.node_id == node_id
+                        && record.address == self.hub_address
+                        && claim.node_id == node_id
+                        && claim.address == record.address
+                        && claim.epoch == record.epoch =>
+                {
+                    Some(record.epoch)
                 }
+                (Err(error), _) => {
+                    debug!(%error, "storage unreachable; hub authority cannot be confirmed");
+                    None
+                }
+                _ => None,
             };
             let restart = match (serving.as_ref(), desired) {
                 (None, Some(epoch)) => Some(epoch),
@@ -338,7 +379,10 @@ impl HubCapability {
                 } else {
                     "the hub epoch moved"
                 };
-                stop_serving(&mut serving, &self.data_dir, reason);
+                stop_serving(&mut serving, reason);
+                if desired.is_none() && matches!(record, Ok(Some(_))) {
+                    clear_claim(&self.data_dir);
+                }
             }
             if let Some(epoch) = restart {
                 match self.start_serving(epoch).await {
@@ -350,7 +394,8 @@ impl HubCapability {
             if let Some(epoch) = serving_epoch
                 && self.replicate_once(epoch).await
             {
-                stop_serving(&mut serving, &self.data_dir, "replication refused: stale authority");
+                stop_serving(&mut serving, "replication refused: stale authority");
+                clear_claim(&self.data_dir);
             }
         }
     }
@@ -362,8 +407,8 @@ impl HubCapability {
             epoch,
             key: self.node_key.clone(),
         };
-        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
+        let (event_tx, event_rx) = mpsc::channel(128);
         let (provenance_tx, provenance_rx) = mpsc::unbounded_channel::<Message>();
         let engine = Arc::new(
             RunEngine::new(Arc::clone(&self.hub_state), self.engine_config, dispatch_tx)
@@ -373,7 +418,7 @@ impl HubCapability {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::new();
         tasks.push(tokio::spawn(engine.run(event_rx)));
-        tasks.push(tokio::spawn(drain_provenance(provenance_rx, Arc::clone(&self.outbox))));
+        tasks.push(tokio::spawn(drain_provenance(provenance_rx, Arc::clone(&self.outbox), epoch)));
         let roster = Arc::clone(&self.roster);
         let hub_state = Arc::clone(&self.hub_state);
         tasks.push(tokio::spawn(async move {
@@ -418,9 +463,9 @@ impl HubCapability {
     }
 }
 
-async fn drain_provenance(mut provenance_rx: mpsc::UnboundedReceiver<Message>, outbox: Arc<Outbox>) {
+async fn drain_provenance(mut provenance_rx: mpsc::UnboundedReceiver<Message>, outbox: Arc<Outbox>, epoch: u64) {
     while let Some(message) = provenance_rx.recv().await {
-        match serde_json::to_string(&message) {
+        match serde_json::to_string(&(epoch, message)) {
             Ok(text) => {
                 if let Err(error) = outbox.push(DEST_STORAGE, KIND_PROVENANCE, text).and_then(|id| outbox.commit().map(|_| id)) {
                     error!(%error, "provenance row not queued");
@@ -431,7 +476,7 @@ async fn drain_provenance(mut provenance_rx: mpsc::UnboundedReceiver<Message>, o
     }
 }
 
-fn stop_serving(serving: &mut Option<Serving>, data_dir: &Path, reason: &str) {
+fn stop_serving(serving: &mut Option<Serving>, reason: &str) {
     let Some(current) = serving.take() else {
         return;
     };
@@ -439,6 +484,5 @@ fn stop_serving(serving: &mut Option<Serving>, data_dir: &Path, reason: &str) {
     for task in current.tasks {
         task.abort();
     }
-    clear_claim(data_dir);
     error!(epoch = current.epoch, reason, "hub capability demoted");
 }

@@ -37,8 +37,8 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 struct Harness {
     root: PathBuf,
     hub_state: Arc<HubState>,
-    dispatch_tx: mpsc::UnboundedSender<(String, Message)>,
-    dispatch_rx: mpsc::UnboundedReceiver<(String, Message)>,
+    dispatch_tx: mpsc::Sender<(String, Message)>,
+    dispatch_rx: mpsc::Receiver<(String, Message)>,
 }
 
 fn scratch_dir(name: &str) -> Result<PathBuf> {
@@ -48,16 +48,16 @@ fn scratch_dir(name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn connect(event_tx: &mpsc::UnboundedSender<HubEvent>) -> Result<()> {
-    event_tx.send(HubEvent::NodeConnected(NODE.to_owned())).context("send connect event")
+fn connect(event_tx: &mpsc::Sender<HubEvent>) -> Result<()> {
+    event_tx.try_send(HubEvent::NodeConnected(NODE.to_owned())).context("send connect event")
 }
 
-fn send(event_tx: &mpsc::UnboundedSender<HubEvent>, result: StepResult) -> Result<()> {
+fn send(event_tx: &mpsc::Sender<HubEvent>, result: StepResult) -> Result<()> {
     send_from(event_tx, NODE, result)
 }
 
-fn send_from(event_tx: &mpsc::UnboundedSender<HubEvent>, node_id: &str, result: StepResult) -> Result<()> {
-    event_tx.send(HubEvent::StepResult(node_id.to_owned(), result)).context("send step result")
+fn send_from(event_tx: &mpsc::Sender<HubEvent>, node_id: &str, result: StepResult) -> Result<()> {
+    event_tx.try_send(HubEvent::StepResult(node_id.to_owned(), result)).context("send step result")
 }
 
 fn fake_engine(name: &str, health: HealthRecord, models: Vec<ModelInfo>) -> EngineRecord {
@@ -91,14 +91,14 @@ fn seed_telemetry(hub_state: &HubState, node_id: &str, seq: u64, engines: Vec<En
     Ok(())
 }
 
-type EngineBundle = (Arc<RunEngine>, mpsc::UnboundedSender<HubEvent>, JoinHandle<()>);
+type EngineBundle = (Arc<RunEngine>, mpsc::Sender<HubEvent>, JoinHandle<()>);
 
 impl Harness {
     fn new(name: &str) -> Result<Self> {
         let root = scratch_dir(name).context("create scratch dir")?;
         let hub_state = Arc::new(HubState::open(&db_path(&root)).context("open hub state db")?);
         seed_telemetry(&hub_state, NODE, 1, vec![fake_engine("fake-engine", HealthRecord::ready(), vec![])])?;
-        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+        let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
         Ok(Self {
             root,
             hub_state,
@@ -108,7 +108,7 @@ impl Harness {
     }
 
     fn build_engine(&self, node_step_cap: usize) -> Result<EngineBundle> {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(128);
         let config = RunEngineConfig {
             tick: Duration::from_millis(20),
             retry_delay: Duration::from_millis(10),
@@ -734,7 +734,7 @@ async fn retry_migrates_to_another_eligible_node() -> Result<()> {
     let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
     connect(&event_tx)?;
     event_tx
-        .send(HubEvent::NodeConnected(BACKUP.to_owned()))
+        .try_send(HubEvent::NodeConnected(BACKUP.to_owned()))
         .with_context(|| format!("connect {BACKUP}"))?;
     let mut fragile = step_def("fragile", "fragile");
     fragile.max_attempts = Some(3);

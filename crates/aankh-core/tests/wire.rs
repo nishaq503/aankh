@@ -18,6 +18,7 @@ use aankh_core::hub_state::HubState;
 use aankh_core::hub_state::db_path;
 use aankh_core::identity::NodeKey;
 use aankh_core::outbox::DEST_HUB;
+use aankh_core::outbox::KIND_STEP;
 use aankh_core::outbox::KIND_TELEMETRY;
 use aankh_core::outbox::Outbox;
 use aankh_core::outbox::OutboxConfig;
@@ -51,6 +52,8 @@ use aankh_protocol::RosterEntry;
 use aankh_protocol::RosterOutcome;
 use aankh_protocol::RosterUpdate;
 use aankh_protocol::SeqState;
+use aankh_protocol::StepDispatch;
+use aankh_protocol::StepResult;
 use aankh_protocol::StoragePressure;
 use aankh_protocol::TelemetryBatch;
 use aankh_protocol::TelemetrySample;
@@ -165,8 +168,9 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
     };
-    let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
+    let (event_tx, mut event_rx) = mpsc::channel(128);
+    tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let _dispatch_tx = dispatch_tx;
@@ -176,11 +180,45 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
     Ok(tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex()))
 }
 
-fn spawn_node(hub_address: &str, key: NodeKey, name: &str, outbox: Arc<Outbox>, outgoing: mpsc::Receiver<TelemetryBatch>) -> Arc<node::NodeState> {
+fn spawn_node(hub_address: &str, key: NodeKey, name: &str, outbox: Arc<Outbox>, outgoing: mpsc::Receiver<TelemetryBatch>) -> Result<Arc<node::NodeState>> {
+    spawn_node_at_epoch(hub_address, key, name, outbox, outgoing, hub::INITIAL_EPOCH)
+}
+
+fn start_node_storage(hub_address: &str, key: &NodeKey, name: &str, epoch: u64) -> Result<(String, Arc<wire::storage::StorageStore>)> {
+    let root = scratch_dir(&format!("storage-fixture-{}", key.node_id()))?;
+    let store = Arc::new(wire::storage::StorageStore::open(&wire::storage::db_path(&root))?);
+    store.set_roster(&[entry(key, name)])?;
+    let address = tls::parse_address(hub_address)?;
+    store.set_hub_record(&HubRecord {
+        node_id: aankh_protocol::derive_node_id(&address.public_key),
+        address: hub_address.to_owned(),
+        epoch,
+    })?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let storage_key = NodeKey::generate();
+    let storage_address = tls::format_address(&listener.local_addr()?.to_string(), &storage_key.public_hex());
+    let listener = TcpListener::from_std(listener)?;
+    let serve_store = Arc::clone(&store);
+    tokio::spawn(async move {
+        let _ = wire::storage::serve(listener, serve_store, &storage_key).await;
+    });
+    Ok((storage_address, store))
+}
+
+fn spawn_node_at_epoch(
+    hub_address: &str,
+    key: NodeKey,
+    name: &str,
+    outbox: Arc<Outbox>,
+    outgoing: mpsc::Receiver<TelemetryBatch>,
+    epoch: u64,
+) -> Result<Arc<node::NodeState>> {
+    let (storage_address, _) = start_node_storage(hub_address, &key, name, epoch)?;
     let state = Arc::new(node::NodeState::default());
     let config = node::NodeClientConfig {
         hub_address: hub_address.to_owned(),
-        storage_address: None,
+        storage_address: Some(storage_address),
         node_key: key,
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
@@ -189,7 +227,7 @@ fn spawn_node(hub_address: &str, key: NodeKey, name: &str, outbox: Arc<Outbox>, 
     };
     let runner: StepRunner = Arc::new(|_request: StepRequest| -> StepFuture { Box::pin(async { StepExecution::success("unused") }) });
     tokio::spawn(node::run(config, Arc::clone(&state), outbox, outgoing, runner));
-    state
+    Ok(state)
 }
 
 async fn raw_hello_refusal(hub_address: &str, hello: Hello) -> Option<RefusalCode> {
@@ -233,7 +271,7 @@ async fn admitted_node_welcomes_with_full_roster() -> Result<()> {
     let hub_state = open_hub_state(&root)?;
     let hub_address = start_hub(Arc::clone(&roster), &hub_key, hub_state).await?;
     let (_tx, rx) = mpsc::channel(8);
-    let state = spawn_node(&hub_address, node_key, "rig-2", test_outbox()?, rx);
+    let state = spawn_node(&hub_address, node_key, "rig-2", test_outbox()?, rx)?;
 
     let established = wait_until(|| state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
     ensure!(established, "node never welcomed: refusal {:?}", state.last_refusal());
@@ -256,7 +294,7 @@ async fn roster_update_propagates_to_connected_nodes() -> Result<()> {
     let hub_state = open_hub_state(&root)?;
     let hub_address = start_hub(Arc::clone(&roster), &hub_key, hub_state).await?;
     let (_tx, rx) = mpsc::channel(8);
-    let state = spawn_node(&hub_address, rig1_key, "rig-1", test_outbox()?, rx);
+    let state = spawn_node(&hub_address, rig1_key, "rig-1", test_outbox()?, rx)?;
 
     let established = wait_until(|| state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
     ensure!(established, "rig-1 never welcomed: refusal {:?}", state.last_refusal());
@@ -281,9 +319,9 @@ async fn revocation_propagates_and_kicks_the_live_node() -> Result<()> {
     let hub_state = open_hub_state(&root)?;
     let hub_address = start_hub(Arc::clone(&roster), &hub_key, hub_state).await?;
     let (_tx1, rx1) = mpsc::channel(8);
-    let state1 = spawn_node(&hub_address, rig1_key, "rig-1", test_outbox()?, rx1);
+    let state1 = spawn_node(&hub_address, rig1_key, "rig-1", test_outbox()?, rx1)?;
     let (_tx2, rx2) = mpsc::channel(8);
-    let state2 = spawn_node(&hub_address, rig2_key, "rig-2", test_outbox()?, rx2);
+    let state2 = spawn_node(&hub_address, rig2_key, "rig-2", test_outbox()?, rx2)?;
     let both = wait_until(|| state1.epoch() == hub::INITIAL_EPOCH && state2.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
     ensure!(both, "nodes never welcomed: {:?} {:?}", state1.last_refusal(), state2.last_refusal());
 
@@ -352,7 +390,7 @@ async fn unadmitted_node_is_discovery_only() -> Result<()> {
     let hub_state = open_hub_state(&root)?;
     let hub_address = start_hub(Arc::clone(&roster), &hub_key, hub_state).await?;
     let (_tx, rx) = mpsc::channel(8);
-    let state = spawn_node(&hub_address, outsider_key, "outsider", test_outbox()?, rx);
+    let state = spawn_node(&hub_address, outsider_key, "outsider", test_outbox()?, rx)?;
 
     let refused = wait_until(|| state.last_refusal() == Some(RefusalCode::NotAdmitted), TEST_TIMEOUT).await;
     ensure!(refused, "outsider never refused: {:?}", state.last_refusal());
@@ -398,6 +436,7 @@ async fn stale_epoch_hub_frames_are_rejected() -> Result<()> {
     let hub_key = NodeKey::generate();
     let hub_address = tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex());
     let acceptor = tls::acceptor(&hub_key)?;
+    let hub_id = hub_key.node_id();
     let (obs_tx, mut obs_rx) = mpsc::channel(4);
     tokio::spawn(async move {
         let Ok((stream, _peer)) = listener.accept().await else {
@@ -417,7 +456,7 @@ async fn stale_epoch_hub_frames_are_rejected() -> Result<()> {
             send_raw(
                 &mut ws,
                 5,
-                "fake-hub",
+                &hub_id,
                 2,
                 Message::Welcome(Welcome {
                     roster: vec![entry(&hub_key, "hub-rig")],
@@ -434,7 +473,7 @@ async fn stale_epoch_hub_frames_are_rejected() -> Result<()> {
             send_raw(
                 &mut ws,
                 3,
-                "fake-hub",
+                &hub_id,
                 3,
                 Message::RosterUpdate(RosterUpdate {
                     added: vec![rogue],
@@ -448,7 +487,7 @@ async fn stale_epoch_hub_frames_are_rejected() -> Result<()> {
     });
     let node_key = NodeKey::generate();
     let (_tx, rx) = mpsc::channel(8);
-    let state = spawn_node(&hub_address, node_key, "rig-x", test_outbox()?, rx);
+    let state = spawn_node_at_epoch(&hub_address, node_key, "rig-x", test_outbox()?, rx, 5)?;
 
     let stale = wait_until(|| state.stale_rejections() >= 1, TEST_TIMEOUT).await;
     ensure!(stale, "stale-epoch frame was not rejected");
@@ -457,6 +496,301 @@ async fn stale_epoch_hub_frames_are_rejected() -> Result<()> {
     ensure!(state.epoch() == 5, "epoch must come from the welcome");
     let dropped = tokio::time::timeout(Duration::from_secs(5), obs_rx.recv()).await.ok().flatten();
     ensure!(dropped == Some(true), "the node must drop the session with a stale-epoch hub: {dropped:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn persisted_epoch_rejects_stale_welcome_before_redelivery() -> Result<()> {
+    let root = scratch_dir("persisted-epoch")?;
+    let epoch_path = aankh_core::promotion::epoch_path(&root);
+    aankh_core::promotion::write_last_epoch(&epoch_path, 5)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let hub_key = NodeKey::generate();
+    let hub_id = hub_key.node_id();
+    let address = tls::format_address(&listener.local_addr()?.to_string(), &hub_key.public_hex());
+    let acceptor = tls::acceptor(&hub_key)?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut ws = tls::accept(&acceptor, stream, None).await?;
+        recv_raw(&mut ws).await.context("hello")?;
+        send_raw(&mut ws, 4, &hub_id, 1, Message::Challenge(Challenge { nonce: "00".repeat(32) })).await;
+        recv_raw(&mut ws).await.context("auth")?;
+        send_raw(&mut ws, 4, &hub_id, 2, Message::Welcome(Welcome { roster: vec![] })).await;
+        let received = tokio::time::timeout(Duration::from_secs(2), recv_raw(&mut ws)).await?;
+        Ok::<_, anyhow::Error>(received)
+    });
+    let outbox = test_outbox()?;
+    let result = StepResult {
+        run_id: "run".to_owned(),
+        step_id: "step".to_owned(),
+        attempt: 1,
+        dispatch_id: "dispatch".to_owned(),
+        output: Some("result".to_owned()),
+        port: None,
+        error: None,
+        request: None,
+        outbox_id: 0,
+    };
+    outbox.push(DEST_HUB, KIND_STEP, serde_json::to_string(&result)?)?;
+    outbox.commit()?;
+    let state = Arc::new(node::NodeState::default());
+    state.set_epoch_file(epoch_path)?;
+    ensure!(state.epoch() == 5, "persisted epoch was not restored");
+    let config = node::NodeClientConfig {
+        hub_address: address,
+        storage_address: None,
+        node_key: NodeKey::generate(),
+        name: None,
+        tags: vec![],
+        weights: None,
+        pressure: None,
+    };
+    let (_tx, rx) = mpsc::channel(8);
+    let runner: StepRunner = Arc::new(|_request: StepRequest| -> StepFuture { Box::pin(async { StepExecution::success("unused") }) });
+    let node_task = tokio::spawn(node::run(config, Arc::clone(&state), Arc::clone(&outbox), rx, runner));
+    ensure!(server.await??.is_none(), "stale hub received a queued step result");
+    ensure!(state.stale_rejections() > 0 && state.epoch() == 5, "stale welcome was accepted");
+    ensure!(outbox.pending(DEST_HUB, KIND_STEP, 1)?.len() == 1, "queued result was lost");
+    node_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn storage_record_rejects_a_different_hub_at_the_same_epoch() -> Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let hub_key = NodeKey::generate();
+    let hub_id = hub_key.node_id();
+    let address = tls::format_address(&listener.local_addr()?.to_string(), &hub_key.public_hex());
+    let node_key = NodeKey::generate();
+    let (storage_address, store) = start_node_storage(&address, &node_key, "node", 1)?;
+    let current = NodeKey::generate();
+    store.set_hub_record(&HubRecord {
+        node_id: current.node_id(),
+        address: tls::format_address("127.0.0.1:1", &current.public_hex()),
+        epoch: 1,
+    })?;
+    let acceptor = tls::acceptor(&hub_key)?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut ws = tls::accept(&acceptor, stream, None).await?;
+        recv_raw(&mut ws).await.context("hello")?;
+        send_raw(&mut ws, 1, &hub_id, 1, Message::Challenge(Challenge { nonce: "00".repeat(32) })).await;
+        recv_raw(&mut ws).await.context("auth")?;
+        send_raw(&mut ws, 1, &hub_id, 2, Message::Welcome(Welcome { roster: vec![] })).await;
+        let received = tokio::time::timeout(Duration::from_secs(3), recv_raw(&mut ws)).await?;
+        Ok::<_, anyhow::Error>(received)
+    });
+    let outbox = test_outbox()?;
+    let result = StepResult {
+        run_id: "run".to_owned(),
+        step_id: "step".to_owned(),
+        attempt: 1,
+        dispatch_id: "dispatch".to_owned(),
+        output: Some("result".to_owned()),
+        port: None,
+        error: None,
+        request: None,
+        outbox_id: 0,
+    };
+    outbox.push(DEST_HUB, KIND_STEP, serde_json::to_string(&result)?)?;
+    outbox.commit()?;
+    let state = Arc::new(node::NodeState::default());
+    let config = node::NodeClientConfig {
+        hub_address: address,
+        storage_address: Some(storage_address),
+        node_key,
+        name: None,
+        tags: vec![],
+        weights: None,
+        pressure: None,
+    };
+    let (_tx, rx) = mpsc::channel(8);
+    let runner: StepRunner = Arc::new(|_request: StepRequest| -> StepFuture { Box::pin(async { StepExecution::success("unused") }) });
+    let task = tokio::spawn(node::run(config, Arc::clone(&state), Arc::clone(&outbox), rx, runner));
+    ensure!(server.await??.is_none(), "mismatched hub received the queued result");
+    ensure!(state.epoch() == 0 && state.roster().is_empty(), "mismatched hub was accepted");
+    ensure!(outbox.pending(DEST_HUB, KIND_STEP, 1)?.len() == 1, "queued result was lost");
+    task.abort();
+    Ok(())
+}
+
+#[test]
+fn corrupt_persisted_epoch_fails_closed() -> Result<()> {
+    let root = scratch_dir("corrupt-epoch")?;
+    let path = aankh_core::promotion::epoch_path(&root);
+    std::fs::write(&path, "not valid json")?;
+    let state = node::NodeState::default();
+    ensure!(state.set_epoch_file(path).is_err(), "corrupt epoch was silently ignored");
+    Ok(())
+}
+
+#[tokio::test]
+async fn changed_storage_authority_fences_a_live_hub_dispatch() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let hub_key = NodeKey::generate();
+    let hub_id = hub_key.node_id();
+    let address = tls::format_address(&listener.local_addr()?.to_string(), &hub_key.public_hex());
+    let node_key = NodeKey::generate();
+    let (storage_address, store) = start_node_storage(&address, &node_key, "node", 1)?;
+    let acceptor = tls::acceptor(&hub_key)?;
+    let (send_dispatch, wait_dispatch) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut ws = tls::accept(&acceptor, stream, None).await?;
+        recv_raw(&mut ws).await.context("hello")?;
+        send_raw(&mut ws, 1, &hub_id, 1, Message::Challenge(Challenge { nonce: "00".repeat(32) })).await;
+        recv_raw(&mut ws).await.context("auth")?;
+        send_raw(&mut ws, 1, &hub_id, 2, Message::Welcome(Welcome { roster: vec![] })).await;
+        wait_dispatch.await?;
+        send_raw(
+            &mut ws,
+            1,
+            &hub_id,
+            3,
+            Message::StepDispatch(StepDispatch {
+                run_id: "run".to_owned(),
+                step_id: "step".to_owned(),
+                attempt: 1,
+                dispatch_id: "dispatch".to_owned(),
+                prompt: "run this".to_owned(),
+                context: None,
+                model: None,
+                engine: None,
+                source: None,
+            }),
+        )
+        .await;
+        let next = tokio::time::timeout(Duration::from_secs(3), recv_raw(&mut ws)).await?;
+        Ok::<_, anyhow::Error>(next)
+    });
+    let state = Arc::new(node::NodeState::default());
+    let ran = Arc::new(AtomicBool::new(false));
+    let runner: StepRunner = {
+        let ran = Arc::clone(&ran);
+        Arc::new(move |_request: StepRequest| -> StepFuture {
+            ran.store(true, Ordering::SeqCst);
+            Box::pin(async { StepExecution::success("unexpected") })
+        })
+    };
+    let config = node::NodeClientConfig {
+        hub_address: address,
+        storage_address: Some(storage_address),
+        node_key,
+        name: None,
+        tags: vec![],
+        weights: None,
+        pressure: None,
+    };
+    let (_tx, rx) = mpsc::channel(8);
+    let node_task = tokio::spawn(node::run(config, Arc::clone(&state), test_outbox()?, rx, runner));
+    ensure!(wait_until(|| state.epoch() == 1, Duration::from_secs(5)).await, "node did not connect");
+    let replacement = NodeKey::generate();
+    store.set_hub_record(&HubRecord {
+        node_id: replacement.node_id(),
+        address: tls::format_address("127.0.0.1:1", &replacement.public_hex()),
+        epoch: 2,
+    })?;
+    send_dispatch.send(()).map_err(|_| anyhow::anyhow!("server stopped"))?;
+    ensure!(server.await??.is_none(), "node sent data to the displaced hub");
+    ensure!(!ran.load(Ordering::SeqCst), "node executed a displaced hub's dispatch");
+    node_task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn model_dispatch_without_verified_source_never_runs() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let hub_key = NodeKey::generate();
+    let hub_id = hub_key.node_id();
+    let address = tls::format_address(&listener.local_addr()?.to_string(), &hub_key.public_hex());
+    let node_key = NodeKey::generate();
+    let (storage_address, _) = start_node_storage(&address, &node_key, "node", 1)?;
+    let acceptor = tls::acceptor(&hub_key)?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut ws = tls::accept(&acceptor, stream, None).await?;
+        recv_raw(&mut ws).await.context("hello")?;
+        send_raw(&mut ws, 1, &hub_id, 1, Message::Challenge(Challenge { nonce: "00".repeat(32) })).await;
+        recv_raw(&mut ws).await.context("auth")?;
+        send_raw(&mut ws, 1, &hub_id, 2, Message::Welcome(Welcome { roster: vec![] })).await;
+        send_raw(
+            &mut ws,
+            1,
+            &hub_id,
+            3,
+            Message::StepDispatch(StepDispatch {
+                run_id: "run".to_owned(),
+                step_id: "step".to_owned(),
+                attempt: 1,
+                dispatch_id: "dispatch".to_owned(),
+                prompt: "run this".to_owned(),
+                context: None,
+                model: Some("model".to_owned()),
+                engine: None,
+                source: None,
+            }),
+        )
+        .await;
+        let frame = tokio::time::timeout(Duration::from_secs(5), recv_raw(&mut ws)).await?.context("step result")?;
+        Ok::<_, anyhow::Error>(frame.payload)
+    });
+    let ran = Arc::new(AtomicBool::new(false));
+    let runner: StepRunner = {
+        let ran = Arc::clone(&ran);
+        Arc::new(move |_request: StepRequest| -> StepFuture {
+            ran.store(true, Ordering::SeqCst);
+            Box::pin(async { StepExecution::success("unexpected") })
+        })
+    };
+    let config = node::NodeClientConfig {
+        hub_address: address,
+        storage_address: Some(storage_address),
+        node_key,
+        name: None,
+        tags: vec![],
+        weights: None,
+        pressure: None,
+    };
+    let (_tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(node::run(config, Arc::new(node::NodeState::default()), test_outbox()?, rx, runner));
+    let result = server.await??;
+    ensure!(
+        matches!(&result, Message::StepResult(StepResult { error: Some(_), .. })),
+        "missing explicit rejection: {result:?}"
+    );
+    ensure!(!ran.load(Ordering::SeqCst), "unverified model was executed");
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn admin_handshake_times_out_while_waiting_for_challenge_or_welcome() -> Result<()> {
+    for send_challenge in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let key = NodeKey::generate();
+        let address = tls::format_address(&listener.local_addr()?.to_string(), &key.public_hex());
+        let acceptor = tls::acceptor(&key)?;
+        let hub_id = key.node_id();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut ws = tls::accept(&acceptor, stream, None).await?;
+            recv_raw(&mut ws).await.context("hello")?;
+            if send_challenge {
+                send_raw(&mut ws, 1, &hub_id, 1, Message::Challenge(Challenge { nonce: "00".repeat(32) })).await;
+                recv_raw(&mut ws).await.context("auth")?;
+            }
+            let _ = recv_raw(&mut ws).await;
+            Ok::<_, anyhow::Error>(())
+        });
+        let command = Message::Revoke(Revoke { node_id: "unused".to_owned() });
+        let outcome = admin::run_admin(&address, &NodeKey::generate(), command, "unused", Duration::from_millis(250)).await;
+        ensure!(outcome.is_err(), "stalled handshake did not time out");
+        server.await??;
+    }
     Ok(())
 }
 
@@ -509,10 +843,10 @@ async fn two_nodes_push_telemetry_to_hub() -> Result<()> {
 
     let outbox1 = test_outbox()?;
     let (tx1, rx1) = mpsc::channel(8);
-    let state1 = spawn_node(&hub_address, rig1_key, "rig-1", Arc::clone(&outbox1), rx1);
+    let state1 = spawn_node(&hub_address, rig1_key, "rig-1", Arc::clone(&outbox1), rx1)?;
     let outbox2 = test_outbox()?;
     let (tx2, rx2) = mpsc::channel(8);
-    let state2 = spawn_node(&hub_address, rig2_key, "rig-2", Arc::clone(&outbox2), rx2);
+    let state2 = spawn_node(&hub_address, rig2_key, "rig-2", Arc::clone(&outbox2), rx2)?;
     let both = wait_until(|| state1.epoch() == hub::INITIAL_EPOCH && state2.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
     ensure!(both, "nodes never welcomed: {:?} {:?}", state1.last_refusal(), state2.last_refusal());
 
@@ -561,7 +895,7 @@ async fn telemetry_backfills_after_reconnect_without_losing_history() -> Result<
     let hub_address = tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex());
     let outbox = test_outbox()?;
     let (tx, rx) = mpsc::channel(8);
-    let state = spawn_node(&hub_address, rig_key, "rig-b", Arc::clone(&outbox), rx);
+    let state = spawn_node(&hub_address, rig_key, "rig-b", Arc::clone(&outbox), rx)?;
     for (ts, cpu) in [(1_000, 10.0), (2_000, 20.0), (3_000, 30.0)] {
         outbox.push(DEST_HUB, KIND_TELEMETRY, sample_payload(ts, cpu))?;
     }
@@ -582,8 +916,9 @@ async fn telemetry_backfills_after_reconnect_without_losing_history() -> Result<
     };
     let hub_roster = Arc::clone(&roster);
     let hub_store = Arc::clone(&hub_state);
-    let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
+    let (event_tx, mut event_rx) = mpsc::channel(128);
+    tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         let _dispatch_tx = dispatch_tx;
@@ -738,8 +1073,9 @@ async fn admitted_viewer_gets_cockpit_snapshot_status_and_telemetry() -> Result<
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
     };
-    let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
+    let (event_tx, mut event_rx) = mpsc::channel(128);
+    tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let hub_state_wire = Arc::clone(&hub_state);
     tokio::spawn(async move {
@@ -791,7 +1127,7 @@ async fn admitted_viewer_gets_cockpit_snapshot_status_and_telemetry() -> Result<
     let base = now_ms().saturating_sub(120_000) / telemetry::ROLLUP_BUCKET_MS * telemetry::ROLLUP_BUCKET_MS;
     let outbox = test_outbox()?;
     let (tx, rx) = mpsc::channel(8);
-    let _state = spawn_node(&hub_address, rig_key, "rig-b", Arc::clone(&outbox), rx);
+    let _state = spawn_node(&hub_address, rig_key, "rig-b", Arc::clone(&outbox), rx)?;
     outbox.push(DEST_HUB, KIND_TELEMETRY, sample_payload(base, 10.0))?;
     outbox.push(DEST_HUB, KIND_TELEMETRY, sample_payload(base + 1_000, 20.0))?;
     outbox.commit()?;
@@ -872,8 +1208,9 @@ async fn viewer_workflow_submit_is_stored_and_validated() -> Result<()> {
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
     };
-    let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
-    let (event_tx, _event_rx) = mpsc::unbounded_channel();
+    let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
+    let (event_tx, mut event_rx) = mpsc::channel(128);
+    tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let hub_state_wire = Arc::clone(&hub_state);
     tokio::spawn(async move {
@@ -1225,7 +1562,7 @@ async fn join_failure_surfaces_with_retry_and_degraded_continuation() -> Result<
 
     let outbox1 = test_outbox()?;
     let (tx1, rx1) = mpsc::channel(8);
-    let state1 = spawn_node(&hub_address, rig1_key.clone(), "rig-1", Arc::clone(&outbox1), rx1);
+    let state1 = spawn_node(&hub_address, rig1_key.clone(), "rig-1", Arc::clone(&outbox1), rx1)?;
     let established = wait_until(|| state1.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
     ensure!(established, "rig-1 never welcomed: {:?}", state1.last_refusal());
 
@@ -1272,7 +1609,7 @@ async fn join_failure_surfaces_with_retry_and_degraded_continuation() -> Result<
 
     let outbox2 = test_outbox()?;
     let (_tx2, rx2) = mpsc::channel(8);
-    let state2 = spawn_node(&hub_address, rig2_key.clone(), "rig-2", outbox2, rx2);
+    let state2 = spawn_node(&hub_address, rig2_key.clone(), "rig-2", outbox2, rx2)?;
     let discovery_only = wait_until(|| state2.last_refusal() == Some(RefusalCode::NotAdmitted), TEST_TIMEOUT).await;
     ensure!(discovery_only, "an unadmitted node must be refused: {:?}", state2.last_refusal());
     ensure!(
@@ -1465,8 +1802,8 @@ async fn operator_journey_from_admission_to_completed_run() -> Result<()> {
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
     };
-    let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
+    let (event_tx, event_rx) = mpsc::channel(128);
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let config = RunEngineConfig {
         tick: Duration::from_millis(20),
@@ -1502,7 +1839,7 @@ async fn operator_journey_from_admission_to_completed_run() -> Result<()> {
 
     let outbox = test_outbox()?;
     let (tx, rx) = mpsc::channel(8);
-    let state = spawn_node(&hub_address, rig_key.clone(), "rig-b", Arc::clone(&outbox), rx);
+    let state = spawn_node(&hub_address, rig_key.clone(), "rig-b", Arc::clone(&outbox), rx)?;
     let joined = wait_until(|| state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
     ensure!(joined, "rig never welcomed: {:?}", state.last_refusal());
     let os = OsSnapshot {

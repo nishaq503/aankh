@@ -37,7 +37,7 @@ pub(crate) async fn engine_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
         .await
         .context("engine /api/tags")?;
     let status = response.status();
-    let value: serde_json::Value = response.json().await.context("engine /api/tags body")?;
+    let value: serde_json::Value = shared::response_json(response).await.context("engine /api/tags body")?;
     if !status.is_success() {
         anyhow::bail!("engine /api/tags returned {status}");
     }
@@ -69,7 +69,7 @@ pub(crate) async fn engine_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
 async fn running_models(shared: &Shared) -> Result<Vec<String>> {
     let response = shared.engine_request(reqwest::Method::GET, "/api/ps").send().await.context("engine /api/ps")?;
     let status = response.status();
-    let value: serde_json::Value = response.json().await.context("engine /api/ps body")?;
+    let value: serde_json::Value = shared::response_json(response).await.context("engine /api/ps body")?;
     if !status.is_success() {
         anyhow::bail!("engine /api/ps returned {status}");
     }

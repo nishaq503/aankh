@@ -103,7 +103,7 @@ impl AdapterClient {
             .await
             .with_context(|| format!("adapter abort {request_id}"))?;
         let status = response.status();
-        let body: serde_json::Value = response.json().await.context("adapter abort body")?;
+        let body: serde_json::Value = shared::response_json(response).await.context("adapter abort body")?;
         if !status.is_success() {
             anyhow::bail!("adapter abort {request_id} returned {status}: {body}");
         }
@@ -138,7 +138,7 @@ impl AdapterClient {
 
 async fn decode<T: serde::de::DeserializeOwned>(response: reqwest::Response, path: &str) -> Result<T> {
     let status = response.status();
-    let body: serde_json::Value = response.json().await.with_context(|| format!("adapter {path} body"))?;
+    let body: serde_json::Value = shared::response_json(response).await.with_context(|| format!("adapter {path} body"))?;
     if !status.is_success() {
         anyhow::bail!("adapter {path} returned {status}: {body}");
     }

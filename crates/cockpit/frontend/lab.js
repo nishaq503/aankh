@@ -15,6 +15,7 @@ function labEntryHtml(entry) {
       <input class="hub-input src-repo" type="text" value="${esc(source.repo || "")}" placeholder="repo" aria-label="repo" />
       <input class="hub-input src-tag" type="text" value="${esc(source.tag || "")}" placeholder="tag" aria-label="tag" />
       <input class="hub-input src-quant" type="text" value="${esc(source.quant || "")}" placeholder="quant" aria-label="quant" />
+      <input class="hub-input src-sha256" type="text" value="${esc(source.sha256 || "")}" placeholder="SHA-256 digest" aria-label="SHA-256 digest" maxlength="64" spellcheck="false" />
     </details>
     <span class="lab-entry-actions">
       <button class="btn btn-sm" type="button" data-move="up" aria-label="move entry up">up</button>
@@ -98,14 +99,17 @@ function collectLab() {
       const repo = row.querySelector(".src-repo").value.trim();
       const tag = row.querySelector(".src-tag").value.trim();
       const quant = row.querySelector(".src-quant").value.trim();
-      if (!model && !footprint && !registry && !repo && !tag && !quant)
+      const sha256 = row.querySelector(".src-sha256").value.trim();
+      if (!model && !footprint && !registry && !repo && !tag && !quant && !sha256)
         continue;
       if (!model)
         return { error: `a mapping entry under ${role} has no model id` };
-      const source =
-        registry && repo
-          ? { registry, repo, tag: tag || null, quant: quant || null }
-          : null;
+      const hasSource = registry || repo || tag || quant || sha256;
+      if (hasSource && (!registry || !repo || !/^[0-9a-f]{64}$/.test(sha256)))
+        return { error: `source for ${model} needs a registry, repo and 64-character lowercase SHA-256 digest` };
+      const source = hasSource
+        ? { registry, repo, sha256, tag: tag || null, quant: quant || null }
+        : null;
       entries.push({
         model,
         footprint_bytes: footprint

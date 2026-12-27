@@ -50,6 +50,8 @@ use aankh_protocol::telemetry::EngineRecord;
 use aankh_protocol::telemetry::HealthRecord;
 use aankh_protocol::telemetry::ModelState;
 
+const MAX_SSE_LINE_BYTES: usize = 256 * 1024;
+
 pub async fn serve(shared: Arc<Shared>, listener: tokio::net::TcpListener, mut shutdown: watch::Receiver<bool>) -> ExitCode {
     let app = Router::new()
         .route("/health", get(health))
@@ -338,7 +340,7 @@ async fn buffered_passthrough(
 ) -> Response {
     let status = response.status();
     let bytes = tokio::select! {
-        bytes = response.bytes() => bytes,
+        bytes = crate::shared::response_bytes(response) => bytes,
         _ = abort_rx.changed() => {
             shared.unregister_request(&request_id);
             return cancelled_response();
@@ -368,7 +370,7 @@ struct StreamStats {
 }
 
 fn stream_passthrough(shared: Arc<Shared>, response: reqwest::Response, request_id: String, mut abort_rx: watch::Receiver<bool>, start: Instant) -> Response {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(64);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(4);
     let header_request_id = request_id.clone();
     tokio::spawn(async move {
         let mut stream = response.bytes_stream();
@@ -378,13 +380,20 @@ fn stream_passthrough(shared: Arc<Shared>, response: reqwest::Response, request_
             let keep_going = tokio::select! {
                 chunk = stream.next() => match chunk {
                     Some(Ok(bytes)) => {
-                        line_buffer.extend_from_slice(&bytes);
                         let mut alive = true;
-                        while let Some(position) = line_buffer.iter().position(|byte| *byte == b'\n') {
-                            let line: Vec<u8> = line_buffer.drain(..=position).collect();
-                            if !handle_sse_line(&shared, &tx, &line, &mut stats).await {
+                        for part in bytes.split_inclusive(|byte| *byte == b'\n') {
+                            if part.len() > MAX_SSE_LINE_BYTES.saturating_sub(line_buffer.len()) {
+                                let _ = tx.send(Ok(Event::default().event("error").data("engine stream line exceeds limit"))).await;
                                 alive = false;
                                 break;
+                            }
+                            line_buffer.extend_from_slice(part);
+                            if part.ends_with(b"\n") {
+                                if !handle_sse_line(&shared, &tx, &line_buffer, &mut stats).await {
+                                    alive = false;
+                                    break;
+                                }
+                                line_buffer.clear();
                             }
                         }
                         alive
@@ -456,4 +465,59 @@ fn cancelled_response() -> Response {
 
 fn error_response(status: StatusCode, reason: &str, detail: &str) -> Response {
     (status, Json(serde_json::json!({ "error": reason, "detail": detail }))).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn oversized_stream_line_emits_error_and_closes() -> anyhow::Result<()> {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let address = listener.local_addr()?;
+        let producer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0; 1024];
+            socket.read(&mut request).await?;
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: ")
+                .await?;
+            let chunk = [b'x'; 8192];
+            for _ in 0..(MAX_SSE_LINE_BYTES / chunk.len() + 1) {
+                if socket.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            Ok::<(), std::io::Error>(())
+        });
+        let engine_response = reqwest::Client::new().get(format!("http://{address}/")).send().await?;
+        let spec = crate::contract::EngineSpec {
+            contract: crate::contract::CONTRACT_VERSION,
+            profile: "generic".to_owned(),
+            mode: crate::contract::EngineMode::Attach,
+            engine: "test".to_owned(),
+            executable: None,
+            args: Vec::new(),
+            models: Vec::new(),
+            address: None,
+            api_key: None,
+            ready_timeout_secs: None,
+        };
+        let shared = Arc::new(Shared::new(
+            crate::contract::EngineProfile::Generic,
+            spec,
+            "token".to_owned(),
+            format!("http://{address}"),
+        )?);
+        let (_abort, receiver) = watch::channel(false);
+        let response = stream_passthrough(shared, engine_response, "test".to_owned(), receiver, Instant::now());
+        let bytes = axum::body::to_bytes(response.into_body(), MAX_SSE_LINE_BYTES).await?;
+        let text = std::str::from_utf8(&bytes)?;
+        assert!(text.contains("event: error"));
+        assert!(text.contains("engine stream line exceeds limit"));
+        producer.await??;
+        Ok(())
+    }
 }

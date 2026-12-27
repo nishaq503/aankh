@@ -4,6 +4,8 @@ import argparse
 import json
 import os
 import signal
+import socket
+import socketserver
 import sys
 import threading
 import time
@@ -31,7 +33,10 @@ def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--config", default=None, help="generated basalt_config.json path")
     parser.add_argument("--port", type=int, default=0, help="listen port (0 = ephemeral)")
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--uds", default=None)
     parser.add_argument("--api-key", default=None, help="require this bearer token on engine APIs")
+    parser.add_argument("--api-key-file", default=None)
     parser.add_argument("--state", default=None, help="JSON state file written at boot")
     parser.add_argument("--models", default="", help="comma-separated model ids to list")
     parser.add_argument("--engine", default="basalt", choices=ENGINES, help="engine shape to present")
@@ -45,6 +50,11 @@ def parse_args():
     parser.add_argument("--slots", type=int, default=0, help="slot row count")
     parser.add_argument("--waiting", type=int, default=0, help="vllm waiting-requests gauge")
     args, _unknown = parser.parse_known_args()
+    if args.api_key_file:
+        with open(args.api_key_file, encoding="utf-8") as handle:
+            args.api_key = handle.readline().strip()
+    if not args.api_key:
+        args.api_key = os.environ.get("LLAMA_API_KEY") or os.environ.get("VLLM_API_KEY")
     return args
 
 
@@ -547,6 +557,7 @@ def write_state_file():
     payload = {
         "pid": os.getpid(),
         "port": PORT,
+        "socket": ARGS.uds or (ARGS.host if ARGS.host and ARGS.host.endswith(".sock") else None),
         "config": ARGS.config,
         "engine": ENGINE,
         "started": time.time(),
@@ -590,6 +601,15 @@ def resolve_port():
     return 0
 
 
+class UnixHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_UNIX
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "localhost"
+        self.server_port = 0
+
+
 def main():
     global ARGS, PORT, ENGINE
     if "AANKH_ADAPTER_TOKEN" in os.environ:
@@ -597,8 +617,13 @@ def main():
     ARGS = parse_args()
     ENGINE = ARGS.engine
     signal.signal(signal.SIGTERM, handle_sigterm)
-    server = ThreadingHTTPServer(("127.0.0.1", resolve_port()), Handler)
-    PORT = server.server_address[1]
+    socket_path = ARGS.uds or (ARGS.host if ARGS.host and ARGS.host.endswith(".sock") else None)
+    if socket_path:
+        server = UnixHTTPServer(socket_path, Handler)
+        PORT = 0
+    else:
+        server = ThreadingHTTPServer(("127.0.0.1", resolve_port()), Handler)
+        PORT = server.server_address[1]
     write_state_file()
     try:
         server.serve_forever()

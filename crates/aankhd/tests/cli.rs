@@ -59,9 +59,26 @@ impl HubRig {
             epoch: 1,
         };
         aankh_core::promotion::save_claim(&data_dir, &claim).context("write the hub claim")?;
+        {
+            let store = aankh_core::wire::storage::StorageStore::open(&aankh_core::wire::storage::db_path(&data_dir))?;
+            store.set_roster(&[roster_entry(&hub_key, "hub-rig")])?;
+            store.set_hub_record(&aankh_protocol::HubRecord {
+                node_id: hub_key.node_id(),
+                address: claim.address.clone(),
+                epoch: claim.epoch,
+            })?;
+        }
         let config_path = root.join("aankh.toml");
-        let storage = tls::format_address("storage.internal:8420", &NodeKey::generate().public_hex());
-        let config = format!("[node]\nstorage = \"{storage}\"\nname = \"hub-rig\"\n\n[hub]\nbind = \"127.0.0.1:{port}\"\n");
+        let storage_port = loop {
+            let candidate = free_port()?;
+            if candidate != port {
+                break candidate;
+            }
+        };
+        let storage = tls::format_address(&format!("127.0.0.1:{storage_port}"), &hub_key.public_hex());
+        let config = format!(
+            "[node]\nstorage = \"{storage}\"\nname = \"hub-rig\"\n\n[hub]\nbind = \"127.0.0.1:{port}\"\n\n[storage]\nbind = \"127.0.0.1:{storage_port}\"\n"
+        );
         std::fs::write(&config_path, config).context("write config")?;
         let daemon = Command::new(AANKHD_BIN)
             .args([

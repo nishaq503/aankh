@@ -3,6 +3,8 @@ use std::io::Read;
 use std::io::Seek;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,6 +22,7 @@ use anyhow::ensure;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
+use sha2::Digest;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
@@ -66,6 +69,7 @@ use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::RefusalCode;
 use aankh_protocol::Refused;
+use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::SeqState;
 use aankh_protocol::Stored;
@@ -82,6 +86,8 @@ pub const WEIGHT_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
 const WEIGHT_FRAME_LIMIT: usize = 32 * 1024 * 1024;
 const MAX_WEIGHT_UPLOAD_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+const MAX_ACTIVE_UPLOADS: u64 = 32;
+const UPLOAD_IDLE_MS: u64 = 60 * 60 * 1000;
 
 const STORAGE_ID: &str = "storage";
 
@@ -101,7 +107,9 @@ CREATE TABLE IF NOT EXISTS weight_uploads (
     model TEXT PRIMARY KEY,
     next_seq INTEGER NOT NULL,
     chunks INTEGER NOT NULL,
-    size_bytes INTEGER NOT NULL
+    size_bytes INTEGER NOT NULL,
+    owner TEXT NOT NULL,
+    updated_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS weight_pins (
     model TEXT NOT NULL,
@@ -152,7 +160,9 @@ fn write_json<T: serde::Serialize + ?Sized>(conn: &Connection, key: &str, value:
 pub struct StorageStore {
     conn: Mutex<Connection>,
     weights_dir: PathBuf,
+    staging_dir: PathBuf,
     runs_dir: PathBuf,
+    uploads: Mutex<()>,
     floor_bytes: AtomicU64,
     pressure_bytes: AtomicU64,
     hub_ids: Mutex<BTreeSet<String>>,
@@ -187,6 +197,47 @@ pub struct RunTree {
     pub bytes: u64,
 }
 
+fn private_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path).with_context(|| format!("create directory {}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).with_context(|| format!("protect directory {}", path.display()))
+}
+
+fn private_write(path: &Path, data: &[u8]) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.write_all(data).with_context(|| format!("write {}", path.display()))
+}
+
+fn valid_weight_id(model: &str) -> bool {
+    model
+        .strip_prefix("sha256:")
+        .is_some_and(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+}
+
+fn weight_key(model: &str) -> String {
+    aankh_protocol::hex::encode(model.as_bytes())
+}
+
+fn verified_weight(path: &Path, model: &str) -> Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut digest = sha2::Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(model.strip_prefix("sha256:") == Some(aankh_protocol::hex::encode(&digest.finalize()).as_str()))
+}
+
 fn now_ms() -> u64 {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
         Ok(duration) => u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
@@ -196,23 +247,55 @@ fn now_ms() -> u64 {
 
 impl StorageStore {
     pub fn open(path: &Path) -> Result<Self> {
+        let root = path.parent().unwrap_or(path);
+        private_dir(root)?;
+        let db = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("open storage db {}", path.display()))?;
+        db.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        drop(db);
         let conn = Connection::open(path).with_context(|| format!("open storage db {}", path.display()))?;
         conn.execute_batch(SCHEMA).context("create storage schema")?;
-        let root = path.parent().unwrap_or(path);
         let weights_dir = root.join("weights");
+        let staging_dir = root.join("weight-staging");
         let runs_dir = root.join("runs");
-        std::fs::create_dir_all(&weights_dir).with_context(|| format!("create weights dir {}", weights_dir.display()))?;
-        std::fs::create_dir_all(&runs_dir).with_context(|| format!("create runs dir {}", runs_dir.display()))?;
+        private_dir(&weights_dir)?;
+        private_dir(&staging_dir)?;
+        private_dir(&runs_dir)?;
         let floor_bytes = read_json::<u64>(&conn, KEY_WEIGHT_FLOOR)?.unwrap_or(0);
         let pressure_bytes = read_json::<u64>(&conn, KEY_PRESSURE_BYTES)?.unwrap_or(0);
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
             weights_dir,
+            staging_dir,
             runs_dir,
+            uploads: Mutex::new(()),
             floor_bytes: AtomicU64::new(floor_bytes),
             pressure_bytes: AtomicU64::new(pressure_bytes),
             hub_ids: Mutex::new(BTreeSet::new()),
-        })
+        };
+        {
+            let _guard = store.upload_file_lock()?;
+            store.cleanup_expired_uploads()?;
+        }
+        Ok(store)
+    }
+
+    fn upload_file_lock(&self) -> Result<std::fs::File> {
+        let path = self.staging_dir.with_file_name("weight-upload.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .with_context(|| format!("open upload lock {}", path.display()))?;
+        file.lock().context("lock weight uploads")?;
+        Ok(file)
     }
 
     pub fn set_hub_ids(&self, node_ids: impl IntoIterator<Item = String>) {
@@ -223,20 +306,34 @@ impl StorageStore {
         self.hub_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(node_id)
     }
 
+    fn admitted_hub(&self, conn: &Connection, node_id: &str) -> Result<bool> {
+        if !self.is_hub(node_id) {
+            return Ok(false);
+        }
+        let roster: Option<Vec<RosterEntry>> = read_json(conn, KEY_ROSTER)?;
+        match roster {
+            Some(entries) => Ok(entries.iter().any(|entry| entry.node_id == node_id)),
+            None => Ok(read_json::<HubRecord>(conn, KEY_HUB_RECORD)?.is_none() && read_json::<String>(conn, KEY_HUB_SNAPSHOT)?.is_none()),
+        }
+    }
+
     fn replicate_state(&self, node_id: &str, request: &HubReplicate, registry: &[RosterEntry]) -> Result<bool> {
         let mut conn = lock(&self.conn);
         let transaction = conn.transaction().context("begin replication")?;
+        if !self.admitted_hub(&transaction, node_id)? {
+            return Ok(false);
+        }
         let current: Option<HubRecord> = read_json(&transaction, KEY_HUB_RECORD)?;
-        if let Some(record) = &current
-            && (record.epoch > request.epoch
-                || (record.epoch == request.epoch && record.node_id != node_id)
-                || request.epoch > record.epoch.saturating_add(MAX_EPOCH_JUMP))
+        if request.epoch == 0
+            || current.as_ref().map_or(request.epoch > MAX_EPOCH_JUMP, |record| {
+                record.epoch != request.epoch || record.node_id != node_id
+            })
         {
             return Ok(false);
         }
         write_json(&transaction, KEY_HUB_SNAPSHOT, &request.snapshot_json)?;
         write_json(&transaction, KEY_ROSTER, registry)?;
-        if current.is_none_or(|record| record.epoch < request.epoch) {
+        if current.is_none() {
             write_json(
                 &transaction,
                 KEY_HUB_RECORD,
@@ -269,6 +366,34 @@ impl StorageStore {
             return Ok(None);
         }
         write_json(&conn, KEY_HUB_RECORD, record)?;
+        Ok(Some(record.clone()))
+    }
+
+    fn cas_authorized(&self, hello: &Hello, base_epoch: u64, record: &HubRecord) -> Result<Option<HubRecord>> {
+        let mut conn = lock(&self.conn);
+        let transaction = conn.transaction()?;
+        if !self.admitted_hub(&transaction, &hello.node_id)? {
+            return Ok(None);
+        }
+        let current: Option<HubRecord> = read_json(&transaction, KEY_HUB_RECORD)?;
+        if current.as_ref().map_or(0, |current| current.epoch) != base_epoch {
+            return Ok(None);
+        }
+        if current.is_none() && read_json::<Vec<RosterEntry>>(&transaction, KEY_ROSTER)?.is_none() {
+            write_json(
+                &transaction,
+                KEY_ROSTER,
+                &[RosterEntry {
+                    node_id: hello.node_id.clone(),
+                    public_key: hello.public_key.clone(),
+                    name: hello.name.clone(),
+                    tags: hello.tags.clone(),
+                    role: Role::Node,
+                }],
+            )?;
+        }
+        write_json(&transaction, KEY_HUB_RECORD, record)?;
+        transaction.commit()?;
         Ok(Some(record.clone()))
     }
 
@@ -326,134 +451,160 @@ impl StorageStore {
         Ok(self.disk_free()? < threshold)
     }
 
-    fn weight_put_chunk(&self, model: &str, seq: u32, chunks: u32, size_bytes: u64, data: &[u8]) -> Result<WeightUpload> {
-        ensure!(!model.trim().is_empty(), "weight model name is empty");
-        if chunks == 0 || seq >= chunks || size_bytes == 0 || size_bytes > MAX_WEIGHT_UPLOAD_BYTES {
+    fn weight_put_chunk(&self, node_id: &str, model: &str, seq: u32, chunks: u32, size_bytes: u64, data: &[u8]) -> Result<WeightUpload> {
+        let _guard = self.uploads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file_guard = self.upload_file_lock()?;
+        self.cleanup_expired_uploads()?;
+        if !valid_weight_id(model) {
+            return Ok(WeightUpload::Invalid);
+        }
+        if self.has_weight(model)? {
+            return Ok(WeightUpload::Complete);
+        }
+        let state = self.upload_state(model)?;
+        if state.as_ref().is_some_and(|(_, _, _, owner)| owner != node_id) {
+            return Ok(WeightUpload::Invalid);
+        }
+        if chunks == 0
+            || seq >= chunks
+            || size_bytes == 0
+            || size_bytes > MAX_WEIGHT_UPLOAD_BYTES
+            || u64::from(chunks) > size_bytes
+            || data.is_empty()
+            || data.len() as u64 > WEIGHT_CHUNK_BYTES
+        {
             self.discard_upload(model)?;
             return Ok(WeightUpload::Invalid);
         }
-        if seq == 0 && !self.has_weight(model)? {
-            let reserve = self.eviction_floor().max(1024 * 1024 * 1024);
-            let free = self.disk_free()?;
-            if size_bytes > free.saturating_sub(reserve) {
-                warn!(model, free, reserve, size_bytes, "weight upload refused: free-space floor would be breached");
+        let key = weight_key(model);
+        let path = self.weights_dir.join(&key);
+        let staging = self.staging_dir.join(&key);
+        let progress = match state {
+            Some((next_seq, state_chunks, state_size, _)) if state_chunks != chunks || state_size != size_bytes || seq > next_seq => {
                 self.discard_upload(model)?;
                 return Ok(WeightUpload::Invalid);
             }
-        }
-        let key = safe_key(model);
-        let path = self.weights_dir.join(&key);
-        let staging = self.weights_dir.join(format!("{key}.staging"));
-        let progress = match self.upload_state(model)? {
-            Some(_) if seq == 0 => {
-                self.discard_upload(model)?;
+            Some((next_seq, _, _, _)) if seq < next_seq => return Ok(WeightUpload::Chunk),
+            Some((next_seq, state_chunks, state_size, _)) => UploadProgress {
+                next_seq,
+                chunks: state_chunks,
+                size_bytes: state_size,
+            },
+            None if seq == 0 => {
+                let (count, reserved): (i64, i64) = {
+                    let conn = lock(&self.conn);
+                    conn.query_row("SELECT COUNT(*), COALESCE(SUM(size_bytes), 0) FROM weight_uploads", [], |row| {
+                        Ok((row.get(0)?, row.get(1)?))
+                    })?
+                };
+                let count = u64::try_from(count).context("invalid upload count")?;
+                let reserved = u64::try_from(reserved).context("invalid reserved upload size")?;
+                let reserve = self.eviction_floor().max(1024 * 1024 * 1024);
+                if count >= MAX_ACTIVE_UPLOADS
+                    || size_bytes > MAX_WEIGHT_UPLOAD_BYTES.saturating_sub(reserved)
+                    || size_bytes > self.disk_free()?.saturating_sub(reserve).saturating_sub(reserved)
+                {
+                    return Ok(WeightUpload::Invalid);
+                }
                 UploadProgress {
                     next_seq: 0,
                     chunks,
                     size_bytes,
                 }
             }
-            Some((next_seq, _, _)) if seq < next_seq => {
-                debug!(model, seq, "duplicate weight chunk re-delivered; skipping");
-                return Ok(WeightUpload::Chunk);
-            }
-            Some((next_seq, state_chunks, state_size)) if seq > next_seq || state_chunks != chunks || state_size != size_bytes => {
-                warn!(model, seq, expected = next_seq, "weight upload aborted: chunk gap or mismatched upload");
-                self.discard_upload(model)?;
-                return Ok(WeightUpload::Invalid);
-            }
-            Some((next_seq, state_chunks, state_size)) => UploadProgress {
-                next_seq,
-                chunks: state_chunks,
-                size_bytes: state_size,
-            },
-            None if seq == 0 => UploadProgress {
-                next_seq: 0,
-                chunks,
-                size_bytes,
-            },
-            None => {
-                warn!(model, seq, "weight upload aborted: the upload state is gone but chunks keep arriving");
-                self.discard_upload(model)?;
-                return Ok(WeightUpload::Invalid);
+            None => return Ok(WeightUpload::Invalid),
+        };
+        let staged = if progress.next_seq == 0 {
+            0
+        } else {
+            match std::fs::metadata(&staging) {
+                Ok(metadata) => metadata.len(),
+                Err(error) => {
+                    self.discard_upload(model)?;
+                    return Err(error).context("read staged weight size");
+                }
             }
         };
-        {
+        if staged.saturating_add(data.len() as u64) > size_bytes {
+            self.discard_upload(model)?;
+            return Ok(WeightUpload::Invalid);
+        }
+        if progress.next_seq == 0 {
+            self.set_upload_state(model, node_id, 0, progress.chunks, progress.size_bytes)?;
+        }
+        let result = (|| -> Result<WeightUpload> {
             let first = progress.next_seq == 0;
             let mut file = std::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
                 .truncate(first)
                 .append(!first)
+                .mode(0o600)
                 .open(&staging)
                 .with_context(|| format!("open weight staging {}", staging.display()))?;
-            file.write_all(data).with_context(|| format!("write weight chunk {seq} of {model}"))?;
-        }
-        let next_seq = progress.next_seq + 1;
-        if next_seq < progress.chunks {
-            self.set_upload_state(model, next_seq, progress.chunks, progress.size_bytes)?;
-            debug!(model, seq, chunks = progress.chunks, "weight chunk staged");
-            return Ok(WeightUpload::Chunk);
-        }
-        let staged = std::fs::metadata(&staging)
-            .with_context(|| format!("stat weight staging {}", staging.display()))?
-            .len();
-        if staged != progress.size_bytes {
-            warn!(model, staged, expected = progress.size_bytes, "weight upload aborted: staged size mismatch");
-            self.discard_upload(model)?;
-            return Ok(WeightUpload::Invalid);
-        }
-        std::fs::rename(&staging, &path).with_context(|| format!("stage weight blob {}", path.display()))?;
-        {
+            file.write_all(data).context("write weight chunk")?;
+            let next_seq = progress.next_seq + 1;
+            if next_seq < progress.chunks {
+                self.set_upload_state(model, node_id, next_seq, progress.chunks, progress.size_bytes)?;
+                return Ok(WeightUpload::Chunk);
+            }
+            if staged + data.len() as u64 != progress.size_bytes || !verified_weight(&staging, model)? {
+                return Ok(WeightUpload::Invalid);
+            }
+            std::fs::rename(&staging, &path).with_context(|| format!("stage weight blob {}", path.display()))?;
             let conn = lock(&self.conn);
-            conn.execute(
-                "INSERT INTO weight_registry (model, size_bytes, in_use, created_ms) VALUES (?1, ?2, 0, ?3)
-                 ON CONFLICT(model) DO UPDATE SET size_bytes = excluded.size_bytes",
-                params![
-                    model,
-                    i64::try_from(progress.size_bytes).context("weight size out of i64 range")?,
-                    i64::try_from(now_ms()).context("clock out of i64 range")?
-                ],
-            )
-            .with_context(|| format!("register weight {model}"))?;
+            if let Err(error) = conn.execute(
+                "INSERT INTO weight_registry (model, size_bytes, in_use, created_ms) VALUES (?1, ?2, 0, ?3)",
+                params![model, i64::try_from(progress.size_bytes)?, i64::try_from(now_ms())?],
+            ) {
+                std::fs::remove_file(&path).context("remove unregistered weight")?;
+                return Err(error).with_context(|| format!("register weight {model}"));
+            }
+            Ok(WeightUpload::Complete)
+        })();
+        if !matches!(result, Ok(WeightUpload::Chunk)) {
+            self.discard_upload(model)?;
         }
-        self.clear_upload_state(model)?;
-        info!(model, size_bytes = progress.size_bytes, "weight stored in the storage cache");
-        self.evict_weights()?;
-        Ok(WeightUpload::Complete)
+        if matches!(result, Ok(WeightUpload::Complete)) {
+            self.evict_weights()?;
+        }
+        result
     }
 
-    fn upload_state(&self, model: &str) -> Result<Option<(u32, u32, u64)>> {
+    fn upload_state(&self, model: &str) -> Result<Option<(u32, u32, u64, String)>> {
         let conn = lock(&self.conn);
-        let state: Option<(i64, i64, i64)> = conn
+        let state: Option<(i64, i64, i64, String)> = conn
             .query_row(
-                "SELECT next_seq, chunks, size_bytes FROM weight_uploads WHERE model = ?1",
+                "SELECT next_seq, chunks, size_bytes, owner FROM weight_uploads WHERE model = ?1",
                 params![model],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .context("read the weight upload state")?;
         state
-            .map(|(next_seq, chunks, size_bytes)| {
+            .map(|(next_seq, chunks, size_bytes, owner)| {
                 Ok((
                     u32::try_from(next_seq).context("upload next_seq out of range")?,
                     u32::try_from(chunks).context("upload chunks out of range")?,
                     u64::try_from(size_bytes).context("upload size out of range")?,
+                    owner,
                 ))
             })
             .transpose()
     }
 
-    fn set_upload_state(&self, model: &str, next_seq: u32, chunks: u32, size_bytes: u64) -> Result<()> {
+    fn set_upload_state(&self, model: &str, owner: &str, next_seq: u32, chunks: u32, size_bytes: u64) -> Result<()> {
         let conn = lock(&self.conn);
         conn.execute(
-            "INSERT INTO weight_uploads (model, next_seq, chunks, size_bytes) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(model) DO UPDATE SET next_seq = excluded.next_seq, chunks = excluded.chunks, size_bytes = excluded.size_bytes",
+            "INSERT INTO weight_uploads (model, next_seq, chunks, size_bytes, owner, updated_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(model) DO UPDATE SET next_seq = excluded.next_seq, updated_ms = excluded.updated_ms",
             params![
                 model,
                 i64::from(next_seq),
                 i64::from(chunks),
-                i64::try_from(size_bytes).context("upload size out of i64 range")?
+                i64::try_from(size_bytes)?,
+                owner,
+                i64::try_from(now_ms())?
             ],
         )
         .context("record the weight upload state")?;
@@ -467,9 +618,30 @@ impl StorageStore {
         Ok(())
     }
 
+    fn abort_upload(&self, node_id: &str, model: &str) -> Result<()> {
+        let _guard = self.uploads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file_guard = self.upload_file_lock()?;
+        if self.upload_state(model)?.is_some_and(|(_, _, _, owner)| owner == node_id) {
+            self.discard_upload(model)?;
+        }
+        Ok(())
+    }
+
+    fn cleanup_expired_uploads(&self) -> Result<()> {
+        let expired = {
+            let conn = lock(&self.conn);
+            let mut statement = conn.prepare("SELECT model FROM weight_uploads WHERE updated_ms <= ?1")?;
+            let rows = statement.query_map(params![i64::try_from(now_ms().saturating_sub(UPLOAD_IDLE_MS))?], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        for model in expired {
+            self.discard_upload(&model)?;
+        }
+        Ok(())
+    }
+
     fn discard_upload(&self, model: &str) -> Result<()> {
-        let key = safe_key(model);
-        let staging = self.weights_dir.join(format!("{key}.staging"));
+        let staging = self.staging_dir.join(weight_key(model));
         if staging.exists() {
             std::fs::remove_file(&staging).with_context(|| format!("discard weight staging {}", staging.display()))?;
         }
@@ -477,7 +649,10 @@ impl StorageStore {
     }
 
     fn weight_get_chunk(&self, model: &str, offset: u64) -> Result<Option<WeightChunk>> {
-        let path = self.weights_dir.join(safe_key(model));
+        if !valid_weight_id(model) || !self.has_weight(model)? {
+            return Ok(None);
+        }
+        let path = self.weights_dir.join(weight_key(model));
         if !path.exists() {
             return Ok(None);
         }
@@ -541,7 +716,7 @@ impl StorageStore {
         let mut listed = Vec::new();
         for row in rows {
             let (model, size_bytes, in_use) = row.context("read weight listing row")?;
-            let modified_ms = std::fs::metadata(self.weights_dir.join(safe_key(&model)))
+            let modified_ms = std::fs::metadata(self.weights_dir.join(weight_key(&model)))
                 .ok()
                 .and_then(|meta| meta.modified().ok())
                 .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
@@ -576,9 +751,12 @@ impl StorageStore {
             if free >= floor {
                 break;
             }
-            let path = self.weights_dir.join(safe_key(&model));
+            let path = self.weights_dir.join(weight_key(&model));
             match std::fs::remove_file(&path) {
                 Ok(()) => {
+                    let conn = lock(&self.conn);
+                    conn.execute("DELETE FROM weight_registry WHERE model = ?1", params![model])?;
+                    conn.execute("DELETE FROM weight_pins WHERE model = ?1", params![model])?;
                     free = free.saturating_add(size_bytes);
                     evicted.push(model);
                 }
@@ -612,8 +790,10 @@ impl StorageStore {
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(&path)
             .with_context(|| format!("open provenance log {}", path.display()))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         for event in events {
             let line = serde_json::to_string(event).context("serialize provenance event")?;
             writeln!(file, "{line}").with_context(|| format!("append provenance event for {run_id}"))?;
@@ -624,27 +804,29 @@ impl StorageStore {
     pub fn write_transcript(&self, run_id: &str, step_id: &str, attempt: u32, content: &str) -> Result<()> {
         ensure!(!step_id.trim().is_empty(), "transcript step id is empty");
         let dir = self.run_dir(run_id)?.join("transcripts");
-        std::fs::create_dir_all(&dir).with_context(|| format!("create transcripts dir {}", dir.display()))?;
+        private_dir(&dir)?;
         let path = dir.join(format!("{}-a{attempt}.txt", safe_key(step_id)));
-        std::fs::write(&path, content).with_context(|| format!("write transcript {}", path.display()))?;
+        private_write(&path, content.as_bytes())?;
         Ok(())
     }
 
     pub fn write_artifact(&self, run_id: &str, path: &str, data: &[u8]) -> Result<()> {
         let base = self.run_dir(run_id)?.join("files");
-        let mut target = base.clone();
-        for segment in path.split('/') {
+        private_dir(&base)?;
+        let mut target = base;
+        let mut segments = path.split('/').peekable();
+        while let Some(segment) = segments.next() {
             let segment = segment.trim();
             ensure!(
                 !segment.is_empty() && segment != "." && segment != "..",
                 "artifact path carries an unsafe segment: {path}"
             );
-            target = target.join(safe_key(segment));
+            target.push(safe_key(segment));
+            if segments.peek().is_some() {
+                private_dir(&target)?;
+            }
         }
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent).with_context(|| format!("create artifact dir {}", parent.display()))?;
-        }
-        std::fs::write(&target, data).with_context(|| format!("write artifact {}", target.display()))?;
+        private_write(&target, data)?;
         Ok(())
     }
 
@@ -659,7 +841,9 @@ impl StorageStore {
     }
 
     pub fn purge_weight(&self, model: &str) -> Result<bool> {
-        let path = self.weights_dir.join(safe_key(model));
+        let _guard = self.uploads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _file_guard = self.upload_file_lock()?;
+        let path = self.weights_dir.join(weight_key(model));
         let existed = path.exists();
         if existed {
             std::fs::remove_file(&path).with_context(|| format!("purge weight {}", path.display()))?;
@@ -701,7 +885,7 @@ impl StorageStore {
     fn run_dir(&self, run_id: &str) -> Result<PathBuf> {
         ensure!(!run_id.trim().is_empty(), "run id is empty");
         let dir = self.runs_dir.join(safe_key(run_id));
-        std::fs::create_dir_all(&dir).with_context(|| format!("create run tree {}", dir.display()))?;
+        private_dir(&dir)?;
         Ok(dir)
     }
 }
@@ -735,18 +919,27 @@ pub async fn serve(listener: TcpListener, store: Arc<StorageStore>, key: &NodeKe
 }
 
 async fn serve_loop(listener: TcpListener, acceptor: TlsAcceptor, store: Arc<StorageStore>) {
+    let mut cleanup = tokio::time::interval(Duration::from_secs(60));
     loop {
-        match listener.accept().await {
-            Ok((stream, peer)) => {
-                let store = Arc::clone(&store);
-                let acceptor = acceptor.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = session(stream, acceptor, store, peer).await {
-                        warn!(%err, %peer, "storage wire connection ended");
-                    }
-                });
+        tokio::select! {
+            accepted = listener.accept() => match accepted {
+                Ok((stream, peer)) => {
+                    let store = Arc::clone(&store);
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = session(stream, acceptor, store, peer).await {
+                            warn!(%err, %peer, "storage wire connection ended");
+                        }
+                    });
+                }
+                Err(err) => error!(%err, "storage wire accept failed"),
+            },
+            _ = cleanup.tick() => {
+                let _guard = store.uploads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Err(error) = store.upload_file_lock().and_then(|_file_guard| store.cleanup_expired_uploads()) {
+                    warn!(%error, "weight upload cleanup failed");
+                }
             }
-            Err(err) => error!(%err, "storage wire accept failed"),
         }
     }
 }
@@ -755,7 +948,7 @@ fn storage_ws_config() -> WebSocketConfig {
     WebSocketConfig::default().max_frame_size(Some(WEIGHT_FRAME_LIMIT))
 }
 
-async fn handshake(stream: TcpStream, acceptor: &TlsAcceptor) -> Result<Option<(tls::ServerStream, SeqState, String)>> {
+async fn handshake(stream: TcpStream, acceptor: &TlsAcceptor) -> Result<Option<(tls::ServerStream, SeqState, Hello)>> {
     let mut ws = tls::accept(acceptor, stream, Some(storage_ws_config())).await?;
     let mut seq = SeqState::default();
     let Some(hello_envelope) = recv_envelope(&mut ws).await.context("read hello")? else {
@@ -794,7 +987,7 @@ async fn handshake(stream: TcpStream, acceptor: &TlsAcceptor) -> Result<Option<(
     };
     let challenge_bytes = challenge_sign_bytes(&hello.node_id, &nonce);
     match verify_signature(&hello.public_key, &challenge_bytes, &auth.signature) {
-        Ok(true) => Ok(Some((ws, seq, hello.node_id))),
+        Ok(true) => Ok(Some((ws, seq, hello))),
         Ok(false) => {
             refuse_frame(&mut ws, &mut seq, RefusalCode::AuthFailed).await;
             Ok(None)
@@ -810,9 +1003,10 @@ async fn session(stream: TcpStream, acceptor: TlsAcceptor, store: Arc<StorageSto
     let authenticated = tokio::time::timeout(tls::HANDSHAKE_TIMEOUT, handshake(stream, &acceptor))
         .await
         .context("handshake timed out")??;
-    let Some((mut ws, mut seq, node_id)) = authenticated else {
+    let Some((mut ws, mut seq, hello)) = authenticated else {
         return Ok(());
     };
+    let node_id = &hello.node_id;
     info!(node_id = %node_id, %peer, "storage client authenticated");
     loop {
         let Some(frame) = recv_envelope(&mut ws).await.context("read storage request")? else {
@@ -821,7 +1015,7 @@ async fn session(stream: TcpStream, acceptor: TlsAcceptor, store: Arc<StorageSto
         if !seq.observe(frame.seq) {
             continue;
         }
-        match dispatch(&store, &node_id, frame.payload) {
+        match dispatch(&store, &hello, frame.epoch, frame.payload) {
             Ok(response) => send_envelope(&mut ws, &envelope_for(0, STORAGE_ID, &mut seq, response)).await?,
             Err(code) => {
                 warn!(code = %code, node_id, "storage request refused");
@@ -840,30 +1034,45 @@ fn store_failed<T>(result: Result<T>) -> std::result::Result<T, RefusalCode> {
     })
 }
 
-fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::result::Result<Message, RefusalCode> {
+fn dispatch(store: &StorageStore, hello: &Hello, epoch: u64, payload: Message) -> std::result::Result<Message, RefusalCode> {
+    let node_id = &hello.node_id;
     match payload {
         Message::HubDiscover => {
-            if !store.is_hub(node_id) {
-                require_admitted(store, node_id)?;
+            let conn = lock(&store.conn);
+            if store.is_hub(node_id) {
+                if !store_failed(store.admitted_hub(&conn, node_id))? {
+                    return Err(RefusalCode::NotAuthorized);
+                }
+            } else {
+                let roster: Option<Vec<RosterEntry>> = store_failed(read_json(&conn, KEY_ROSTER))?;
+                if !roster.is_some_and(|entries| entries.iter().any(|entry| entry.node_id == *node_id)) {
+                    return Err(RefusalCode::NotAdmitted);
+                }
             }
-            let record = store_failed(store.hub_record())?;
+            let record = store_failed(read_json(&conn, KEY_HUB_RECORD))?;
             Ok(Message::HubCurrentHub(HubCurrentHub { record }))
         }
         Message::HubStateRequest => {
-            require_hub(store, node_id)?;
-            let record = store_failed(store.hub_record())?;
-            let snapshot_json = store_failed(store.hub_snapshot())?;
+            let conn = lock(&store.conn);
+            if !store_failed(store.admitted_hub(&conn, node_id))? {
+                return Err(RefusalCode::NotAuthorized);
+            }
+            let record = store_failed(read_json(&conn, KEY_HUB_RECORD))?;
+            let snapshot_json = store_failed(read_json(&conn, KEY_HUB_SNAPSHOT))?;
             Ok(Message::HubStateSnapshot(HubStateSnapshot { record, snapshot_json }))
         }
         Message::HubRecordCas(cas) => {
             require_hub(store, node_id)?;
-            if cas.record.node_id != node_id {
+            if cas.record.node_id != *node_id {
                 return Err(RefusalCode::NotAuthorized);
+            }
+            if !valid_hub_address(&cas.record.address, node_id) {
+                return Err(RefusalCode::Malformed);
             }
             if cas.record.epoch <= cas.base_epoch || cas.record.epoch > cas.base_epoch.saturating_add(MAX_EPOCH_JUMP) {
                 return Err(RefusalCode::Malformed);
             }
-            if let Some(swapped) = store_failed(store.cas_hub_record(cas.base_epoch, &cas.record))? {
+            if let Some(swapped) = store_failed(store.cas_authorized(hello, cas.base_epoch, &cas.record))? {
                 Ok(Message::HubRecordSwapped(HubRecordSwapped { epoch: swapped.epoch }))
             } else {
                 warn!(base_epoch = cas.base_epoch, node_id, "record swap refused: epoch conflict");
@@ -874,6 +1083,9 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
         }
         Message::HubReplicate(replicate) => {
             require_hub(store, node_id)?;
+            if !valid_hub_address(&replicate.address, node_id) {
+                return Err(RefusalCode::Malformed);
+            }
             let snapshot: HubSnapshot = serde_json::from_str(&replicate.snapshot_json).map_err(|error| {
                 warn!(%error, "replicated hub snapshot rejected");
                 RefusalCode::Malformed
@@ -889,6 +1101,9 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
         }
         Message::WeightGet(get) => {
             require_admitted(store, node_id)?;
+            if !valid_weight_id(&get.model) {
+                return Err(RefusalCode::Malformed);
+            }
             match store_failed(store.weight_get_chunk(&get.model, get.offset))? {
                 Some((bytes, size_bytes, done)) => Ok(Message::WeightData(WeightData {
                     model: get.model,
@@ -904,17 +1119,22 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
         Message::WeightPut(put) => {
             require_admitted(store, node_id)?;
             let model = put.model;
+            if !valid_weight_id(&model) || put.bytes.len() as u64 > WEIGHT_CHUNK_BYTES * 2 {
+                store_failed(store.abort_upload(node_id, &model))?;
+                return Ok(Message::Refused(Refused { code: RefusalCode::Malformed }));
+            }
             let Ok(bytes) = aankh_protocol::hex::decode(&put.bytes) else {
+                store_failed(store.abort_upload(node_id, &model))?;
                 warn!(model, "weight upload refused: the chunk hex is undecodable");
                 return Ok(Message::Refused(Refused { code: RefusalCode::Malformed }));
             };
-            if !store.is_hub(node_id) && store_failed(store.has_weight(&model))? {
+            if store_failed(store.has_weight(&model))? {
                 return Ok(Message::Stored(Stored {
                     kind: "weight".to_owned(),
                     name: model,
                 }));
             }
-            match store_failed(store.weight_put_chunk(&model, put.seq, put.chunks, put.size_bytes, &bytes))? {
+            match store_failed(store.weight_put_chunk(node_id, &model, put.seq, put.chunks, put.size_bytes, &bytes))? {
                 WeightUpload::Invalid => {
                     warn!(model, "weight upload refused: the chunks are gapped or corrupt");
                     Ok(Message::Refused(Refused { code: RefusalCode::Malformed }))
@@ -927,6 +1147,9 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
         }
         Message::WeightUse(use_request) => {
             require_admitted(store, node_id)?;
+            if !valid_weight_id(&use_request.model) {
+                return Err(RefusalCode::Malformed);
+            }
             store_failed(store.weight_use(node_id, &use_request.model, use_request.in_use))?;
             Ok(Message::Stored(Stored {
                 kind: "weight_use".to_owned(),
@@ -934,25 +1157,24 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
             }))
         }
         Message::RunProvenance(provenance) => {
-            require_hub(store, node_id)?;
-            store_failed(store.append_provenance(&provenance.run_id, &provenance.events))?;
+            with_current_hub(store, node_id, epoch, || store.append_provenance(&provenance.run_id, &provenance.events))?;
             Ok(Message::Stored(Stored {
                 kind: "provenance".to_owned(),
                 name: provenance.run_id,
             }))
         }
         Message::RunTranscript(transcript) => {
-            require_hub(store, node_id)?;
-            store_failed(store.write_transcript(&transcript.run_id, &transcript.step_id, transcript.attempt, &transcript.content))?;
+            with_current_hub(store, node_id, epoch, || {
+                store.write_transcript(&transcript.run_id, &transcript.step_id, transcript.attempt, &transcript.content)
+            })?;
             Ok(Message::Stored(Stored {
                 kind: "transcript".to_owned(),
                 name: transcript.run_id,
             }))
         }
         Message::RunArtifact(artifact) => {
-            require_hub(store, node_id)?;
             let bytes: Vec<u8> = aankh_protocol::hex::decode(&artifact.bytes).map_err(|_| RefusalCode::Malformed)?;
-            store_failed(store.write_artifact(&artifact.run_id, &artifact.path, &bytes))?;
+            with_current_hub(store, node_id, epoch, || store.write_artifact(&artifact.run_id, &artifact.path, &bytes))?;
             Ok(Message::Stored(Stored {
                 kind: "artifact".to_owned(),
                 name: artifact.run_id,
@@ -967,8 +1189,26 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
     }
 }
 
+fn valid_hub_address(address: &str, node_id: &str) -> bool {
+    tls::parse_address(address).is_ok_and(|target| !target.authority.is_empty() && derive_node_id(&target.public_key) == node_id)
+}
+
+fn with_current_hub<T>(store: &StorageStore, node_id: &str, epoch: u64, action: impl FnOnce() -> Result<T>) -> std::result::Result<T, RefusalCode> {
+    require_hub(store, node_id)?;
+    let conn = lock(&store.conn);
+    if !store_failed(store.admitted_hub(&conn, node_id))? {
+        return Err(RefusalCode::NotAuthorized);
+    }
+    let record: Option<HubRecord> = store_failed(read_json(&conn, KEY_HUB_RECORD))?;
+    if !record.is_some_and(|record| record.node_id == node_id && record.epoch == epoch) {
+        return Err(RefusalCode::StaleAuthority);
+    }
+    store_failed(action())
+}
+
 fn require_hub(store: &StorageStore, node_id: &str) -> std::result::Result<(), RefusalCode> {
-    if store.is_hub(node_id) {
+    let conn = lock(&store.conn);
+    if store_failed(store.admitted_hub(&conn, node_id))? {
         return Ok(());
     }
     Err(RefusalCode::NotAuthorized)
@@ -1119,9 +1359,12 @@ pub async fn cas_record(storage_address: &str, key: &NodeKey, base_epoch: u64, r
 }
 
 pub async fn weight_get(storage_address: &str, key: &NodeKey, model: &str, timeout: Duration) -> Result<Option<Vec<u8>>> {
+    ensure!(valid_weight_id(model), "invalid weight content identity");
     let (mut ws, mut seq, node_id) = authenticated_session(storage_address, key).await?;
     let mut data: Vec<u8> = Vec::new();
     let mut offset: u64 = 0;
+    let mut expected_size = None;
+    let mut digest = sha2::Sha256::new();
     loop {
         let request = Message::WeightGet(WeightGet {
             model: model.to_owned(),
@@ -1134,10 +1377,27 @@ pub async fn weight_get(storage_address: &str, key: &NodeKey, model: &str, timeo
         };
         match response.payload {
             Message::WeightData(chunk) => {
+                ensure!(
+                    chunk.model == model && chunk.size_bytes > 0 && chunk.size_bytes <= MAX_WEIGHT_UPLOAD_BYTES,
+                    "invalid storage weight metadata"
+                );
+                ensure!(expected_size.is_none_or(|size| size == chunk.size_bytes), "storage weight size changed");
+                expected_size = Some(chunk.size_bytes);
+                ensure!(chunk.bytes.len() as u64 <= WEIGHT_CHUNK_BYTES * 2, "storage weight chunk is too large");
                 let bytes = aankh_protocol::hex::decode(&chunk.bytes).context("decode the storage weight bytes")?;
-                offset = offset.saturating_add(u64::try_from(bytes.len()).context("weight chunk size out of range")?);
+                ensure!(!bytes.is_empty(), "empty storage weight chunk");
+                offset = offset.checked_add(u64::try_from(bytes.len())?).context("storage weight size overflow")?;
+                ensure!(
+                    offset <= chunk.size_bytes && chunk.done == (offset == chunk.size_bytes),
+                    "invalid storage weight length"
+                );
+                digest.update(&bytes);
                 data.extend_from_slice(&bytes);
                 if chunk.done {
+                    ensure!(
+                        model.strip_prefix("sha256:") == Some(aankh_protocol::hex::encode(&digest.finalize()).as_str()),
+                        "storage weight digest mismatch"
+                    );
                     break;
                 }
             }
@@ -1202,7 +1462,12 @@ pub async fn push_once(storage_address: &str, key: &NodeKey, outbox: &Outbox) ->
     let mut delivered = false;
     let mut aborted: BTreeSet<String> = BTreeSet::new();
     for (kind, id, payload) in queued {
-        let message: Message = match serde_json::from_str(&payload) {
+        let parsed = if kind == KIND_PROVENANCE {
+            serde_json::from_str::<(u64, Message)>(&payload)
+        } else {
+            serde_json::from_str::<Message>(&payload).map(|message| (0, message))
+        };
+        let (epoch, message) = match parsed {
             Ok(message) => message,
             Err(error) => {
                 warn!(%error, id, "storage push row unparseable; dropping the row");
@@ -1214,12 +1479,15 @@ pub async fn push_once(storage_address: &str, key: &NodeKey, outbox: &Outbox) ->
             Message::WeightPut(put) => Some(put.model.clone()),
             _ => None,
         };
-        let envelope = envelope_for(0, &node_id, &mut seq, message);
+        let envelope = envelope_for(epoch, &node_id, &mut seq, message);
         if send_envelope(&mut ws, &envelope).await.is_err() {
             return Ok(delivered);
         }
         let response = next_frame(&mut ws, &mut seq, "storage push response").await?;
         match response.payload {
+            Message::Refused(refused) if kind == KIND_PROVENANCE && refused.code == RefusalCode::StaleAuthority => {
+                outbox.acknowledge(DEST_STORAGE, &kind, id)?;
+            }
             Message::Refused(refused) if refused.code == RefusalCode::Malformed => {
                 let Some(model) = upload_model else {
                     warn!(code = %refused.code, id, "storage refused a pushed row; keeping it for retry");

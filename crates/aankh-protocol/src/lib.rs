@@ -300,10 +300,20 @@ pub struct HubRecordSwapped {
 pub struct SourceSpec {
     pub registry: String,
     pub repo: String,
+    pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quant: Option<String>,
+}
+
+impl SourceSpec {
+    pub fn content_id(&self) -> Option<String> {
+        if self.sha256.len() != 64 || !self.sha256.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
+            return None;
+        }
+        Some(format!("sha256:{}", self.sha256))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -862,6 +872,7 @@ mod tests {
                 source: Some(SourceSpec {
                     registry: "http://reg".to_owned(),
                     repo: "org/model".to_owned(),
+                    sha256: "a".repeat(64),
                     tag: Some("v1".to_owned()),
                     quant: None,
                 }),
@@ -943,12 +954,14 @@ mod tests {
         let spec = SourceSpec {
             registry: "http://reg".to_owned(),
             repo: "org/model".to_owned(),
+            sha256: "a".repeat(64),
             tag: None,
             quant: None,
         };
         let json = serde_json::to_string(&spec);
-        assert_eq!(json.ok().as_deref(), Some("{\"registry\":\"http://reg\",\"repo\":\"org/model\"}"));
-        let parsed: Result<SourceSpec, _> = serde_json::from_str("{\"registry\":\"http://reg\",\"repo\":\"org/model\"}");
+        let expected = format!("{{\"registry\":\"http://reg\",\"repo\":\"org/model\",\"sha256\":\"{}\"}}", "a".repeat(64));
+        assert_eq!(json.ok().as_deref(), Some(expected.as_str()));
+        let parsed: Result<SourceSpec, _> = serde_json::from_str(&expected);
         assert_eq!(parsed.ok(), Some(spec));
     }
 

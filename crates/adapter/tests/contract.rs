@@ -743,6 +743,26 @@ async fn run_profile_conformance(case: &ProfileCase) -> Result<()> {
 }
 
 #[tokio::test]
+async fn parallel_fake_engines_report_their_own_bound_ports() -> Result<()> {
+    let (first, second) = tokio::try_join!(FakeEngine::spawn(&["--engine", "basalt"]), FakeEngine::spawn(&["--engine", "ollama"]),)?;
+    ensure!(first.port != second.port, "parallel engines must not share a port");
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    for engine in [&first, &second] {
+        let response: Value = client
+            .get(format!("http://127.0.0.1:{}/__harness/state", engine.port))
+            .send()
+            .await?
+            .json()
+            .await?;
+        ensure!(
+            response["pid"].as_u64() == engine.child.id().map(u64::from),
+            "port must reach its own fake engine"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn profile_conformance_basalt() -> Result<()> {
     run_profile_conformance(&ProfileCase {
         profile: "basalt",
@@ -900,7 +920,22 @@ async fn spawn_flag_injection_is_engine_specific() -> Result<()> {
         );
         ensure!(matches!(adapter.handshake.mode, EngineMode::Spawn), "{profile} spawned mode");
         ensure!(adapter.handshake.engine_pid.is_some(), "{profile} reports the engine pid");
-        ensure!(adapter.handshake.engine_port.is_some(), "{profile} reports the allocated engine port");
+        if matches!(profile, "llama.cpp" | "vllm") {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(adapter.handshake.engine_port.is_none(), "{profile} must not expose a TCP engine port");
+            let state = poll_until(Duration::from_secs(20), || async {
+                let Ok(bytes) = std::fs::read(&state_path) else { return Ok(None) };
+                Ok(serde_json::from_slice::<Value>(&bytes).ok())
+            })
+            .await?
+            .context("socket engine did not write state")?;
+            let socket = state["socket"].as_str().context("missing engine socket")?;
+            let parent = Path::new(socket).parent().context("socket has no parent")?;
+            let mode = std::fs::metadata(parent)?.permissions().mode();
+            ensure!(mode & 0o077 == 0, "{profile} socket directory is accessible to other users");
+        } else {
+            ensure!(adapter.handshake.engine_port.is_some(), "{profile} reports the allocated engine port");
+        }
         let client = adapter.client()?;
         poll_until(Duration::from_secs(20), || async {
             let health = client.health().await?;
@@ -919,6 +954,31 @@ async fn spawn_flag_injection_is_engine_specific() -> Result<()> {
             gamma.state,
             expected_state
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_engine_network_options_keep_tcp_spawn_available() -> Result<()> {
+    for profile in ["llama.cpp", "vllm"] {
+        let state_path = std::env::temp_dir().join(format!("aankh-tcp-fallback-{}-{}.json", std::process::id(), profile));
+        let _ = std::fs::remove_file(&state_path);
+        let spec = spawn_spec(
+            profile,
+            "tcp-fallback",
+            PYTHON,
+            &["--engine", profile, "--models", "gamma", "--host", "127.0.0.1"],
+            &state_path,
+        );
+        let adapter = start_adapter(&spec, "fallback-token").await?;
+        ensure!(adapter.handshake.engine_port.is_some(), "{profile} explicit host must retain TCP");
+        let client = adapter.client()?;
+        poll_until(Duration::from_secs(20), || async {
+            let health = client.health().await?;
+            Ok((health.readiness == Readiness::Ready).then_some(()))
+        })
+        .await?
+        .context("TCP fallback did not become ready")?;
     }
     Ok(())
 }

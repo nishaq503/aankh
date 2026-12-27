@@ -46,15 +46,27 @@ pub(crate) fn generated_config(models: &[ModelSpec], port: u16) -> serde_json::V
     })
 }
 
-pub(crate) fn write_spawn_config(spec: &EngineSpec, engine_port: u16) -> Result<Option<PathBuf>> {
+pub(crate) fn write_spawn_config(spec: &EngineSpec, engine_port: u16, private_dir: &Path) -> Result<Option<PathBuf>> {
     let config = generated_config(&spec.models, engine_port);
     let safe_engine = safe_engine_name(&spec.engine);
     for attempt in 0..16_u8 {
         let stamp = crate::contract::now_ms();
         let suffix = if attempt == 0 { String::new() } else { format!("-{attempt}") };
-        let config_path = std::env::temp_dir().join(format!("aankh-{safe_engine}-{}-{stamp}{suffix}.json", std::process::id()));
+        let config_path = private_dir.join(format!("aankh-{safe_engine}-{}-{stamp}{suffix}.json", std::process::id()));
         match write_private_json(&config_path, &config) {
-            Ok(()) => return Ok(Some(config_path)),
+            Ok(()) => {
+                if let Some(key) = &spec.api_key {
+                    if key.contains(['\n', '\r']) {
+                        let _ = std::fs::remove_file(&config_path);
+                        bail!("basalt API key must fit on one line");
+                    }
+                    if let Err(error) = write_private_key(&config_path.with_extension("key"), key) {
+                        let _ = std::fs::remove_file(&config_path);
+                        return Err(error).context("write private engine key");
+                    }
+                }
+                return Ok(Some(config_path));
+            }
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
             Err(error) => {
                 return Err(error).with_context(|| format!("write generated config {}", config_path.display()));
@@ -78,9 +90,21 @@ fn safe_engine_name(engine: &str) -> String {
     if cleaned.is_empty() { "engine".to_owned() } else { cleaned }
 }
 
+fn write_private_key(path: &Path, key: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)?;
+    if let Err(error) = file.write_all(key.as_bytes()) {
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
 fn write_private_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)?;
     file.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
     file.write_all(b"\n")?;
     #[cfg(unix)]
@@ -99,8 +123,8 @@ pub(crate) fn spawn_command(spec: &EngineSpec, config_path: Option<&Path>) -> Re
 fn build_command(spec: &EngineSpec, config_path: &Path) -> std::process::Command {
     let mut command = shared::engine_command(spec.executable.as_deref().unwrap_or(DEFAULT_EXECUTABLE));
     command.args(&spec.args).arg("--config").arg(config_path).arg("--host").arg(shared::LOOPBACK);
-    if let Some(key) = &spec.api_key {
-        command.arg("--api-key").arg(key);
+    if spec.api_key.is_some() {
+        command.arg("--api-key-file").arg(config_path.with_extension("key"));
     }
     command
 }
@@ -115,8 +139,7 @@ pub(crate) async fn health_probe(shared: &Shared) -> EngineHealth {
         return EngineHealth::Ready;
     }
     if status == 503 {
-        let percent = response
-            .json::<serde_json::Value>()
+        let percent = shared::response_json::<serde_json::Value>(response)
             .await
             .ok()
             .and_then(|value| value.get("load").and_then(|load| load.get("percent")).and_then(serde_json::Value::as_f64));
@@ -132,7 +155,7 @@ pub(crate) async fn engine_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
         .await
         .context("engine /v1/models")?;
     let status = response.status();
-    let value: serde_json::Value = response.json().await.context("engine /v1/models body")?;
+    let value: serde_json::Value = shared::response_json(response).await.context("engine /v1/models body")?;
     if !status.is_success() {
         anyhow::bail!("engine /v1/models returned {status}");
     }
@@ -186,7 +209,7 @@ pub(crate) async fn request_counts(shared: &Shared) -> (Option<u64>, Option<u64>
         return (None, None);
     };
     let status = response.status();
-    let Ok(value) = response.json().await else {
+    let Ok(value) = shared::response_json(response).await else {
         return (None, None);
     };
     if !status.is_success() {
@@ -251,6 +274,34 @@ mod tests {
         let command = build_command(&spec, Path::new("/tmp/basalt.json"));
         let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert_eq!(args, ["--lazy", "--config", "/tmp/basalt.json", "--host", "127.0.0.1"]);
+    }
+
+    #[test]
+    fn api_key_is_in_a_private_file_not_process_arguments() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let spec = EngineSpec {
+            contract: crate::contract::CONTRACT_VERSION,
+            profile: "basalt".to_owned(),
+            mode: crate::contract::EngineMode::Spawn,
+            engine: "key-test".to_owned(),
+            executable: None,
+            args: Vec::new(),
+            models: Vec::new(),
+            address: None,
+            api_key: Some("secret-value".to_owned()),
+            ready_timeout_secs: None,
+        };
+        let config = write_spawn_config(&spec, 1234, &std::env::temp_dir())?.context("missing config")?;
+        let key_path = config.with_extension("key");
+        let command = build_command(&spec, &config);
+        let args: Vec<_> = command.get_args().collect();
+        assert!(!args.iter().any(|arg| arg.to_string_lossy().contains("secret-value")));
+        assert!(args.windows(2).any(|args| args[0] == "--api-key-file" && args[1] == key_path.as_os_str()));
+        assert_eq!(std::fs::read_to_string(&key_path)?, "secret-value");
+        assert_eq!(std::fs::metadata(&key_path)?.permissions().mode() & 0o077, 0);
+        std::fs::remove_file(key_path)?;
+        std::fs::remove_file(config)?;
+        Ok(())
     }
 
     #[test]

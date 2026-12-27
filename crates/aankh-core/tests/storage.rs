@@ -13,6 +13,7 @@ use anyhow::Result;
 use anyhow::ensure;
 use futures_util::SinkExt;
 use futures_util::StreamExt;
+use sha2::Digest;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
@@ -50,6 +51,14 @@ use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::hello_sign_bytes;
 
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
+
+fn content_id(data: &[u8]) -> String {
+    format!("sha256:{}", aankh_protocol::hex::encode(&sha2::Sha256::digest(data)))
+}
+
+fn hub_address(key: &NodeKey) -> String {
+    tls::format_address("127.0.0.1:9", &key.public_hex())
+}
 
 fn scratch_dir(name: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("aankh-storage-{name}-{}", std::process::id()));
@@ -144,8 +153,15 @@ async fn send_frame<S>(ws: &mut WebSocketStream<S>, seq: &mut SeqState, node_id:
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    send_frame_at_epoch(ws, seq, node_id, 0, payload).await
+}
+
+async fn send_frame_at_epoch<S>(ws: &mut WebSocketStream<S>, seq: &mut SeqState, node_id: &str, epoch: u64, payload: Message) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let envelope = Envelope {
-        epoch: 0,
+        epoch,
         node_id: node_id.to_owned(),
         seq: seq.next_seq(),
         ack: seq.ack(),
@@ -178,8 +194,311 @@ async fn request(client: &mut RawClient, payload: Message) -> Result<()> {
     send_frame(&mut client.ws, &mut client.seq, &client.node_id, payload).await
 }
 
+async fn request_at_epoch(client: &mut RawClient, epoch: u64, payload: Message) -> Result<()> {
+    send_frame_at_epoch(&mut client.ws, &mut client.seq, &client.node_id, epoch, payload).await
+}
+
 async fn respond(client: &mut RawClient) -> Result<Message> {
     Ok(recv_frame(&mut client.ws).await?.payload)
+}
+
+fn put(model: &str, data: &[u8], seq: u32, chunks: u32, size_bytes: u64) -> Message {
+    Message::WeightPut(WeightPut {
+        model: model.to_owned(),
+        bytes: aankh_protocol::hex::encode(data),
+        size_bytes,
+        seq,
+        chunks,
+    })
+}
+
+#[tokio::test]
+async fn former_hub_cannot_write_or_replicate_after_authority_changes() -> Result<()> {
+    let root = scratch_dir("former-hub")?;
+    let storage = start_storage(&root, "former-hub").await?;
+    let old = NodeKey::generate();
+    let new = NodeKey::generate();
+    storage.store.set_hub_ids([old.node_id(), new.node_id()]);
+    let snapshot = empty_snapshot(vec![entry(&old, "old"), entry(&new, "new")])?;
+    ensure!(wire::storage::replicate(&storage.address, &old, 1, &hub_address(&old), &snapshot, CLIENT_TIMEOUT).await? == ReplicateOutcome::Replicated(1));
+    let next = HubRecord {
+        node_id: new.node_id(),
+        address: hub_address(&new),
+        epoch: 2,
+    };
+    ensure!(wire::storage::cas_record(&storage.address, &new, 1, &next, CLIENT_TIMEOUT).await? == CasOutcome::Swapped(2));
+    ensure!(wire::storage::fetch_state(&storage.address, &old, CLIENT_TIMEOUT).await?.record == Some(next.clone()));
+    ensure!(
+        wire::storage::replicate(&storage.address, &old, 3, &hub_address(&old), &snapshot, CLIENT_TIMEOUT).await?
+            == ReplicateOutcome::Refused(RefusalCode::StaleAuthority)
+    );
+    ensure!(wire::storage::replicate(&storage.address, &new, 2, &hub_address(&new), &snapshot, CLIENT_TIMEOUT).await? == ReplicateOutcome::Replicated(2));
+    let mut client = raw_client(&storage.address, &old).await?;
+    request_at_epoch(
+        &mut client,
+        1,
+        Message::RunTranscript(RunTranscript {
+            run_id: "run".to_owned(),
+            step_id: "step".to_owned(),
+            attempt: 1,
+            content: "forged".to_owned(),
+        }),
+    )
+    .await?;
+    ensure!(matches!(respond(&mut client).await?, Message::Refused(refused) if refused.code == RefusalCode::StaleAuthority));
+    ensure!(storage.store.list_runs()?.is_empty());
+    let back = HubRecord {
+        node_id: old.node_id(),
+        address: hub_address(&old),
+        epoch: 3,
+    };
+    ensure!(wire::storage::cas_record(&storage.address, &old, 2, &back, CLIENT_TIMEOUT).await? == CasOutcome::Swapped(3));
+    let mut client = raw_client(&storage.address, &old).await?;
+    request_at_epoch(
+        &mut client,
+        1,
+        Message::RunArtifact(RunArtifact {
+            run_id: "run".to_owned(),
+            path: "artifact".to_owned(),
+            bytes: "00".to_owned(),
+        }),
+    )
+    .await?;
+    ensure!(matches!(respond(&mut client).await?, Message::Refused(refused) if refused.code == RefusalCode::StaleAuthority));
+    ensure!(storage.store.list_runs()?.is_empty());
+    let next = HubRecord {
+        node_id: new.node_id(),
+        address: hub_address(&new),
+        epoch: 4,
+    };
+    ensure!(wire::storage::cas_record(&storage.address, &new, 3, &next, CLIENT_TIMEOUT).await? == CasOutcome::Swapped(4));
+    let revoked = empty_snapshot(vec![entry(&new, "new")])?;
+    ensure!(wire::storage::replicate(&storage.address, &new, 4, &hub_address(&new), &revoked, CLIENT_TIMEOUT).await? == ReplicateOutcome::Replicated(4));
+    ensure!(wire::storage::fetch_state(&storage.address, &old, CLIENT_TIMEOUT).await.is_err());
+    ensure!(wire::storage::discover(&storage.address, &old, CLIENT_TIMEOUT).await.is_err());
+    ensure!(
+        wire::storage::replicate(&storage.address, &old, 5, &hub_address(&old), &snapshot, CLIENT_TIMEOUT).await?
+            == ReplicateOutcome::Refused(RefusalCode::NotAuthorized)
+    );
+    let forged = HubRecord {
+        node_id: old.node_id(),
+        address: hub_address(&old),
+        epoch: 5,
+    };
+    ensure!(wire::storage::cas_record(&storage.address, &old, 4, &forged, CLIENT_TIMEOUT).await? == CasOutcome::Refused(RefusalCode::NotAuthorized));
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn bootstrap_cas_seeds_only_the_authenticated_hub_and_empty_roster_revokes_it() -> Result<()> {
+    let root = scratch_dir("bootstrap-cas")?;
+    let storage = start_storage(&root, "bootstrap-cas").await?;
+    let hub = NodeKey::generate();
+    let standby = NodeKey::generate();
+    storage.store.set_hub_ids([hub.node_id(), standby.node_id()]);
+    let record = HubRecord {
+        node_id: hub.node_id(),
+        address: hub_address(&hub),
+        epoch: 1,
+    };
+    let mismatched = HubRecord {
+        address: hub_address(&standby),
+        ..record.clone()
+    };
+    ensure!(wire::storage::cas_record(&storage.address, &hub, 0, &mismatched, CLIENT_TIMEOUT).await? == CasOutcome::Refused(RefusalCode::Malformed));
+    ensure!(storage.store.hub_record()?.is_none());
+    ensure!(wire::storage::cas_record(&storage.address, &hub, 0, &record, CLIENT_TIMEOUT).await? == CasOutcome::Swapped(1));
+    ensure!(wire::storage::fetch_state(&storage.address, &hub, CLIENT_TIMEOUT).await?.record == Some(record));
+    ensure!(wire::storage::fetch_state(&storage.address, &standby, CLIENT_TIMEOUT).await.is_err());
+    let snapshot = empty_snapshot(vec![entry(&hub, "hub"), entry(&standby, "standby")])?;
+    ensure!(
+        wire::storage::replicate(&storage.address, &hub, 1, &hub_address(&standby), &snapshot, CLIENT_TIMEOUT).await?
+            == ReplicateOutcome::Refused(RefusalCode::Malformed)
+    );
+    ensure!(wire::storage::replicate(&storage.address, &hub, 1, &hub_address(&hub), &snapshot, CLIENT_TIMEOUT).await? == ReplicateOutcome::Replicated(1));
+    ensure!(wire::storage::fetch_state(&storage.address, &standby, CLIENT_TIMEOUT).await.is_ok());
+    storage.store.set_roster(&[])?;
+    ensure!(wire::storage::fetch_state(&storage.address, &hub, CLIENT_TIMEOUT).await.is_err());
+    ensure!(wire::storage::fetch_state(&storage.address, &standby, CLIENT_TIMEOUT).await.is_err());
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn uploads_reject_overflow_corruption_and_other_uploaders() -> Result<()> {
+    let root = scratch_dir("upload-bounds")?;
+    let storage = start_storage(&root, "upload-bounds").await?;
+    let owner = NodeKey::generate();
+    let other = NodeKey::generate();
+    storage.store.set_roster(&[entry(&owner, "owner"), entry(&other, "other")])?;
+    let model = content_id(b"abcd");
+    let mut client = raw_client(&storage.address, &owner).await?;
+    request(&mut client, put(&model, b"abc", 0, 2, 4)).await?;
+    ensure!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    let staging = root
+        .join("storage-upload-bounds")
+        .join("weight-staging")
+        .join(aankh_protocol::hex::encode(model.as_bytes()));
+    ensure!(staging.exists());
+    use std::os::unix::fs::PermissionsExt;
+    ensure!(std::fs::metadata(&staging)?.permissions().mode() & 0o777 == 0o600);
+    let mut intruder = raw_client(&storage.address, &other).await?;
+    request(&mut intruder, put(&model, b"d", 1, 2, 4)).await?;
+    ensure!(matches!(respond(&mut intruder).await?, Message::Refused(refused) if refused.code == RefusalCode::Malformed));
+    ensure!(staging.exists());
+    request(&mut client, put(&model, b"de", 1, 2, 4)).await?;
+    ensure!(matches!(respond(&mut client).await?, Message::Refused(refused) if refused.code == RefusalCode::Malformed));
+    ensure!(!staging.exists());
+    ensure!(wire::storage::weight_get(&storage.address, &owner, &model, CLIENT_TIMEOUT).await?.is_none());
+    request(&mut client, put(&model, b"a", 0, 2, 4)).await?;
+    ensure!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    request(
+        &mut client,
+        Message::WeightPut(WeightPut {
+            model: model.clone(),
+            bytes: "zz".to_owned(),
+            size_bytes: 4,
+            seq: 1,
+            chunks: 2,
+        }),
+    )
+    .await?;
+    ensure!(matches!(respond(&mut client).await?, Message::Refused(refused) if refused.code == RefusalCode::Malformed));
+    ensure!(!staging.exists());
+    request(&mut client, put(&model, b"xxxx", 0, 1, 4)).await?;
+    ensure!(matches!(respond(&mut client).await?, Message::Refused(refused) if refused.code == RefusalCode::Malformed));
+    ensure!(!staging.exists());
+    ensure!(storage.store.weight_list()?.is_empty());
+    request(&mut client, put(&model, b"abcd", 0, 1, 4)).await?;
+    ensure!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    let path = root
+        .join("storage-upload-bounds")
+        .join("weights")
+        .join(aankh_protocol::hex::encode(model.as_bytes()));
+    std::fs::write(path, b"xxxx")?;
+    ensure!(wire::storage::weight_get(&storage.address, &owner, &model, CLIENT_TIMEOUT).await.is_err());
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_uploads_have_a_global_reservation_limit_and_expire() -> Result<()> {
+    let root = scratch_dir("upload-quota")?;
+    let storage = start_storage(&root, "upload-quota").await?;
+    let key = NodeKey::generate();
+    storage.store.set_roster(&[entry(&key, "up")])?;
+    let second_store = Arc::new(wire::storage::StorageStore::open(&wire::storage::db_path(&root.join("storage-upload-quota")))?);
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let second_key = NodeKey::generate();
+    let second_address = tls::format_address(&listener.local_addr()?.to_string(), &second_key.public_hex());
+    let second_task = tokio::spawn(async move {
+        let _ = wire::storage::serve(listener, second_store, &second_key).await;
+    });
+    let attempts = (0..33u8).map(|index| {
+        let address = if index % 2 == 0 { storage.address.clone() } else { second_address.clone() };
+        let key = key.clone();
+        async move {
+            let mut client = raw_client(&address, &key).await?;
+            let model = content_id(&[index, 42]);
+            request(&mut client, put(&model, &[index], 0, 2, 2)).await?;
+            Ok::<_, anyhow::Error>((model, respond(&mut client).await?))
+        }
+    });
+    let results = futures_util::future::join_all(attempts).await.into_iter().collect::<Result<Vec<_>>>()?;
+    ensure!(results.iter().filter(|(_, result)| matches!(result, Message::Stored(_))).count() == 32);
+    ensure!(
+        results
+            .iter()
+            .filter(|(_, result)| matches!(result, Message::Refused(refused) if refused.code == RefusalCode::Malformed))
+            .count()
+            == 1
+    );
+    let staging_dir = root.join("storage-upload-quota").join("weight-staging");
+    ensure!(std::fs::read_dir(&staging_dir)?.count() == 32);
+    let stale = &results
+        .iter()
+        .find(|(_, result)| matches!(result, Message::Stored(_)))
+        .context("missing staged upload")?
+        .0;
+    let conn = rusqlite::Connection::open(wire::storage::db_path(&root.join("storage-upload-quota")))?;
+    conn.execute("UPDATE weight_uploads SET updated_ms = 0 WHERE model = ?1", [stale])?;
+    let mut client = raw_client(&storage.address, &key).await?;
+    let model = content_id(&[100, 42]);
+    request(&mut client, put(&model, &[100], 0, 2, 2)).await?;
+    ensure!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    ensure!(!staging_dir.join(aankh_protocol::hex::encode(stale.as_bytes())).exists());
+    ensure!(std::fs::read_dir(&staging_dir)?.count() == 32);
+    storage.task.abort();
+    second_task.abort();
+    let reopened = wire::storage::StorageStore::open(&wire::storage::db_path(&root.join("storage-upload-quota")))?;
+    ensure!(std::fs::read_dir(&staging_dir)?.count() == 32);
+    conn.execute("UPDATE weight_uploads SET updated_ms = 0", [])?;
+    drop(conn);
+    drop(reopened);
+    let reopened = wire::storage::StorageStore::open(&wire::storage::db_path(&root.join("storage-upload-quota")))?;
+    ensure!(std::fs::read_dir(&staging_dir)?.count() == 0);
+    ensure!(reopened.weight_list()?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn simultaneous_reservations_cannot_exceed_available_space() -> Result<()> {
+    let root = scratch_dir("upload-reservation")?;
+    let storage = start_storage(&root, "upload-reservation").await?;
+    let key = NodeKey::generate();
+    storage.store.set_roster(&[entry(&key, "up")])?;
+    let usable = storage.store.disk_free()?.saturating_sub(1024 * 1024 * 1024).min(128 * 1024 * 1024 * 1024);
+    ensure!(usable > 2, "insufficient disk space for reservation test");
+    let size = usable / 2 + 1;
+    let mut first = raw_client(&storage.address, &key).await?;
+    let mut second = raw_client(&storage.address, &key).await?;
+    request(&mut first, put(&content_id(b"one"), b"a", 0, 2, size)).await?;
+    ensure!(matches!(respond(&mut first).await?, Message::Stored(_)));
+    request(&mut second, put(&content_id(b"two"), b"b", 0, 2, size)).await?;
+    ensure!(matches!(respond(&mut second).await?, Message::Refused(refused) if refused.code == RefusalCode::Malformed));
+    let staging = root.join("storage-upload-reservation").join("weight-staging");
+    ensure!(std::fs::read_dir(staging)?.count() == 1);
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn storage_files_and_directories_are_private() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let root = scratch_dir("permissions")?;
+    let storage = start_storage(&root, "permissions").await?;
+    let key = NodeKey::generate();
+    storage.store.set_roster(&[entry(&key, "up")])?;
+    let mut client = raw_client(&storage.address, &key).await?;
+    let model = content_id(b"weight");
+    request(&mut client, put(&model, b"weight", 0, 1, 6)).await?;
+    ensure!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    storage.store.write_transcript("run", "step", 1, "secret")?;
+    storage.store.write_artifact("run", "nested/file", b"secret")?;
+    let base = root.join("storage-permissions");
+    let run = base.join("runs").join(weights::safe_key("run"));
+    let paths = [
+        (base.clone(), 0o700),
+        (base.join("storage.sqlite"), 0o600),
+        (base.join("weights"), 0o700),
+        (base.join("weight-staging"), 0o700),
+        (base.join("weights").join(aankh_protocol::hex::encode(model.as_bytes())), 0o600),
+        (run.clone(), 0o700),
+        (run.join("transcripts"), 0o700),
+        (run.join("transcripts").join(format!("{}-a1.txt", weights::safe_key("step"))), 0o600),
+        (run.join("files").join(weights::safe_key("nested")), 0o700),
+        (run.join("files").join(weights::safe_key("nested")).join(weights::safe_key("file")), 0o600),
+    ];
+    for (path, mode) in paths {
+        ensure!(
+            std::fs::metadata(&path)?.permissions().mode() & 0o777 == mode,
+            "incorrect permissions on {}",
+            path.display()
+        );
+    }
+    storage.task.abort();
+    Ok(())
 }
 
 #[tokio::test]
@@ -285,12 +604,12 @@ async fn stray_machine_is_refused_everywhere_until_a_hub_bootstraps_the_roster()
     ensure!(record.is_none(), "fresh storage must hold no hub record: {record:?}");
 
     let snapshot_json = empty_snapshot(vec![entry(&hub_key, "hub"), entry(&peer_key, "peer")])?;
-    let outcome = wire::storage::replicate(&storage.address, &hub_key, 1, "wss://127.0.0.1:9", &snapshot_json, CLIENT_TIMEOUT).await?;
+    let outcome = wire::storage::replicate(&storage.address, &hub_key, 1, &hub_address(&hub_key), &snapshot_json, CLIENT_TIMEOUT).await?;
     ensure!(outcome == ReplicateOutcome::Replicated(1), "bootstrap replication: {outcome:?}");
 
-    let missing = wire::storage::weight_get(&storage.address, &peer_key, "missing", CLIENT_TIMEOUT).await?;
+    let missing = wire::storage::weight_get(&storage.address, &peer_key, &content_id(b"missing"), CLIENT_TIMEOUT).await?;
     ensure!(missing.is_none(), "an admitted weight fetch must be answered after replication");
-    let stray = wire::storage::weight_get(&storage.address, &stray_key, "missing", CLIENT_TIMEOUT).await;
+    let stray = wire::storage::weight_get(&storage.address, &stray_key, &content_id(b"missing"), CLIENT_TIMEOUT).await;
     ensure!(stray.is_err(), "a stray stays out of a populated roster");
 
     storage.task.abort();
@@ -305,7 +624,7 @@ async fn admitted_non_hub_member_cannot_touch_hub_state_or_runs() -> Result<()> 
     let member_key = NodeKey::generate();
     storage.store.set_hub_ids([hub_key.node_id()]);
     let snapshot_json = empty_snapshot(vec![entry(&hub_key, "hub"), entry(&member_key, "member")])?;
-    let outcome = wire::storage::replicate(&storage.address, &hub_key, 1, "wss://127.0.0.1:9", &snapshot_json, CLIENT_TIMEOUT).await?;
+    let outcome = wire::storage::replicate(&storage.address, &hub_key, 1, &hub_address(&hub_key), &snapshot_json, CLIENT_TIMEOUT).await?;
     ensure!(outcome == ReplicateOutcome::Replicated(1), "bootstrap replication: {outcome:?}");
     let record = storage.store.hub_record()?;
 
@@ -359,25 +678,25 @@ async fn junk_snapshots_and_implausible_epochs_leave_storage_intact() -> Result<
     let other_key = NodeKey::generate();
     storage.store.set_hub_ids([hub_key.node_id(), other_key.node_id()]);
     let snapshot_json = empty_snapshot(vec![entry(&hub_key, "hub")])?;
-    let outcome = wire::storage::replicate(&storage.address, &hub_key, 1, "wss://127.0.0.1:9", &snapshot_json, CLIENT_TIMEOUT).await?;
+    let outcome = wire::storage::replicate(&storage.address, &hub_key, 1, &hub_address(&hub_key), &snapshot_json, CLIENT_TIMEOUT).await?;
     ensure!(outcome == ReplicateOutcome::Replicated(1), "bootstrap replication: {outcome:?}");
     let record = storage.store.hub_record()?;
     let roster = storage.store.roster()?;
 
-    let junk = wire::storage::replicate(&storage.address, &hub_key, 1, "wss://127.0.0.1:9", "junk", CLIENT_TIMEOUT).await?;
+    let junk = wire::storage::replicate(&storage.address, &hub_key, 1, &hub_address(&hub_key), "junk", CLIENT_TIMEOUT).await?;
     ensure!(
         junk == ReplicateOutcome::Refused(RefusalCode::Malformed),
         "a junk snapshot must be refused: {junk:?}"
     );
     let jump = 1 + MAX_EPOCH_JUMP + 1;
-    let replicated = wire::storage::replicate(&storage.address, &hub_key, jump, "wss://127.0.0.1:9", &snapshot_json, CLIENT_TIMEOUT).await?;
+    let replicated = wire::storage::replicate(&storage.address, &hub_key, jump, &hub_address(&hub_key), &snapshot_json, CLIENT_TIMEOUT).await?;
     ensure!(
         replicated == ReplicateOutcome::Refused(RefusalCode::StaleAuthority),
         "implausible replication epoch: {replicated:?}"
     );
     let mut next = HubRecord {
         node_id: hub_key.node_id(),
-        address: "wss://127.0.0.1:9".to_owned(),
+        address: hub_address(&hub_key),
         epoch: jump,
     };
     let swap = wire::storage::cas_record(&storage.address, &hub_key, 1, &next, CLIENT_TIMEOUT).await?;
@@ -408,18 +727,20 @@ async fn a_node_cannot_release_another_nodes_pin_or_overwrite_a_weight() -> Resu
             disk_bytes: 1 << 20,
         },
     )?;
-    weights::queue_weight_upload(&outbox, "m", b"original", 64)?;
+    let model = content_id(b"original");
+    weights::queue_weight_upload(&outbox, &model, b"original", 64)?;
     ensure!(wire::storage::push_once(&storage.address, &owner, &outbox).await?, "upload failed");
-    wire::storage::weight_use(&storage.address, &owner, "m", true, CLIENT_TIMEOUT).await?;
-    wire::storage::weight_use(&storage.address, &other, "m", false, CLIENT_TIMEOUT).await?;
+    wire::storage::weight_use(&storage.address, &owner, &model, true, CLIENT_TIMEOUT).await?;
+    wire::storage::weight_use(&storage.address, &other, &model, false, CLIENT_TIMEOUT).await?;
     storage.store.set_eviction_floor(1u64 << 62)?;
     let evicted = storage.store.evict_weights_with(0)?;
     ensure!(evicted.is_empty(), "another node must not release the pin: {evicted:?}");
 
     storage.store.set_eviction_floor(0)?;
-    weights::queue_weight_upload(&outbox, "m", b"poisoned", 64)?;
-    wire::storage::push_once(&storage.address, &other, &outbox).await?;
-    let got = wire::storage::weight_get(&storage.address, &owner, "m", CLIENT_TIMEOUT).await?;
+    let mut attacker = raw_client(&storage.address, &other).await?;
+    request(&mut attacker, put(&model, b"poisoned", 0, 1, 8)).await?;
+    let _ = respond(&mut attacker).await?;
+    let got = wire::storage::weight_get(&storage.address, &owner, &model, CLIENT_TIMEOUT).await?;
     ensure!(got.as_deref() == Some(&b"original"[..]), "a non-hub upload must not overwrite: {got:?}");
 
     storage.task.abort();
@@ -441,25 +762,27 @@ async fn chunked_weight_rides_the_outbox_and_reassembles() -> Result<()> {
     )
     .context("open the test outbox")?;
     let data: Vec<u8> = (0..200u32).map(|index| u8::try_from(index % 251).unwrap_or(0)).collect();
-    weights::queue_weight_upload(&outbox, "big-model", &data, 64)?;
+    let model = content_id(&data);
+    weights::queue_weight_upload(&outbox, &model, &data, 64)?;
     let delivered = wire::storage::push_once(&storage.address, &key, &outbox).await?;
     ensure!(delivered, "no weight chunk was delivered");
     ensure!(
         outbox.pending(DEST_STORAGE, KIND_WEIGHTS, 64)?.is_empty(),
         "delivered chunk rows must be acknowledged"
     );
-    let got = wire::storage::weight_get(&storage.address, &key, "big-model", Duration::from_secs(5)).await?;
+    let got = wire::storage::weight_get(&storage.address, &key, &model, Duration::from_secs(5)).await?;
     ensure!(got.as_deref() == Some(data.as_slice()), "the reassembled weight must match the upload");
     let rows = storage.store.weight_list()?;
     ensure!(
-        rows.iter().any(|row| row.model == "big-model" && row.size_bytes == 200),
+        rows.iter().any(|row| row.model == model && row.size_bytes == 200),
         "the weight registry row is missing: {rows:?}"
     );
 
-    weights::queue_weight_upload(&outbox, "small-model", b"tiny", 64)?;
+    let small_model = content_id(b"tiny");
+    weights::queue_weight_upload(&outbox, &small_model, b"tiny", 64)?;
     let delivered = wire::storage::push_once(&storage.address, &key, &outbox).await?;
     ensure!(delivered, "the single-chunk weight was not delivered");
-    let got = wire::storage::weight_get(&storage.address, &key, "small-model", Duration::from_secs(5)).await?;
+    let got = wire::storage::weight_get(&storage.address, &key, &small_model, Duration::from_secs(5)).await?;
     ensure!(got.as_deref() == Some(&b"tiny"[..]), "the single-chunk weight must round-trip");
 
     storage.task.abort();
@@ -482,10 +805,11 @@ async fn storage_serves_a_weight_larger_than_one_get_chunk() -> Result<()> {
     .context("open the test outbox")?;
     let size = usize::try_from(wire::storage::WEIGHT_CHUNK_BYTES + 1).context("the get chunk constant is out of range")?;
     let data = vec![0xA5u8; size];
-    weights::queue_weight_upload(&outbox, "huge-model", &data, 1 << 20)?;
+    let model = content_id(&data);
+    weights::queue_weight_upload(&outbox, &model, &data, 1 << 20)?;
     let delivered = wire::storage::push_once(&storage.address, &key, &outbox).await?;
     ensure!(delivered, "the huge weight chunks were not delivered");
-    let got = wire::storage::weight_get(&storage.address, &key, "huge-model", Duration::from_secs(30)).await?;
+    let got = wire::storage::weight_get(&storage.address, &key, &model, Duration::from_secs(30)).await?;
     ensure!(got.as_deref() == Some(data.as_slice()), "a multi-chunk fetch must reassemble the full weight");
     storage.task.abort();
     Ok(())
@@ -506,7 +830,7 @@ async fn a_shed_chunk_aborts_the_upload_and_drains_its_rows() -> Result<()> {
     )
     .context("open the test outbox")?;
     let data = vec![0x5Au8; 100];
-    weights::queue_weight_upload(&outbox, "gap-model", &data, 32)?;
+    weights::queue_weight_upload(&outbox, &content_id(&data), &data, 32)?;
     outbox.acknowledge(DEST_STORAGE, KIND_WEIGHTS, 1)?;
     let delivered = wire::storage::push_once(&storage.address, &key, &outbox).await?;
     ensure!(!delivered, "a gapped upload must not report delivery");
@@ -552,6 +876,11 @@ async fn run_provenance_flushes_to_the_storage_run_tree() -> Result<()> {
     let key = NodeKey::generate();
     storage.store.set_roster(&[entry(&key, "up")])?;
     storage.store.set_hub_ids([key.node_id()]);
+    storage.store.set_hub_record(&HubRecord {
+        node_id: key.node_id(),
+        address: "hub".to_owned(),
+        epoch: 1,
+    })?;
     let data_dir = root.join("storage-provenance");
     let outbox = Outbox::open(
         Path::new(":memory:"),
@@ -590,7 +919,7 @@ async fn run_provenance_flushes_to_the_storage_run_tree() -> Result<()> {
         }),
     ];
     for message in messages {
-        let text = serde_json::to_string(&message).context("serialize provenance")?;
+        let text = serde_json::to_string(&(1u64, message)).context("serialize provenance")?;
         outbox.push(DEST_STORAGE, KIND_PROVENANCE, text).context("queue provenance")?;
         outbox.commit().context("commit provenance")?;
     }
@@ -613,9 +942,9 @@ async fn run_provenance_flushes_to_the_storage_run_tree() -> Result<()> {
         events_text.contains("step.dispatched") && events_text.contains("build completed"),
         "events.jsonl must carry the flushed events: {events_text}"
     );
-    let transcript = std::fs::read_to_string(run_dir.join("transcripts").join("build-a1.txt")).context("read transcript")?;
+    let transcript = std::fs::read_to_string(run_dir.join("transcripts").join(format!("{}-a1.txt", weights::safe_key("build")))).context("read transcript")?;
     ensure!(transcript == "transcript body", "the transcript must land verbatim: {transcript}");
-    let artifact = std::fs::read(run_dir.join("files").join("out").join("report.txt")).context("read artifact")?;
+    let artifact = std::fs::read(run_dir.join("files").join(weights::safe_key("out")).join(weights::safe_key("report.txt"))).context("read artifact")?;
     ensure!(artifact == b"artifact bytes", "the artifact must land verbatim: {artifact:?}");
     storage.task.abort();
     let reopened = wire::storage::StorageStore::open(&wire::storage::db_path(&data_dir)).context("reopen storage")?;
@@ -633,6 +962,11 @@ async fn human_decided_purge_reclaims_storage_and_spares_in_use_pins() -> Result
     let key = NodeKey::generate();
     storage.store.set_roster(&[entry(&key, "up")])?;
     storage.store.set_hub_ids([key.node_id()]);
+    storage.store.set_hub_record(&HubRecord {
+        node_id: key.node_id(),
+        address: "hub".to_owned(),
+        epoch: 1,
+    })?;
     let outbox = Outbox::open(
         Path::new(":memory:"),
         OutboxConfig {
@@ -640,15 +974,17 @@ async fn human_decided_purge_reclaims_storage_and_spares_in_use_pins() -> Result
             disk_bytes: 1 << 20,
         },
     )?;
-    weights::queue_weight_upload(&outbox, "in-use-model", b"pinned weight bytes", 64).context("queue pinned weight")?;
-    weights::queue_weight_upload(&outbox, "idle-model", b"idle weight bytes", 64).context("queue idle weight")?;
+    let in_use_model = content_id(b"pinned weight bytes");
+    let idle_model = content_id(b"idle weight bytes");
+    weights::queue_weight_upload(&outbox, &in_use_model, b"pinned weight bytes", 64).context("queue pinned weight")?;
+    weights::queue_weight_upload(&outbox, &idle_model, b"idle weight bytes", 64).context("queue idle weight")?;
     let delivered = wire::storage::push_once(&storage.address, &key, &outbox).await.context("upload weights")?;
     ensure!(delivered, "weights must reach the storage cache tier");
     let mut client = raw_client(&storage.address, &key).await?;
     request(
         &mut client,
         Message::WeightUse(WeightUse {
-            model: "in-use-model".to_owned(),
+            model: in_use_model.clone(),
             in_use: true,
         }),
     )
@@ -659,7 +995,7 @@ async fn human_decided_purge_reclaims_storage_and_spares_in_use_pins() -> Result
     ensure!(stored.kind == "weight_use", "pin ack kind: {}", stored.kind);
     let rows = storage.store.weight_list().context("read weight registry")?;
     ensure!(
-        rows.iter().any(|row| row.model == "in-use-model" && row.in_use),
+        rows.iter().any(|row| row.model == in_use_model && row.in_use),
         "the in-use pin must be recorded: {rows:?}"
     );
     storage.store.set_pressure_threshold(1u64 << 62).context("set pressure threshold")?;
@@ -670,11 +1006,12 @@ async fn human_decided_purge_reclaims_storage_and_spares_in_use_pins() -> Result
     storage.store.set_eviction_floor(1u64 << 62).context("set eviction floor")?;
     let evicted = storage.store.evict_weights_with(0).context("evict under pressure")?;
     ensure!(
-        evicted == vec!["idle-model".to_owned()],
+        evicted == vec![idle_model.clone()],
         "eviction must spare the in-use pin above the floor: {evicted:?}"
     );
-    request(
+    request_at_epoch(
         &mut client,
+        1,
         Message::RunProvenance(RunProvenance {
             run_id: "run-9".to_owned(),
             events: vec![ProvenanceEvent {
@@ -707,13 +1044,13 @@ async fn human_decided_purge_reclaims_storage_and_spares_in_use_pins() -> Result
         );
     }
     ensure!(
-        storage.store.purge_weight("in-use-model").context("purge weight")?,
+        storage.store.purge_weight(&in_use_model).context("purge weight")?,
         "an operator purge must override the in-use pin"
     );
     let rows = storage.store.weight_list().context("read weight registry")?;
-    ensure!(rows.iter().all(|row| row.model != "in-use-model"), "the purged weight must be gone: {rows:?}");
+    ensure!(rows.iter().all(|row| row.model != in_use_model), "the purged weight must be gone: {rows:?}");
     ensure!(
-        !storage.store.purge_weight("in-use-model").context("purge weight again")?,
+        !storage.store.purge_weight(&in_use_model).context("purge weight again")?,
         "a second purge must report nothing"
     );
     storage.task.abort();
@@ -721,12 +1058,18 @@ async fn human_decided_purge_reclaims_storage_and_spares_in_use_pins() -> Result
     ensure!(reopened.list_runs().context("list runs")?.is_empty(), "the purged run tree must not resurrect");
     let weights = reopened.weight_list().context("list weights")?;
     ensure!(
-        weights.iter().all(|row| row.model != "in-use-model"),
+        weights.iter().all(|row| row.model != in_use_model),
         "the purged weight must not resurrect: {weights:?}"
     );
     let weights_dir = data_dir.join("weights");
-    ensure!(!weights_dir.join("in-use-model").exists(), "the purged weight file must be reclaimed");
-    ensure!(!weights_dir.join("idle-model").exists(), "the evicted weight file must be reclaimed");
+    ensure!(
+        !weights_dir.join(aankh_protocol::hex::encode(in_use_model.as_bytes())).exists(),
+        "the purged weight file must be reclaimed"
+    );
+    ensure!(
+        !weights_dir.join(aankh_protocol::hex::encode(idle_model.as_bytes())).exists(),
+        "the evicted weight file must be reclaimed"
+    );
     Ok(())
 }
 
@@ -753,13 +1096,14 @@ async fn registry_pull_uploads_the_weight_to_the_storage_cache_tier() -> Result<
         repo: "org/tier-model".to_owned(),
         tag: None,
         quant: None,
+        sha256: aankh_protocol::hex::encode(&sha2::Sha256::digest(&weight)),
     };
     let path = weights::ensure_weight(&cache, Some(&outbox), Some(&storage.address), &key, Some(&spec), "tier-model")
         .await
         .context("ensure weight")?;
-    ensure!(path == cache.path_for("tier-model"), "the pulled weight must land in the node cache");
+    ensure!(path == cache.path_for(&content_id(&weight)), "the pulled weight must land in the node cache");
     ensure!(
-        cache.get("tier-model").context("read node cache")?.as_deref() == Some(weight.as_slice()),
+        cache.get(&content_id(&weight)).context("read node cache")?.as_deref() == Some(weight.as_slice()),
         "the node cache must hold the pulled bytes"
     );
     ensure!(
@@ -770,7 +1114,7 @@ async fn registry_pull_uploads_the_weight_to_the_storage_cache_tier() -> Result<
     ensure!(delivered, "the weight upload must reach storage");
     let rows = storage.store.weight_list().context("read weight registry")?;
     ensure!(
-        rows.iter().any(|row| row.model == "tier-model" && row.size_bytes == weight.len() as u64),
+        rows.iter().any(|row| row.model == content_id(&weight) && row.size_bytes == weight.len() as u64),
         "the storage cache tier must hold the weight: {rows:?}"
     );
     weights::ensure_weight(&cache, Some(&outbox), Some(&storage.address), &key, Some(&spec), "tier-model")
@@ -784,7 +1128,7 @@ async fn registry_pull_uploads_the_weight_to_the_storage_cache_tier() -> Result<
     request(
         &mut client,
         Message::WeightUse(WeightUse {
-            model: "tier-model".to_owned(),
+            model: content_id(&weight),
             in_use: true,
         }),
     )

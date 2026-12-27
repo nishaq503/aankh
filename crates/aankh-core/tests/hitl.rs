@@ -44,11 +44,11 @@ const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Harness {
     hub_state: Arc<HubState>,
-    dispatch_tx: mpsc::UnboundedSender<(String, Message)>,
-    dispatch_rx: mpsc::UnboundedReceiver<(String, Message)>,
+    dispatch_tx: mpsc::Sender<(String, Message)>,
+    dispatch_rx: mpsc::Receiver<(String, Message)>,
 }
 
-type EngineBundle = (Arc<RunEngine>, mpsc::UnboundedSender<HubEvent>, JoinHandle<()>);
+type EngineBundle = (Arc<RunEngine>, mpsc::Sender<HubEvent>, JoinHandle<()>);
 
 fn scratch_dir(name: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("aankh-hitl-{name}-{}", std::process::id()));
@@ -57,12 +57,12 @@ fn scratch_dir(name: &str) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn connect(event_tx: &mpsc::UnboundedSender<HubEvent>) -> Result<()> {
-    event_tx.send(HubEvent::NodeConnected(NODE.to_owned())).context("send connect event")
+fn connect(event_tx: &mpsc::Sender<HubEvent>) -> Result<()> {
+    event_tx.try_send(HubEvent::NodeConnected(NODE.to_owned())).context("send connect event")
 }
 
-fn send(event_tx: &mpsc::UnboundedSender<HubEvent>, result: StepResult) -> Result<()> {
-    event_tx.send(HubEvent::StepResult(NODE.to_owned(), result)).context("send step result")
+fn send(event_tx: &mpsc::Sender<HubEvent>, result: StepResult) -> Result<()> {
+    event_tx.try_send(HubEvent::StepResult(NODE.to_owned(), result)).context("send step result")
 }
 
 fn fake_engine(name: &str, health: HealthRecord, models: Vec<ModelInfo>) -> EngineRecord {
@@ -119,7 +119,7 @@ impl Harness {
                 ],
             )],
         )?;
-        let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
+        let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
         Ok(Self {
             hub_state,
             dispatch_tx,
@@ -128,7 +128,7 @@ impl Harness {
     }
 
     fn build_engine(&self, node_step_cap: usize) -> Result<EngineBundle> {
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(128);
         let config = RunEngineConfig {
             tick: Duration::from_millis(20),
             retry_delay: Duration::from_millis(10),

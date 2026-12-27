@@ -52,6 +52,27 @@ pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
+pub(crate) const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) async fn response_bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
+    if response.content_length().is_some_and(|length| length > MAX_RESPONSE_BYTES as u64) {
+        anyhow::bail!("response exceeds {MAX_RESPONSE_BYTES} bytes");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.context("read response body")? {
+        if chunk.len() > MAX_RESPONSE_BYTES.saturating_sub(body.len()) {
+            anyhow::bail!("response exceeds {MAX_RESPONSE_BYTES} bytes");
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+pub(crate) async fn response_json<T: serde::de::DeserializeOwned>(response: reqwest::Response) -> Result<T> {
+    let body = response_bytes(response).await?;
+    serde_json::from_slice(&body).context("decode response JSON")
+}
+
 pub(crate) const LOOPBACK: &str = "127.0.0.1";
 
 const DIAG_TAIL_LINES: usize = 50;
@@ -229,13 +250,19 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    fn new(profile: EngineProfile, spec: EngineSpec, token: String, engine_base: String) -> Result<Self> {
-        let http = reqwest::Client::builder()
+    pub(crate) fn new(profile: EngineProfile, spec: EngineSpec, token: String, endpoint: String) -> Result<Self> {
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(IDLE_TIMEOUT)
-            .build()
-            .context("build engine client")?;
+            .read_timeout(IDLE_TIMEOUT);
+        let engine_base = if let Some(path) = endpoint.strip_prefix("unix://") {
+            builder = builder.unix_socket(path);
+            "http://localhost".to_owned()
+        } else {
+            endpoint
+        };
+        let http = builder.build().context("build engine client")?;
         Ok(Self {
             profile,
             spec,
@@ -308,23 +335,53 @@ pub(crate) async fn run(profile: EngineProfile, spec: &EngineSpec, token: &str) 
 }
 
 async fn run_spawn(profile: EngineProfile, spec: &EngineSpec, token: &str) -> ExitCode {
-    let engine_port = match free_port() {
-        Ok(port) => port,
-        Err(error) => {
-            tracing::error!("allocate engine port: {error}");
-            return ExitCode::from(EXIT_PERMANENT);
+    let socket_profile = matches!(profile, EngineProfile::LlamaCpp | EngineProfile::Vllm);
+    let explicit_tcp = socket_profile
+        && spec
+            .args
+            .iter()
+            .any(|arg| matches!(arg.split('=').next(), Some("--host" | "--port" | "--reuse-port")));
+    let engine_port = if socket_profile && !explicit_tcp {
+        0
+    } else {
+        match free_port() {
+            Ok(port) => port,
+            Err(error) => {
+                tracing::error!("allocate engine port: {error}");
+                return ExitCode::from(EXIT_PERMANENT);
+            }
         }
     };
-
-    let config_path = match profiles::write_spawn_config(profile, spec, engine_port) {
+    if explicit_tcp {
+        tracing::warn!(engine = %spec.engine, "explicit engine network options require TCP; local users can access or impersonate the engine");
+    }
+    let socket_dir = if profile == EngineProfile::Basalt || (socket_profile && !explicit_tcp) {
+        match PrivateSocketDir::new() {
+            Ok(dir) => Some(dir),
+            Err(error) => {
+                tracing::error!("allocate private engine socket: {error}");
+                return ExitCode::from(EXIT_PERMANENT);
+            }
+        }
+    } else {
+        None
+    };
+    let socket = if socket_profile && !explicit_tcp {
+        socket_dir.as_ref().map(|dir| dir.0.join("engine.sock"))
+    } else {
+        None
+    };
+    let config_path = match profiles::write_spawn_config(profile, spec, engine_port, socket_dir.as_ref().map(|dir| dir.0.as_path())) {
         Ok(path) => path,
         Err(error) => {
             tracing::error!("write generated config: {error}");
             return ExitCode::from(EXIT_PERMANENT);
         }
     };
-
-    let engine_base = format!("http://127.0.0.1:{engine_port}");
+    let _config_cleanup = GeneratedConfig(config_path.clone());
+    let endpoint = socket
+        .as_ref()
+        .map_or_else(|| format!("http://127.0.0.1:{engine_port}"), |path| format!("unix://{}", path.display()));
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -340,7 +397,7 @@ async fn run_spawn(profile: EngineProfile, spec: &EngineSpec, token: &str) -> Ex
         }
     };
 
-    let shared = match Shared::new(profile, spec.clone(), token.to_owned(), engine_base) {
+    let shared = match Shared::new(profile, spec.clone(), token.to_owned(), endpoint) {
         Ok(shared) => Arc::new(shared),
         Err(error) => {
             tracing::error!("{error}");
@@ -348,7 +405,7 @@ async fn run_spawn(profile: EngineProfile, spec: &EngineSpec, token: &str) -> Ex
         }
     };
 
-    let mut child = match profiles::spawn_command(profile, spec, engine_port, config_path.as_deref()) {
+    let mut child = match profiles::spawn_command(profile, spec, engine_port, config_path.as_deref(), socket.as_deref()) {
         Ok(child) => child,
         Err(error) => {
             tracing::error!("spawn engine: {error}");
@@ -366,7 +423,7 @@ async fn run_spawn(profile: EngineProfile, spec: &EngineSpec, token: &str) -> Ex
         pid: std::process::id(),
         engine_pid,
         port: data_port,
-        engine_port: Some(engine_port),
+        engine_port: socket.is_none().then_some(engine_port),
         models: spec_models(&spec.models),
         capabilities: profiles::capabilities(profile, EngineMode::Spawn, false),
     };
@@ -381,7 +438,7 @@ async fn run_spawn(profile: EngineProfile, spec: &EngineSpec, token: &str) -> Ex
         let _ = shutdown_tx.send(true);
     });
 
-    let lifecycle = tokio::spawn(supervise_engine(shared.clone(), child, config_path, engine_port, shutdown_rx.clone()));
+    let lifecycle = tokio::spawn(supervise_engine(shared.clone(), child, config_path, engine_port, socket, shutdown_rx.clone()));
     let code = crate::server::serve(shared.clone(), listener, shutdown_rx).await;
     let _ = shutdown_task.await;
     let _ = lifecycle.await;
@@ -389,7 +446,16 @@ async fn run_spawn(profile: EngineProfile, spec: &EngineSpec, token: &str) -> Ex
 }
 
 async fn run_attach(profile: EngineProfile, spec: &EngineSpec, token: &str) -> ExitCode {
-    let engine_base = spec.address.clone().unwrap_or_default();
+    let endpoint = match spec.address.as_deref().unwrap_or_default().strip_prefix("unix://") {
+        Some(path) => match validate_private_socket(Path::new(path)) {
+            Ok(path) => format!("unix://{}", path.display()),
+            Err(error) => {
+                tracing::error!("insecure engine socket: {error}");
+                return ExitCode::from(EXIT_PERMANENT);
+            }
+        },
+        None => spec.address.clone().unwrap_or_default(),
+    };
     let listener = match tokio::net::TcpListener::bind(("127.0.0.1", 0)).await {
         Ok(listener) => listener,
         Err(error) => {
@@ -404,7 +470,7 @@ async fn run_attach(profile: EngineProfile, spec: &EngineSpec, token: &str) -> E
             return ExitCode::from(EXIT_PERMANENT);
         }
     };
-    let shared = match Shared::new(profile, spec.clone(), token.to_owned(), engine_base) {
+    let shared = match Shared::new(profile, spec.clone(), token.to_owned(), endpoint) {
         Ok(shared) => Arc::new(shared),
         Err(error) => {
             tracing::error!("{error}");
@@ -485,6 +551,7 @@ async fn supervise_engine(
     mut child: tokio::process::Child,
     config_path: Option<PathBuf>,
     engine_port: u16,
+    socket: Option<PathBuf>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     loop {
@@ -534,6 +601,7 @@ async fn supervise_engine(
                     graceful_stop(&mut child).await;
                     return;
                 }
+                graceful_stop(&mut child).await;
                 let mut state = lock(&shared.state);
                 if state.retries_left == 0 {
                     state.verdict = Verdict::Down(REASON_READY_TIMEOUT);
@@ -570,7 +638,15 @@ async fn supervise_engine(
                 return;
             }
         }
-        match profiles::spawn_command(shared.profile, &shared.spec, engine_port, config_path.as_deref()) {
+        if let Some(socket) = &socket
+            && let Err(error) = std::fs::remove_file(socket)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::error!(%error, "remove stale engine socket");
+            lock(&shared.state).verdict = Verdict::Down(REASON_SPAWN_FAILED_PERMANENT);
+            return;
+        }
+        match profiles::spawn_command(shared.profile, &shared.spec, engine_port, config_path.as_deref(), socket.as_deref()) {
             Ok(respawned) => {
                 child = respawned;
                 pipe_engine_output(&shared, &mut child);
@@ -682,9 +758,77 @@ async fn wait_for_shutdown_signal() -> Result<()> {
 
 fn free_port() -> std::io::Result<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    drop(listener);
-    Ok(port)
+    listener.local_addr().map(|address| address.port())
+}
+
+struct GeneratedConfig(Option<PathBuf>);
+
+impl Drop for GeneratedConfig {
+    fn drop(&mut self) {
+        if let Some(path) = &self.0 {
+            let _ = std::fs::remove_file(path.with_extension("key"));
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+struct PrivateSocketDir(PathBuf);
+
+impl PrivateSocketDir {
+    fn new() -> Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let root = std::fs::canonicalize("/tmp").context("resolve temporary directory")?;
+        validate_socket_ancestors(&root)?;
+        for attempt in 0..128 {
+            let path = root.join(format!("aankh-{}-{}-{attempt}", std::process::id(), contract::now_ms()));
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error).context("create private socket directory"),
+            }
+        }
+        anyhow::bail!("could not allocate a private socket directory")
+    }
+}
+
+impl Drop for PrivateSocketDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join("engine.sock"));
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
+fn validate_socket_ancestors(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = nix::unistd::geteuid().as_raw();
+    for directory in path.ancestors() {
+        let meta = std::fs::metadata(directory).context("inspect socket directory")?;
+        let mode = meta.mode();
+        let safe_owner = meta.uid() == uid || meta.uid() == 0;
+        let writable = mode & 0o022 != 0;
+        let protected_sticky = meta.uid() == 0 && mode & 0o1000 != 0;
+        if !meta.is_dir() || !safe_owner || (writable && !protected_sticky) {
+            anyhow::bail!("socket directory ancestry is writable by other users");
+        }
+    }
+    Ok(())
+}
+
+fn validate_private_socket(path: &Path) -> Result<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::MetadataExt;
+    let path = std::fs::canonicalize(path).context("resolve engine socket")?;
+    let parent = path.parent().context("socket has no parent directory")?;
+    validate_socket_ancestors(parent)?;
+    let directory = std::fs::metadata(parent).context("inspect private socket directory")?;
+    if directory.uid() != nix::unistd::geteuid().as_raw() || directory.mode() & 0o077 != 0 {
+        anyhow::bail!("engine socket must be in an owner-only directory");
+    }
+    let socket = std::fs::metadata(&path).context("inspect engine socket")?;
+    if !socket.file_type().is_socket() || socket.uid() != directory.uid() {
+        anyhow::bail!("engine socket must be owned by the current user");
+    }
+    Ok(path)
 }
 
 pub(crate) fn engine_command(program: &str) -> std::process::Command {
@@ -801,7 +945,7 @@ async fn fetch_engine_metrics_text(shared: &Shared) -> Result<String> {
         .await
         .context("engine /metrics")?;
     let status = response.status();
-    let text = response.text().await.context("engine /metrics body")?;
+    let text = String::from_utf8(response_bytes(response).await.context("engine /metrics body")?).context("engine /metrics is not UTF-8")?;
     if !status.is_success() {
         anyhow::bail!("engine /metrics returned {status}");
     }
@@ -856,6 +1000,51 @@ pub(crate) fn record_wall_clock(shared: &Shared, prompt_tokens: u64, completion_
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn private_socket_validation_rejects_world_accessible_parent() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = PrivateSocketDir::new()?;
+        let socket = dir.0.join("engine.sock");
+        let _listener = tokio::net::UnixListener::bind(&socket)?;
+        assert_eq!(std::fs::metadata(&dir.0)?.permissions().mode() & 0o077, 0);
+        assert_eq!(validate_private_socket(&socket)?, socket);
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755))?;
+        assert!(validate_private_socket(&socket).is_err());
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o777))?;
+        assert!(
+            validate_private_socket(&socket).is_err(),
+            "a socket in an attacker-writable directory can be impersonated"
+        );
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700))?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn response_limit_applies_without_content_length() -> Result<()> {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await?;
+        let address = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await?;
+            let mut request = [0; 1024];
+            socket.read(&mut request).await?;
+            socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await?;
+            let block = [b'x'; 65536];
+            for _ in 0..(MAX_RESPONSE_BYTES / block.len() + 1) {
+                if socket.write_all(&block).await.is_err() {
+                    break;
+                }
+            }
+            Ok::<(), std::io::Error>(())
+        });
+        let response = reqwest::Client::new().get(format!("http://{address}/")).send().await?;
+        let error = response_bytes(response).await.err().context("oversized response accepted")?;
+        assert!(error.to_string().contains("exceeds"));
+        server.await??;
+        Ok(())
+    }
 
     #[test]
     fn prometheus_parser_takes_first_value_per_name() {
@@ -912,12 +1101,13 @@ mod tests {
         use tokio::io::AsyncReadExt;
         use tokio::io::AsyncWriteExt;
 
-        let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await;
+        let dir = PrivateSocketDir::new();
+        assert!(dir.is_ok());
+        let Ok(dir) = dir else { return };
+        let socket_path = dir.0.join("engine.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path);
         assert!(listener.is_ok(), "{listener:?}");
         let Ok(listener) = listener else { return };
-        let address = listener.local_addr();
-        assert!(address.is_ok(), "{address:?}");
-        let Ok(address) = address else { return };
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 tokio::spawn(async move {
@@ -929,7 +1119,6 @@ mod tests {
             }
         });
 
-        let base = format!("http://{address}");
         let spec = EngineSpec {
             contract: CONTRACT_VERSION,
             profile: "generic".to_owned(),
@@ -938,11 +1127,11 @@ mod tests {
             executable: None,
             args: Vec::new(),
             models: Vec::new(),
-            address: Some(base.clone()),
+            address: Some(format!("unix://{}", socket_path.display())),
             api_key: None,
             ready_timeout_secs: None,
         };
-        let built = Shared::new(EngineProfile::Generic, spec, "token".to_owned(), base);
+        let built = Shared::new(EngineProfile::Generic, spec, "token".to_owned(), format!("unix://{}", socket_path.display()));
         assert!(built.is_ok(), "shared builds: {:?}", built.as_ref().err());
         let Ok(shared) = built else { return };
 
@@ -1010,7 +1199,7 @@ mod tests {
                 ready_timeout_secs: None,
             },
             "token".to_owned(),
-            "http://127.0.0.1:1".to_owned(),
+            "unix:///tmp/unused.sock".to_owned(),
         );
         assert!(built.is_ok(), "shared builds: {:?}", built.as_ref().err());
         let Ok(shared) = built else { return };

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -16,6 +15,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use tokio::sync::mpsc;
 use tracing::debug;
+use tracing::error;
 use tracing::info;
 use tracing::warn;
 
@@ -544,7 +544,7 @@ struct RunRuntime {
     budgets: HashMap<usize, u32>,
     decisions: HashMap<String, OpenDecision>,
     retry_overrides: HashMap<String, RetryOverride>,
-    pinned: BTreeMap<String, String>,
+    pinned: BTreeSet<(String, String)>,
 }
 
 struct EngineInner {
@@ -569,13 +569,13 @@ fn passed(deadline: Option<SystemTime>) -> bool {
 pub struct RunEngine {
     hub_state: Arc<HubState>,
     config: RunEngineConfig,
-    dispatch_tx: mpsc::UnboundedSender<(String, Message)>,
+    dispatch_tx: mpsc::Sender<(String, Message)>,
     provenance_tx: Option<mpsc::UnboundedSender<Message>>,
     inner: Mutex<EngineInner>,
 }
 
 impl RunEngine {
-    pub fn new(hub_state: Arc<HubState>, config: RunEngineConfig, dispatch_tx: mpsc::UnboundedSender<(String, Message)>) -> Result<Self> {
+    pub fn new(hub_state: Arc<HubState>, config: RunEngineConfig, dispatch_tx: mpsc::Sender<(String, Message)>) -> Result<Self> {
         let mut inner = EngineInner {
             runs: HashMap::new(),
             connected: BTreeSet::new(),
@@ -646,7 +646,7 @@ impl RunEngine {
             budgets: budgets.into_iter().collect(),
             decisions: HashMap::new(),
             retry_overrides: HashMap::new(),
-            pinned: BTreeMap::new(),
+            pinned: BTreeSet::new(),
         };
         lock(&self.inner).runs.insert(run_id.clone(), runtime);
         info!(run_id = %run_id, "run submitted");
@@ -654,27 +654,37 @@ impl RunEngine {
         Ok(run_id)
     }
 
-    pub async fn run(self: Arc<Self>, mut events: mpsc::UnboundedReceiver<crate::wire::hub::HubEvent>) {
+    pub async fn run(self: Arc<Self>, mut events: mpsc::Receiver<crate::wire::hub::HubEvent>) {
         let mut tick = tokio::time::interval(self.config.tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 event = events.recv() => {
-                    match event {
-                        Some(crate::wire::hub::HubEvent::StepResult(sender, result)) => self.apply_result(&sender, &result),
-                        Some(crate::wire::hub::HubEvent::NodeConnected(node_id)) => self.node_connected(&node_id),
-                        Some(crate::wire::hub::HubEvent::NodeDisconnected(node_id)) => self.node_disconnected(&node_id),
-                        Some(crate::wire::hub::HubEvent::WeightFetchResult(result)) => {
+                    let Some(event) = event else { break };
+                    let engine = Arc::clone(&self);
+                    if let Err(error) = tokio::task::spawn_blocking(move || match event {
+                        crate::wire::hub::HubEvent::StepResult(sender, result) => engine.apply_result(&sender, &result),
+                        crate::wire::hub::HubEvent::NodeConnected(node_id) => engine.node_connected(&node_id),
+                        crate::wire::hub::HubEvent::NodeDisconnected(node_id) => engine.node_disconnected(&node_id),
+                        crate::wire::hub::HubEvent::WeightFetchResult(result) => {
                             if let Some(error) = &result.error {
                                 warn!(model = %result.model, %error, "hub-instructed weight fetch failed");
                             } else {
                                 debug!(model = %result.model, "hub-instructed weight fetch completed");
                             }
                         }
-                        None => break,
+                    }).await {
+                        error!(%error, "engine event task failed");
+                        break;
                     }
                 }
-                _ = tick.tick() => self.tick(),
+                _ = tick.tick() => {
+                    let engine = Arc::clone(&self);
+                    if let Err(error) = tokio::task::spawn_blocking(move || engine.tick()).await {
+                        error!(%error, "engine tick task failed");
+                        break;
+                    }
+                },
             }
         }
     }
@@ -1415,22 +1425,17 @@ impl RunEngine {
             .or_default()
             .push((run_id.to_owned(), step_id.to_owned()));
         self.prefetch_weights(inner, run_id, step_id, &placement.node_id);
-        if let Some(model_name) = model.as_deref() {
+        if let Some(content_id) = source.as_ref().and_then(SourceSpec::content_id) {
             let newly = {
                 let Some(run) = inner.runs.get_mut(run_id) else { return };
-                if run.pinned.contains_key(model_name) {
-                    false
-                } else {
-                    run.pinned.insert(model_name.to_owned(), placement.node_id.clone());
-                    true
-                }
+                run.pinned.insert((content_id.clone(), placement.node_id.clone()))
             };
             if newly {
                 let message = Message::WeightUse(WeightUse {
-                    model: model_name.to_owned(),
+                    model: content_id,
                     in_use: true,
                 });
-                if self.dispatch_tx.send((placement.node_id.clone(), message)).is_err() {
+                if self.dispatch_tx.blocking_send((placement.node_id.clone(), message)).is_err() {
                     warn!(run_id = %run_id, "dispatch channel closed; weight pin dropped");
                 }
             }
@@ -1455,7 +1460,7 @@ impl RunEngine {
             engine: Some(placement.engine),
             source,
         };
-        if self.dispatch_tx.send((placement.node_id, Message::StepDispatch(dispatch))).is_err() {
+        if self.dispatch_tx.blocking_send((placement.node_id, Message::StepDispatch(dispatch))).is_err() {
             warn!(run_id = %run_id, step_id = %step_id, "dispatch channel closed");
         }
     }
@@ -2221,7 +2226,7 @@ impl RunEngine {
         };
         for (model, node_id) in pinned {
             let message = Message::WeightUse(WeightUse { model, in_use: false });
-            if self.dispatch_tx.send((node_id, message)).is_err() {
+            if self.dispatch_tx.blocking_send((node_id, message)).is_err() {
                 debug!(run_id = %run_id, "dispatch channel closed; weight unpin dropped");
             }
         }
@@ -2279,7 +2284,7 @@ impl RunEngine {
         for (model, source) in wanted {
             if inner.prefetched.insert((node_id.to_owned(), model.clone())) {
                 let message = Message::WeightFetch(WeightFetch { model: model.clone(), source });
-                if self.dispatch_tx.send((node_id.to_owned(), message)).is_err() {
+                if self.dispatch_tx.blocking_send((node_id.to_owned(), message)).is_err() {
                     warn!(run_id = %run_id, step_id = %step_id, "dispatch channel closed; weight prefetch dropped");
                 } else {
                     debug!(run_id = %run_id, node_id = %node_id, model = %model, "hub instructed a weight prefetch");
@@ -2343,7 +2348,7 @@ fn load_runtime(loaded: &LoadedRun) -> Result<RunRuntime> {
         budgets,
         decisions: HashMap::new(),
         retry_overrides: HashMap::new(),
-        pinned: BTreeMap::new(),
+        pinned: BTreeSet::new(),
     })
 }
 

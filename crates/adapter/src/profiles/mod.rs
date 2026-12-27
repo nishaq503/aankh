@@ -7,6 +7,7 @@ use crate::contract::EngineProfile;
 use crate::contract::EngineSpec;
 use aankh_protocol::telemetry::KvUsage;
 use aankh_protocol::telemetry::ModelInfo;
+use anyhow::Context;
 use anyhow::Result;
 
 use crate::shared;
@@ -132,9 +133,9 @@ pub(crate) fn extract_timing(profile: EngineProfile, value: &serde_json::Value, 
     }
 }
 
-pub(crate) fn write_spawn_config(profile: EngineProfile, spec: &EngineSpec, engine_port: u16) -> Result<Option<PathBuf>> {
+pub(crate) fn write_spawn_config(profile: EngineProfile, spec: &EngineSpec, engine_port: u16, private_dir: Option<&Path>) -> Result<Option<PathBuf>> {
     match profile {
-        EngineProfile::Basalt => basalt::write_spawn_config(spec, engine_port),
+        EngineProfile::Basalt => basalt::write_spawn_config(spec, engine_port, private_dir.context("basalt requires a private config directory")?),
         _ => Ok(None),
     }
 }
@@ -156,13 +157,33 @@ fn refuse_exposed_hosts(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn spawn_command(profile: EngineProfile, spec: &EngineSpec, engine_port: u16, config_path: Option<&Path>) -> Result<tokio::process::Child> {
+pub(crate) fn spawn_command(
+    profile: EngineProfile,
+    spec: &EngineSpec,
+    engine_port: u16,
+    config_path: Option<&Path>,
+    socket: Option<&Path>,
+) -> Result<tokio::process::Child> {
     refuse_exposed_hosts(&spec.args)?;
+    for arg in &spec.args {
+        let flag = arg.split('=').next().unwrap_or(arg);
+        if matches!(flag, "--api-key" | "--api-key-file" | "--admin-api-key")
+            || spec
+                .api_key
+                .as_ref()
+                .is_some_and(|key| !key.is_empty() && (arg == key || arg.split_once('=').is_some_and(|(_, value)| value == key)))
+        {
+            anyhow::bail!("engine credentials must not be passed in arguments");
+        }
+        if socket.is_some() && matches!(flag, "--host" | "--port" | "--uds" | "--reuse-port") {
+            anyhow::bail!("engine socket transport cannot be overridden by arguments");
+        }
+    }
     match profile {
         EngineProfile::Basalt => basalt::spawn_command(spec, config_path),
         EngineProfile::Ollama => ollama::spawn_command(spec, engine_port),
-        EngineProfile::LlamaCpp => llama_cpp::spawn_command(spec, engine_port),
-        EngineProfile::Vllm => vllm::spawn_command(spec, engine_port),
+        EngineProfile::LlamaCpp => llama_cpp::spawn_command(spec, engine_port, socket),
+        EngineProfile::Vllm => vllm::spawn_command(spec, engine_port, socket),
         EngineProfile::Sglang => sglang::spawn_command(spec, engine_port),
         EngineProfile::LmStudio => lm_studio::spawn_command(),
         EngineProfile::Mlx => mlx::spawn_command(spec, engine_port),

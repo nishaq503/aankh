@@ -29,37 +29,39 @@ pub enum AdminOutcome {
 }
 
 pub async fn run_admin(hub_address: &str, key: &NodeKey, command: Message, expect_node_id: &str, timeout: Duration) -> Result<AdminOutcome> {
-    let mut ws = tokio::time::timeout(timeout, tls::connect(hub_address, None))
-        .await
-        .context("timed out dialing the hub")?
-        .context("dial hub")?;
     let node_id = key.node_id();
-    let mut seq = SeqState::default();
-    let mut hello = Hello {
-        protocol_version: PROTOCOL_VERSION,
-        node_id: node_id.clone(),
-        public_key: key.public_hex(),
-        name: None,
-        tags: Vec::new(),
-        viewer: false,
-        signature: String::new(),
-    };
-    let hello_signature = key.sign(&hello_sign_bytes(&hello));
-    hello.signature = aankh_protocol::hex::encode(&hello_signature.to_bytes());
-    send_envelope(&mut ws, &envelope_for(0, &node_id, &mut seq, Message::Hello(hello))).await?;
-    let frame = next_frame(&mut ws, &mut seq, "challenge").await?;
-    let nonce = match frame.payload {
-        Message::Challenge(challenge) => challenge.nonce,
-        Message::Refused(refused) => return Ok(AdminOutcome::Refused(refused.code)),
-        other => anyhow::bail!("hub sent {other:?} during the admin handshake"),
-    };
-    let challenge_bytes = challenge_sign_bytes(&node_id, &nonce);
-    let auth_signature = key.sign(&challenge_bytes);
-    let auth = Message::Auth(Auth {
-        signature: aankh_protocol::hex::encode(&auth_signature.to_bytes()),
-    });
-    send_envelope(&mut ws, &envelope_for(0, &node_id, &mut seq, auth)).await?;
-    let welcome_frame = next_frame(&mut ws, &mut seq, "welcome").await?;
+    let (mut ws, mut seq, welcome_frame) = tokio::time::timeout(timeout, async {
+        let mut ws = tls::connect(hub_address, None).await.context("dial hub")?;
+        let mut seq = SeqState::default();
+        let mut hello = Hello {
+            protocol_version: PROTOCOL_VERSION,
+            node_id: node_id.clone(),
+            public_key: key.public_hex(),
+            name: None,
+            tags: Vec::new(),
+            viewer: false,
+            signature: String::new(),
+        };
+        let hello_signature = key.sign(&hello_sign_bytes(&hello));
+        hello.signature = aankh_protocol::hex::encode(&hello_signature.to_bytes());
+        send_envelope(&mut ws, &envelope_for(0, &node_id, &mut seq, Message::Hello(hello))).await?;
+        let frame = next_frame(&mut ws, &mut seq, "challenge").await?;
+        let nonce = match frame.payload {
+            Message::Challenge(challenge) => challenge.nonce,
+            Message::Refused(_) => return Ok((ws, seq, frame)),
+            other => anyhow::bail!("hub sent {other:?} during the admin handshake"),
+        };
+        let challenge_bytes = challenge_sign_bytes(&node_id, &nonce);
+        let auth_signature = key.sign(&challenge_bytes);
+        let auth = Message::Auth(Auth {
+            signature: aankh_protocol::hex::encode(&auth_signature.to_bytes()),
+        });
+        send_envelope(&mut ws, &envelope_for(0, &node_id, &mut seq, auth)).await?;
+        let welcome_frame = next_frame(&mut ws, &mut seq, "welcome").await?;
+        Ok::<_, anyhow::Error>((ws, seq, welcome_frame))
+    })
+    .await
+    .context("admin handshake timed out")??;
     let welcome_epoch = welcome_frame.epoch;
     match welcome_frame.payload {
         Message::Welcome(_) => {}

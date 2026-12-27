@@ -19,20 +19,14 @@ pub const KEY_FILE: &str = "/var/lib/aankh/node-key";
 
 #[cfg(target_os = "linux")]
 const UNIT_FILE: &str = "/etc/systemd/system/aankhd.service";
-#[cfg(target_os = "linux")]
-const OWNER: &str = "aankh:aankh";
-
 #[cfg(target_os = "macos")]
 const UNIT_FILE: &str = "/Library/LaunchDaemons/com.aankh.aankhd.plist";
-#[cfg(target_os = "macos")]
-const OWNER: &str = "aankh";
 #[cfg(target_os = "macos")]
 const PLIST_LABEL: &str = "com.aankh.aankhd";
 
 const ENV_FILE_TEMPLATE: &str = "# aankh secrets: one KEY=VALUE per line; read by aankhd at startup (mode 0600).\n";
 
 const ID_BINARIES: &[&str] = &["/usr/bin/id", "/bin/id"];
-const CHOWN_BINARIES: &[&str] = &["/usr/sbin/chown", "/usr/bin/chown", "/bin/chown"];
 
 #[cfg(target_os = "linux")]
 const USERADD_BINARIES: &[&str] = &["/usr/sbin/useradd", "/sbin/useradd", "/usr/bin/useradd"];
@@ -176,8 +170,16 @@ fn write_service_files(layout: &Layout, storage: &str, import_key: Option<&Path>
 }
 
 fn chown_service_files() -> Result<()> {
+    let user = nix::unistd::User::from_name(SERVICE_USER)
+        .context("look up service user")?
+        .context("service user does not exist")?;
+    #[cfg(target_os = "linux")]
+    let group = Some(user.gid);
+    #[cfg(target_os = "macos")]
+    let group = None;
     for path in [ENV_FILE, KEY_FILE, DATA_DIR] {
-        chown(Path::new(path), OWNER)?;
+        let file = open_owned_path(Path::new(path))?;
+        nix::unistd::fchown(&file, Some(user.uid), group).with_context(|| format!("set ownership of {path}"))?;
     }
     Ok(())
 }
@@ -237,16 +239,13 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).with_context(|| format!("set mode of {}", path.display()))
 }
 
-fn chown(path: &Path, owner: &str) -> Result<()> {
-    let status = Command::new(command_path(CHOWN_BINARIES)?)
-        .arg(owner)
-        .arg(path)
-        .status()
-        .with_context(|| format!("run chown {owner} on {}", path.display()))?;
-    if !status.success() {
-        bail!("chown {owner} {} exited with {status}", path.display());
-    }
-    Ok(())
+fn open_owned_path(path: &Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(path)
+        .with_context(|| format!("open {} without following symlinks", path.display()))
 }
 
 fn run_command(program: &str, args: &[&str]) -> Result<()> {
@@ -495,6 +494,18 @@ mod tests {
     fn cli_rejects_install_without_storage() {
         let parsed = crate::Cli::try_parse_from(["aankhd", "service", "install"]);
         assert!(parsed.is_err());
+    }
+
+    #[test]
+    fn ownership_open_rejects_symlink_targets() {
+        use std::os::unix::fs::symlink;
+        let root = scratch_dir("ownership-symlink");
+        let target = root.join("target");
+        let link = root.join("link");
+        assert!(std::fs::write(&target, b"protected").is_ok());
+        assert!(symlink(&target, &link).is_ok());
+        assert!(open_owned_path(&link).is_err());
+        assert!(open_owned_path(&target).is_ok());
     }
 
     #[test]

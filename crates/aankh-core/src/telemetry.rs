@@ -29,6 +29,11 @@ pub const RAW_RETENTION_MS: u64 = 6 * 60 * 60 * 1_000;
 pub const ROLLUP_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
 pub const ROLLUP_BUCKET_MS: u64 = 60_000;
 pub const MAX_BATCH_SAMPLES: usize = 512;
+pub(crate) const MAX_BATCH_BYTES: usize = 1024 * 1024;
+const MAX_SAMPLE_BYTES: usize = 32 * 1024;
+const MAX_NODE_SAMPLES: i64 = 32_768;
+const MAX_FUTURE_SKEW_MS: u64 = 5 * 60 * 1_000;
+const MAINTENANCE_BATCH_SAMPLES: i64 = 512;
 
 const SCHEMA: &str = "
 PRAGMA journal_mode = WAL;
@@ -41,6 +46,7 @@ CREATE TABLE IF NOT EXISTS samples (
     rolled INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS samples_ts ON samples (ts_ms);
+CREATE INDEX IF NOT EXISTS samples_node_id ON samples (node_id);
 CREATE TABLE IF NOT EXISTS rollups (
     node_id TEXT NOT NULL DEFAULT '',
     bucket_ms INTEGER NOT NULL,
@@ -73,6 +79,12 @@ fn to_f64(value: u64) -> f64 {
     serde_json::Number::from(value).as_f64().unwrap_or_default()
 }
 
+fn latest_timestamp() -> u64 {
+    adapter::contract::now_ms()
+        .saturating_add(MAX_FUTURE_SKEW_MS)
+        .min(i64::MAX as u64 - ROLLUP_BUCKET_MS)
+}
+
 pub struct Store {
     conn: Mutex<Connection>,
     node_id: String,
@@ -94,6 +106,11 @@ impl Store {
     }
 
     pub fn record_sample(&self, snapshot: &OsSnapshot, engines: &[EngineRecord]) -> Result<()> {
+        let latest = latest_timestamp();
+        anyhow::ensure!(
+            snapshot.taken_at_ms <= latest && engines.iter().all(|engine| engine.captured_at_ms <= latest),
+            "telemetry timestamp too far in the future"
+        );
         let os_json = serde_json::to_string(snapshot).context("serialize os snapshot")?;
         let engines_json = serde_json::to_string(engines).context("serialize engine records")?;
         let ts_ms = i64::try_from(snapshot.taken_at_ms).context("sample timestamp out of i64 range")?;
@@ -143,6 +160,19 @@ pub(crate) fn apply_schema(conn: &Connection) -> Result<()> {
 }
 
 pub(crate) fn record_batch(conn: &mut Connection, node_id: &str, samples: &[(u64, SamplePayload)]) -> Result<u64> {
+    anyhow::ensure!(samples.len() <= MAX_BATCH_SAMPLES, "telemetry batch too large");
+    anyhow::ensure!(
+        samples.windows(2).all(|pair| pair[0].0 < pair[1].0),
+        "telemetry sequences not strictly increasing"
+    );
+    anyhow::ensure!(samples.first().is_none_or(|(seq, _)| *seq > 0), "invalid telemetry sequence");
+    let latest = latest_timestamp();
+    for (_, payload) in samples {
+        anyhow::ensure!(
+            payload.taken_at_ms <= latest && payload.os.taken_at_ms <= latest && payload.engines.iter().all(|engine| engine.captured_at_ms <= latest),
+            "telemetry timestamp too far in the future"
+        );
+    }
     let transaction = conn.transaction().context("begin telemetry batch")?;
     let watermark = transaction
         .query_row("SELECT up_to FROM telemetry_durable WHERE node_id = ?1", params![node_id], |row| {
@@ -150,6 +180,9 @@ pub(crate) fn record_batch(conn: &mut Connection, node_id: &str, samples: &[(u64
         })
         .optional()?
         .unwrap_or(0);
+    let existing: i64 = transaction.query_row("SELECT COUNT(*) FROM samples WHERE node_id = ?1", params![node_id], |row| row.get(0))?;
+    let new_samples = i64::try_from(samples.iter().filter(|(seq, _)| *seq > watermark).count()).context("telemetry count out of range")?;
+    anyhow::ensure!(existing.saturating_add(new_samples) <= MAX_NODE_SAMPLES, "telemetry capacity reached");
     let mut durable = watermark;
     for (seq, payload) in samples {
         if *seq <= watermark {
@@ -157,6 +190,10 @@ pub(crate) fn record_batch(conn: &mut Connection, node_id: &str, samples: &[(u64
         }
         let os_json = serde_json::to_string(&payload.os).context("serialize os snapshot")?;
         let engines_json = serde_json::to_string(&payload.engines).context("serialize engine records")?;
+        anyhow::ensure!(
+            os_json.len().saturating_add(engines_json.len()) <= MAX_SAMPLE_BYTES,
+            "telemetry sample too large"
+        );
         let ts_ms = i64::try_from(payload.taken_at_ms).context("sample timestamp out of i64 range")?;
         transaction
             .execute(
@@ -184,10 +221,10 @@ pub(crate) fn maintain(conn: &Connection, now_ms: u64) -> Result<()> {
     let bucket_width = i64::try_from(ROLLUP_BUCKET_MS).context("bucket width out of i64 range")?;
 
     let mut stmt = conn
-        .prepare("SELECT id, node_id, ts_ms, os_json, engines_json FROM samples WHERE rolled = 0 ORDER BY ts_ms")
+        .prepare("SELECT id, node_id, ts_ms, os_json, engines_json FROM samples WHERE rolled = 0 AND ts_ms < ?1 ORDER BY ts_ms LIMIT ?2")
         .context("prepare sample scan")?;
     let rows = stmt
-        .query_map([], |row| {
+        .query_map(params![now.div_euclid(bucket_width) * bucket_width, MAINTENANCE_BATCH_SAMPLES], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
@@ -202,9 +239,6 @@ pub(crate) fn maintain(conn: &Connection, now_ms: u64) -> Result<()> {
     for row in rows {
         let (id, node_id, ts_ms, os_json, engines_json) = row.context("read sample row")?;
         let bucket = ts_ms.div_euclid(bucket_width) * bucket_width;
-        if bucket + bucket_width > now {
-            continue;
-        }
         let snapshot: OsSnapshot = serde_json::from_str(&os_json).context("parse stored os snapshot")?;
         let engines: Vec<EngineRecord> = serde_json::from_str(&engines_json).context("parse stored engine records")?;
         let entry = buckets.entry((node_id, bucket)).or_default();
@@ -224,7 +258,7 @@ pub(crate) fn maintain(conn: &Connection, now_ms: u64) -> Result<()> {
     }
 
     let raw_cutoff = i64::try_from(now_ms.saturating_sub(RAW_RETENTION_MS)).context("raw cutoff out of i64 range")?;
-    conn.execute("DELETE FROM samples WHERE ts_ms < ?1", params![raw_cutoff])
+    conn.execute("DELETE FROM samples WHERE rolled = 1 AND ts_ms < ?1", params![raw_cutoff])
         .context("prune raw samples")?;
     let rollup_cutoff = i64::try_from(now_ms.saturating_sub(ROLLUP_RETENTION_MS)).context("rollup cutoff out of i64 range")?;
     conn.execute("DELETE FROM rollups WHERE bucket_ms < ?1", params![rollup_cutoff])
@@ -487,9 +521,22 @@ pub async fn push_loop(outbox: Arc<Outbox>, outgoing: mpsc::Sender<TelemetryBatc
             _ = push_tick.tick() => {
                 match outbox.commit().and_then(|_| outbox.pending(DEST_HUB, KIND_TELEMETRY, MAX_BATCH_SAMPLES)) {
                     Ok(rows) if !rows.is_empty() => {
-                        let batch = TelemetryBatch {
-                            samples: rows.into_iter().map(|(seq, payload)| TelemetrySample { seq, payload }).collect(),
-                        };
+                        let mut samples = Vec::new();
+                        let mut bytes = 0usize;
+                        for (seq, payload) in rows {
+                            if payload.len() > MAX_BATCH_BYTES.saturating_sub(bytes) {
+                                if samples.is_empty() {
+                                    tracing::error!(seq, "telemetry sample exceeds batch byte limit");
+                                }
+                                break;
+                            }
+                            bytes += payload.len();
+                            samples.push(TelemetrySample { seq, payload });
+                        }
+                        if samples.is_empty() {
+                            continue;
+                        }
+                        let batch = TelemetryBatch { samples };
                         match outgoing.try_send(batch) {
                             Ok(()) | Err(TrySendError::Full(_)) => {}
                             Err(TrySendError::Closed(_)) => break,
@@ -659,6 +706,111 @@ mod tests {
         assert_eq!(counted.ok(), Some(1), "incomplete bucket not folded");
         let rollups = store.rollups_for("os", "cpu_pct", 0);
         assert_eq!(rollups.ok().map(|rows| rows.len()), Some(0), "nothing rolled up yet");
+    }
+
+    #[tokio::test]
+    async fn push_batches_respect_byte_limit_without_removing_unsent_samples() -> Result<()> {
+        let outbox = Arc::new(Outbox::open(
+            Path::new(":memory:"),
+            crate::outbox::OutboxConfig {
+                ram_bytes: 8 * 1024 * 1024,
+                disk_bytes: 8 * 1024 * 1024,
+            },
+        )?);
+        for _ in 0..40 {
+            outbox.push(DEST_HUB, KIND_TELEMETRY, "x".repeat(30_000))?;
+        }
+        let (tx, mut rx) = mpsc::channel(1);
+        let task = tokio::spawn(push_loop(Arc::clone(&outbox), tx, Duration::from_secs(60), Duration::from_secs(60)));
+        let batch = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await?.context("missing batch")?;
+        assert_eq!(batch.samples.len(), MAX_BATCH_BYTES / 30_000);
+        assert_eq!(outbox.pending(DEST_HUB, KIND_TELEMETRY, MAX_BATCH_SAMPLES)?.len(), 40);
+        task.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_batches_without_advancing_watermark() -> Result<()> {
+        let store = open_store().context("open store")?;
+        let payload = |ts| SamplePayload {
+            taken_at_ms: ts,
+            os: snapshot(ts, None, None),
+            engines: vec![],
+        };
+        let future = adapter::contract::now_ms().saturating_add(MAX_FUTURE_SKEW_MS + 60_000);
+        assert!(store.record_sample(&snapshot(future, None, None), &[]).is_err());
+        let mut future_engine = record("e1", None, None);
+        future_engine.captured_at_ms = future;
+        assert!(store.record_sample(&snapshot(BASE_MS, None, None), &[future_engine.clone()]).is_err());
+        let mut nested_future = payload(BASE_MS);
+        nested_future.engines.push(future_engine);
+        assert!(store.record_batch("node", &[(1, nested_future)]).is_err());
+        assert!(store.record_batch("node", &[(1, payload(i64::MAX as u64))]).is_err());
+        assert!(store.record_batch("node", &[(1, payload(BASE_MS)), (2, payload(future))]).is_err());
+        assert_eq!(store.sample_count()?, 0);
+        assert!(store.record_batch("node", &[(2, payload(BASE_MS)), (1, payload(BASE_MS))]).is_err());
+        assert!(store.record_batch("node", &vec![(1, payload(BASE_MS)); MAX_BATCH_SAMPLES + 1]).is_err());
+        assert_eq!(store.record_batch("node", &[(1, payload(BASE_MS))])?, 1);
+        assert_eq!(store.sample_count()?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn maintenance_batches_old_samples_without_losing_rollups() -> Result<()> {
+        let store = open_store().context("open store")?;
+        let sample = snapshot(BASE_MS, Some(50.0), None);
+        for _ in 0..=MAINTENANCE_BATCH_SAMPLES {
+            store.record_sample(&sample, &[])?;
+        }
+        let now = BASE_MS + RAW_RETENTION_MS + 1;
+        store.maintain(now)?;
+        assert_eq!(store.sample_count()?, 1);
+        assert_eq!(store.rollups_for("os", "cpu_pct", 0)?[0].3, MAINTENANCE_BATCH_SAMPLES as u64);
+        store.maintain(now)?;
+        assert_eq!(store.sample_count()?, 0);
+        assert_eq!(store.rollups_for("os", "cpu_pct", 0)?[0].3, MAINTENANCE_BATCH_SAMPLES as u64 + 1);
+        Ok(())
+    }
+
+    #[test]
+    fn full_node_store_rejects_new_samples_without_losing_watermark() -> Result<()> {
+        let store = open_store().context("open store")?;
+        let payload = SamplePayload {
+            taken_at_ms: BASE_MS,
+            os: snapshot(BASE_MS, None, None),
+            engines: vec![],
+        };
+        assert_eq!(store.record_batch("node", &[(1, payload.clone())])?, 1);
+        {
+            let conn = lock(&store.conn);
+            conn.execute(
+                "INSERT INTO samples (node_id, ts_ms, os_json, engines_json) SELECT node_id, ts_ms, os_json, engines_json FROM samples WHERE node_id = 'node'",
+                [],
+            )?;
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM n WHERE i < ?1) INSERT INTO samples (node_id, ts_ms, os_json, engines_json) SELECT 'node', 0, '{}', '[]' FROM n",
+                params![MAX_NODE_SAMPLES - 1],
+            )?;
+        }
+        assert!(store.record_batch("node", &[(2, payload.clone())]).is_err());
+        assert_eq!(store.record_batch("node", &[(1, payload)])?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_sample_without_partial_commit() -> Result<()> {
+        let store = open_store().context("open store")?;
+        let good = SamplePayload {
+            taken_at_ms: BASE_MS,
+            os: snapshot(BASE_MS, None, None),
+            engines: vec![],
+        };
+        let mut bad = good.clone();
+        bad.os.gpus[0].name = "x".repeat(MAX_SAMPLE_BYTES);
+        assert!(store.record_batch("node", &[(1, good.clone()), (2, bad)]).is_err());
+        assert_eq!(store.sample_count()?, 0);
+        assert_eq!(store.record_batch("node", &[(1, good)])?, 1);
+        Ok(())
     }
 
     #[test]
