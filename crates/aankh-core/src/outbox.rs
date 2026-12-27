@@ -288,7 +288,9 @@ mod tests {
     #[test]
     fn ids_stay_monotonic_after_reopening_a_drained_outbox() {
         let path = scratch("drained");
-        let Ok(first) = Outbox::open(&path, config(1_000_000, 1_000_000)) else { return };
+        let Ok(first) = Outbox::open(&path, config(1_000_000, 1_000_000)) else {
+            return;
+        };
         for _ in 0..3 {
             assert!(first.push(DEST_HUB, KIND_TELEMETRY, sample(4)).is_ok());
         }
@@ -296,7 +298,9 @@ mod tests {
         assert_eq!(first.acknowledge(DEST_HUB, KIND_TELEMETRY, 3).ok(), Some(3));
         drop(first);
 
-        let Ok(second) = Outbox::open(&path, config(1_000_000, 1_000_000)) else { return };
+        let Ok(second) = Outbox::open(&path, config(1_000_000, 1_000_000)) else {
+            return;
+        };
         assert_eq!(second.push(DEST_HUB, KIND_TELEMETRY, sample(4)).ok(), Some(4));
         let _ = std::fs::remove_file(&path);
     }

@@ -838,9 +838,7 @@ impl RunEngine {
                 warn!(run_id = %result.run_id, step_id = %result.step_id, "step result for unknown step; swallowed");
                 return;
             };
-            step.in_flight
-                && step.record.node_id.as_deref() == Some(sender)
-                && step.record.dispatch_id.as_deref() == Some(result.dispatch_id.as_str())
+            step.in_flight && step.record.node_id.as_deref() == Some(sender) && step.record.dispatch_id.as_deref() == Some(result.dispatch_id.as_str())
         };
         if !known {
             warn!(run_id = %result.run_id, step_id = %result.step_id, node_id = %sender, "step result does not match the current dispatch; swallowed");

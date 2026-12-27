@@ -110,14 +110,18 @@ impl RosterStore {
         let conn = lock(&self.conn);
         let tags_json = serde_json::to_string(&entry.tags).context("serialize roster tags")?;
         let existing = conn
-            .query_row("SELECT public_key, name, tags, role FROM roster WHERE node_id = ?1", params![entry.node_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<String>>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                ))
-            })
+            .query_row(
+                "SELECT public_key, name, tags, role FROM roster WHERE node_id = ?1",
+                params![entry.node_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
+                },
+            )
             .optional()
             .context("read existing roster entry")?;
         if let Some((public_key, name, tags, role)) = existing

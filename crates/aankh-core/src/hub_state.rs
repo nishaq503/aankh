@@ -32,8 +32,8 @@ use crate::run::StepState;
 use crate::telemetry::RollupRow;
 use crate::telemetry::SampleRow;
 use crate::telemetry::SeriesRow;
-use aankh_protocol::RosterEntry;
 use aankh_protocol::Role;
+use aankh_protocol::RosterEntry;
 use aankh_protocol::SourceSpec;
 use aankh_protocol::telemetry::HighWaterMark;
 use aankh_protocol::telemetry::SamplePayload;
@@ -1140,8 +1140,22 @@ fn read_steps(conn: &Connection, run_id: &str) -> Result<Vec<StepRecord>> {
         .with_context(|| format!("scan steps for {run_id}"))?;
     let mut records = Vec::new();
     for row in rows {
-        let (step_id, origin_text, pool_id, state_text, attempts, iterations, node_id, port, output, injected, queued_reason, dispatch_id, awaiting_refire, pending_refire) =
-            row.with_context(|| format!("read step row for {run_id}"))?;
+        let (
+            step_id,
+            origin_text,
+            pool_id,
+            state_text,
+            attempts,
+            iterations,
+            node_id,
+            port,
+            output,
+            injected,
+            queued_reason,
+            dispatch_id,
+            awaiting_refire,
+            pending_refire,
+        ) = row.with_context(|| format!("read step row for {run_id}"))?;
         let origin = StepOrigin::parse(&origin_text).with_context(|| format!("unknown step origin {origin_text} for {step_id}"))?;
         let state = StepState::parse(&state_text).with_context(|| format!("unknown step state {state_text} for {step_id}"))?;
         let attempts = u32::try_from(attempts).with_context(|| format!("attempts out of u32 range for {step_id}"))?;

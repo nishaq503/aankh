@@ -163,7 +163,16 @@ fn admit_revoke_roster_roundtrip() -> Result<()> {
     let newcomer_id = newcomer.node_id();
 
     let status = rig
-        .command(&["admit", "--public-key", &newcomer.public_hex(), "--name", "rig-2", "--tags", "gpu,cuda", "--operator"])?
+        .command(&[
+            "admit",
+            "--public-key",
+            &newcomer.public_hex(),
+            "--name",
+            "rig-2",
+            "--tags",
+            "gpu,cuda",
+            "--operator",
+        ])?
         .status()
         .context("run admit")?;
     ensure!(status.success(), "admit failed: {status}");

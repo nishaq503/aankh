@@ -467,7 +467,10 @@ mod tests {
         } else {
             String::new()
         };
-        let body = format!("#!/bin/sh\nread -r spec\necho x >> '{}'\nprintf '%s' '{line}'\nexit {exit_code}\n", count.display());
+        let body = format!(
+            "#!/bin/sh\nread -r spec\necho x >> '{}'\nprintf '%s' '{line}'\nexit {exit_code}\n",
+            count.display()
+        );
         std::fs::write(&script, body).ok()?;
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).ok()?;
 
