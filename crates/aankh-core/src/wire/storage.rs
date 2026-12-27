@@ -127,6 +127,8 @@ const KEY_PRESSURE_BYTES: &str = "pressure_bytes";
 const PUSH_BATCH: usize = 32;
 const PUSH_IDLE_POLL: Duration = Duration::from_secs(1);
 
+type UploadState = (u32, u32, u64, String);
+
 pub fn db_path(data_dir: &Path) -> PathBuf {
     data_dir.join("storage.sqlite")
 }
@@ -227,7 +229,7 @@ fn weight_key(model: &str) -> String {
 fn verified_weight(path: &Path, model: &str) -> Result<bool> {
     let mut file = std::fs::File::open(path)?;
     let mut digest = sha2::Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
+    let mut buffer = [0u8; 16 * 1024];
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
@@ -571,7 +573,7 @@ impl StorageStore {
         result
     }
 
-    fn upload_state(&self, model: &str) -> Result<Option<(u32, u32, u64, String)>> {
+    fn upload_state(&self, model: &str) -> Result<Option<UploadState>> {
         let conn = lock(&self.conn);
         let state: Option<(i64, i64, i64, String)> = conn
             .query_row(

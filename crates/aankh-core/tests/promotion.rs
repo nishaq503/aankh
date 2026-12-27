@@ -204,13 +204,9 @@ fn start_capability(root: &Path, name: &str, storage_address: &str) -> Result<Ca
     })
 }
 
-fn spawn_probe_node(
-    data_dir: &Path,
-    key: NodeKey,
-    hub_address: String,
-    storage_address: String,
-    outbox: &Arc<Outbox>,
-) -> Result<(Arc<wire::node::NodeState>, Vec<JoinHandle<()>>)> {
+type ProbeNode = (Arc<wire::node::NodeState>, Vec<JoinHandle<()>>);
+
+fn spawn_probe_node(data_dir: &Path, key: NodeKey, hub_address: String, storage_address: String, outbox: &Arc<Outbox>) -> Result<ProbeNode> {
     let state = Arc::new(wire::node::NodeState::default());
     state.set_epoch_file(aankh_core::promotion::epoch_path(data_dir))?;
     let config = wire::node::NodeClientConfig {

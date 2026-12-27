@@ -327,6 +327,7 @@ async fn bootstrap_cas_seeds_only_the_authenticated_hub_and_empty_roster_revokes
 
 #[tokio::test]
 async fn uploads_reject_overflow_corruption_and_other_uploaders() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let root = scratch_dir("upload-bounds")?;
     let storage = start_storage(&root, "upload-bounds").await?;
     let owner = NodeKey::generate();
@@ -341,7 +342,6 @@ async fn uploads_reject_overflow_corruption_and_other_uploaders() -> Result<()> 
         .join("weight-staging")
         .join(aankh_protocol::hex::encode(model.as_bytes()));
     ensure!(staging.exists());
-    use std::os::unix::fs::PermissionsExt;
     ensure!(std::fs::metadata(&staging)?.permissions().mode() & 0o777 == 0o600);
     let mut intruder = raw_client(&storage.address, &other).await?;
     request(&mut intruder, put(&model, b"d", 1, 2, 4)).await?;

@@ -173,7 +173,7 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                         error!(%error, "queued dispatch rejected: hub authority cannot be confirmed");
                         return;
                     }
-                    if model.is_some() && (weights.is_none() || dispatch.source.as_ref().and_then(|source| source.content_id()).is_none()) {
+                    if model.is_some() && (weights.is_none() || dispatch.source.as_ref().and_then(aankh_protocol::SourceSpec::content_id).is_none()) {
                         let result = StepResult {
                             run_id: dispatch.run_id,
                             step_id: dispatch.step_id,
@@ -190,7 +190,7 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                     }
                     let ensure = match (&weights, model.as_deref()) {
                         (Some(cache), Some(model_name)) => {
-                            let content_id = dispatch.source.as_ref().and_then(|source| source.content_id());
+                            let content_id = dispatch.source.as_ref().and_then(aankh_protocol::SourceSpec::content_id);
                             if let Some(content_id) = &content_id {
                                 cache.pin(content_id);
                             }
@@ -628,6 +628,21 @@ fn apply_update(state: &NodeState, update: &RosterUpdate) {
     }
 }
 
+fn publish_step_result(outbox: &Outbox, result_tx: &broadcast::Sender<StepResult>, mut result: StepResult) {
+    match serde_json::to_string(&result) {
+        Ok(text) => match outbox.push(DEST_HUB, KIND_STEP, text).and_then(|id| outbox.commit().map(|_| id)) {
+            Ok(id) => {
+                result.outbox_id = id;
+                if let Err(error) = result_tx.send(result) {
+                    tracing::debug!(%error, "no live session for the step result; pending redelivery covers it");
+                }
+            }
+            Err(error) => error!(%error, "step result not queued"),
+        },
+        Err(error) => error!(%error, "step result not serializable"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -664,24 +679,12 @@ mod tests {
                 pressure: None,
             };
             let result = handshake(&address, &config, Duration::from_millis(250)).await;
-            assert!(result.is_err_and(|error| error.to_string().contains("timed out")));
+            anyhow::ensure!(
+                result.is_err_and(|error| error.to_string().contains("timed out")),
+                "handshake did not time out (send_challenge={send_challenge})"
+            );
             server.await??;
         }
         Ok(())
-    }
-}
-
-fn publish_step_result(outbox: &Outbox, result_tx: &broadcast::Sender<StepResult>, mut result: StepResult) {
-    match serde_json::to_string(&result) {
-        Ok(text) => match outbox.push(DEST_HUB, KIND_STEP, text).and_then(|id| outbox.commit().map(|_| id)) {
-            Ok(id) => {
-                result.outbox_id = id;
-                if let Err(error) = result_tx.send(result) {
-                    tracing::debug!(%error, "no live session for the step result; pending redelivery covers it");
-                }
-            }
-            Err(error) => error!(%error, "step result not queued"),
-        },
-        Err(error) => error!(%error, "step result not serializable"),
     }
 }

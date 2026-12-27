@@ -783,7 +783,7 @@ impl PrivateSocketDir {
             let path = root.join(format!("aankh-{}-{}-{attempt}", std::process::id(), contract::now_ms()));
             match std::fs::DirBuilder::new().mode(0o700).create(&path) {
                 Ok(()) => return Ok(Self(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error).context("create private socket directory"),
             }
         }
@@ -1007,12 +1007,15 @@ mod tests {
         let dir = PrivateSocketDir::new()?;
         let socket = dir.0.join("engine.sock");
         let _listener = tokio::net::UnixListener::bind(&socket)?;
-        assert_eq!(std::fs::metadata(&dir.0)?.permissions().mode() & 0o077, 0);
-        assert_eq!(validate_private_socket(&socket)?, socket);
+        anyhow::ensure!(
+            std::fs::metadata(&dir.0)?.permissions().mode().trailing_zeros() >= 6,
+            "socket directory is accessible to other users"
+        );
+        anyhow::ensure!(validate_private_socket(&socket)? == socket, "private socket was rejected");
         std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755))?;
-        assert!(validate_private_socket(&socket).is_err());
+        anyhow::ensure!(validate_private_socket(&socket).is_err(), "world-readable socket directory was accepted");
         std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o777))?;
-        assert!(
+        anyhow::ensure!(
             validate_private_socket(&socket).is_err(),
             "a socket in an attacker-writable directory can be impersonated"
         );
@@ -1028,11 +1031,15 @@ mod tests {
         let address = listener.local_addr()?;
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await?;
-            let mut request = [0; 1024];
-            socket.read(&mut request).await?;
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                if socket.read_buf(&mut request).await? == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
             socket.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await?;
-            let block = [b'x'; 65536];
-            for _ in 0..(MAX_RESPONSE_BYTES / block.len() + 1) {
+            let block = [b'x'; 16384];
+            for _ in 0..=(MAX_RESPONSE_BYTES / block.len()) {
                 if socket.write_all(&block).await.is_err() {
                     break;
                 }
@@ -1041,7 +1048,7 @@ mod tests {
         });
         let response = reqwest::Client::new().get(format!("http://{address}/")).send().await?;
         let error = response_bytes(response).await.err().context("oversized response accepted")?;
-        assert!(error.to_string().contains("exceeds"));
+        anyhow::ensure!(error.to_string().contains("exceeds"), "unexpected response-size error: {error}");
         server.await??;
         Ok(())
     }

@@ -932,7 +932,7 @@ async fn spawn_flag_injection_is_engine_specific() -> Result<()> {
             let socket = state["socket"].as_str().context("missing engine socket")?;
             let parent = Path::new(socket).parent().context("socket has no parent")?;
             let mode = std::fs::metadata(parent)?.permissions().mode();
-            ensure!(mode & 0o077 == 0, "{profile} socket directory is accessible to other users");
+            ensure!(mode.trailing_zeros() >= 6, "{profile} socket directory is accessible to other users");
         } else {
             ensure!(adapter.handshake.engine_port.is_some(), "{profile} reports the allocated engine port");
         }

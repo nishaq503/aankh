@@ -723,9 +723,14 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(1);
         let task = tokio::spawn(push_loop(Arc::clone(&outbox), tx, Duration::from_secs(60), Duration::from_secs(60)));
         let batch = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await?.context("missing batch")?;
-        assert_eq!(batch.samples.len(), MAX_BATCH_BYTES / 30_000);
-        assert_eq!(outbox.pending(DEST_HUB, KIND_TELEMETRY, MAX_BATCH_SAMPLES)?.len(), 40);
         task.abort();
+        anyhow::ensure!(
+            batch.samples.len() == MAX_BATCH_BYTES / 30_000,
+            "unexpected batch size: {}",
+            batch.samples.len()
+        );
+        let pending = outbox.pending(DEST_HUB, KIND_TELEMETRY, MAX_BATCH_SAMPLES)?.len();
+        anyhow::ensure!(pending == 40, "expected 40 pending samples, got {pending}");
         Ok(())
     }
 
@@ -738,20 +743,41 @@ mod tests {
             engines: vec![],
         };
         let future = adapter::contract::now_ms().saturating_add(MAX_FUTURE_SKEW_MS + 60_000);
-        assert!(store.record_sample(&snapshot(future, None, None), &[]).is_err());
+        anyhow::ensure!(store.record_sample(&snapshot(future, None, None), &[]).is_err(), "accepted a future sample");
         let mut future_engine = record("e1", None, None);
         future_engine.captured_at_ms = future;
-        assert!(store.record_sample(&snapshot(BASE_MS, None, None), &[future_engine.clone()]).is_err());
+        anyhow::ensure!(
+            store.record_sample(&snapshot(BASE_MS, None, None), &[future_engine.clone()]).is_err(),
+            "accepted a future engine sample"
+        );
         let mut nested_future = payload(BASE_MS);
         nested_future.engines.push(future_engine);
-        assert!(store.record_batch("node", &[(1, nested_future)]).is_err());
-        assert!(store.record_batch("node", &[(1, payload(i64::MAX as u64))]).is_err());
-        assert!(store.record_batch("node", &[(1, payload(BASE_MS)), (2, payload(future))]).is_err());
-        assert_eq!(store.sample_count()?, 0);
-        assert!(store.record_batch("node", &[(2, payload(BASE_MS)), (1, payload(BASE_MS))]).is_err());
-        assert!(store.record_batch("node", &vec![(1, payload(BASE_MS)); MAX_BATCH_SAMPLES + 1]).is_err());
-        assert_eq!(store.record_batch("node", &[(1, payload(BASE_MS))])?, 1);
-        assert_eq!(store.sample_count()?, 1);
+        anyhow::ensure!(
+            store.record_batch("node", &[(1, nested_future)]).is_err(),
+            "accepted a future engine in a batch"
+        );
+        anyhow::ensure!(
+            store.record_batch("node", &[(1, payload(i64::MAX as u64))]).is_err(),
+            "accepted an out-of-range timestamp"
+        );
+        anyhow::ensure!(
+            store.record_batch("node", &[(1, payload(BASE_MS)), (2, payload(future))]).is_err(),
+            "accepted a batch containing a future sample"
+        );
+        let count = store.sample_count()?;
+        anyhow::ensure!(count == 0, "invalid batches stored {count} samples");
+        anyhow::ensure!(
+            store.record_batch("node", &[(2, payload(BASE_MS)), (1, payload(BASE_MS))]).is_err(),
+            "accepted an out-of-order batch"
+        );
+        anyhow::ensure!(
+            store.record_batch("node", &vec![(1, payload(BASE_MS)); MAX_BATCH_SAMPLES + 1]).is_err(),
+            "accepted an oversized batch"
+        );
+        let watermark = store.record_batch("node", &[(1, payload(BASE_MS))])?;
+        anyhow::ensure!(watermark == 1, "expected watermark 1, got {watermark}");
+        let count = store.sample_count()?;
+        anyhow::ensure!(count == 1, "expected one sample, got {count}");
         Ok(())
     }
 
@@ -764,11 +790,17 @@ mod tests {
         }
         let now = BASE_MS + RAW_RETENTION_MS + 1;
         store.maintain(now)?;
-        assert_eq!(store.sample_count()?, 1);
-        assert_eq!(store.rollups_for("os", "cpu_pct", 0)?[0].3, MAINTENANCE_BATCH_SAMPLES as u64);
+        let count = store.sample_count()?;
+        anyhow::ensure!(count == 1, "expected one remaining sample, got {count}");
+        let rollups = store.rollups_for("os", "cpu_pct", 0)?;
+        let rolled = rollups.first().context("missing first rollup")?.3;
+        anyhow::ensure!(rolled == MAINTENANCE_BATCH_SAMPLES as u64, "unexpected first rollup count: {rolled}");
         store.maintain(now)?;
-        assert_eq!(store.sample_count()?, 0);
-        assert_eq!(store.rollups_for("os", "cpu_pct", 0)?[0].3, MAINTENANCE_BATCH_SAMPLES as u64 + 1);
+        let count = store.sample_count()?;
+        anyhow::ensure!(count == 0, "expected no remaining samples, got {count}");
+        let rollups = store.rollups_for("os", "cpu_pct", 0)?;
+        let rolled = rollups.first().context("missing second rollup")?.3;
+        anyhow::ensure!(rolled == MAINTENANCE_BATCH_SAMPLES as u64 + 1, "unexpected second rollup count: {rolled}");
         Ok(())
     }
 
@@ -780,7 +812,8 @@ mod tests {
             os: snapshot(BASE_MS, None, None),
             engines: vec![],
         };
-        assert_eq!(store.record_batch("node", &[(1, payload.clone())])?, 1);
+        let watermark = store.record_batch("node", &[(1, payload.clone())])?;
+        anyhow::ensure!(watermark == 1, "expected initial watermark 1, got {watermark}");
         {
             let conn = lock(&store.conn);
             conn.execute(
@@ -792,8 +825,9 @@ mod tests {
                 params![MAX_NODE_SAMPLES - 1],
             )?;
         }
-        assert!(store.record_batch("node", &[(2, payload.clone())]).is_err());
-        assert_eq!(store.record_batch("node", &[(1, payload)])?, 1);
+        anyhow::ensure!(store.record_batch("node", &[(2, payload.clone())]).is_err(), "full store accepted a new sample");
+        let watermark = store.record_batch("node", &[(1, payload)])?;
+        anyhow::ensure!(watermark == 1, "expected unchanged watermark 1, got {watermark}");
         Ok(())
     }
 
@@ -807,9 +841,14 @@ mod tests {
         };
         let mut bad = good.clone();
         bad.os.gpus[0].name = "x".repeat(MAX_SAMPLE_BYTES);
-        assert!(store.record_batch("node", &[(1, good.clone()), (2, bad)]).is_err());
-        assert_eq!(store.sample_count()?, 0);
-        assert_eq!(store.record_batch("node", &[(1, good)])?, 1);
+        anyhow::ensure!(
+            store.record_batch("node", &[(1, good.clone()), (2, bad)]).is_err(),
+            "accepted an oversized sample"
+        );
+        let count = store.sample_count()?;
+        anyhow::ensure!(count == 0, "oversized batch stored {count} samples");
+        let watermark = store.record_batch("node", &[(1, good)])?;
+        anyhow::ensure!(watermark == 1, "expected watermark 1 after rejection, got {watermark}");
         Ok(())
     }
 

@@ -692,7 +692,7 @@ async fn changed_storage_authority_fences_a_live_hub_dispatch() -> Result<()> {
         address: tls::format_address("127.0.0.1:1", &replacement.public_hex()),
         epoch: 2,
     })?;
-    send_dispatch.send(()).map_err(|_| anyhow::anyhow!("server stopped"))?;
+    send_dispatch.send(()).map_err(|()| anyhow::anyhow!("server stopped"))?;
     ensure!(server.await??.is_none(), "node sent data to the displaced hub");
     ensure!(!ran.load(Ordering::SeqCst), "node executed a displaced hub's dispatch");
     node_task.abort();

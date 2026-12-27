@@ -165,6 +165,14 @@ fn notify_viewers(handles: &Handles, node_id: &str, connected: bool) {
     }
 }
 
+struct SessionChannels {
+    conn_id: usize,
+    tx: mpsc::Sender<Outgoing>,
+    rx: mpsc::Receiver<Outgoing>,
+    disconnect: watch::Sender<bool>,
+    disconnect_rx: watch::Receiver<bool>,
+}
+
 struct ConnContext {
     acceptor: TlsAcceptor,
     identity: HubIdentity,
@@ -272,7 +280,8 @@ async fn serve_loop(listener: TcpListener, wire: HubWire) {
                             shutdown: shutdown.clone(),
                             pressure: Arc::clone(&pressure),
                         };
-                        tokio::spawn(handle_connection(stream, peer, ctx, next_conn_id, tx, rx, disconnect, disconnect_rx, permit));
+                        let channels = SessionChannels { conn_id: next_conn_id, tx, rx, disconnect, disconnect_rx };
+                        tokio::spawn(handle_connection(stream, peer, ctx, channels, permit));
                     }
                     Err(err) => error!(%err, "hub wire accept failed"),
                 }
@@ -307,18 +316,8 @@ async fn serve_loop(listener: TcpListener, wire: HubWire) {
     }
 }
 
-async fn handle_connection(
-    stream: TcpStream,
-    peer: SocketAddr,
-    ctx: ConnContext,
-    conn_id: usize,
-    tx: mpsc::Sender<Outgoing>,
-    rx: mpsc::Receiver<Outgoing>,
-    disconnect: watch::Sender<bool>,
-    disconnect_rx: watch::Receiver<bool>,
-    permit: OwnedSemaphorePermit,
-) {
-    if let Err(err) = session(stream, peer, ctx, conn_id, tx, rx, disconnect, disconnect_rx, permit).await {
+async fn handle_connection(stream: TcpStream, peer: SocketAddr, ctx: ConnContext, channels: SessionChannels, permit: OwnedSemaphorePermit) {
+    if let Err(err) = session(stream, peer, ctx, channels, permit).await {
         warn!(%err, %peer, "hub wire connection ended");
     }
 }
@@ -488,17 +487,14 @@ async fn handshake(stream: TcpStream, ctx: &ConnContext) -> Result<Option<Authen
     }
 }
 
-async fn session(
-    stream: TcpStream,
-    peer: SocketAddr,
-    ctx: ConnContext,
-    conn_id: usize,
-    tx: mpsc::Sender<Outgoing>,
-    rx: mpsc::Receiver<Outgoing>,
-    disconnect: watch::Sender<bool>,
-    disconnect_rx: watch::Receiver<bool>,
-    permit: OwnedSemaphorePermit,
-) -> Result<()> {
+async fn session(stream: TcpStream, peer: SocketAddr, ctx: ConnContext, channels: SessionChannels, permit: OwnedSemaphorePermit) -> Result<()> {
+    let SessionChannels {
+        conn_id,
+        tx,
+        rx,
+        disconnect,
+        disconnect_rx,
+    } = channels;
     let authenticated = tokio::time::timeout(tls::HANDSHAKE_TIMEOUT, handshake(stream, &ctx))
         .await
         .context("handshake timed out")??;
@@ -639,7 +635,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
         };
         tokio::select! {
             () = run => {},
-            _ = async {
+            () = async {
                 if !*disconnect_rx.borrow() {
                     let _ = disconnect_rx.changed().await;
                 }
@@ -1456,7 +1452,10 @@ mod tests {
     async fn websocket_upgrade_accepts_normal_request_and_first_frame() -> Result<()> {
         let (mut server, mut client) = upgraded_sockets().await?;
         client.send(WsMessage::Text("hello".into())).await?;
-        assert_eq!(server.next().await.context("missing first frame")??, WsMessage::Text("hello".into()));
+        anyhow::ensure!(
+            server.next().await.context("missing first frame")?? == WsMessage::Text("hello".into()),
+            "unexpected first frame"
+        );
         Ok(())
     }
 
@@ -1478,18 +1477,30 @@ mod tests {
         client.write_all(&header[..split]).await?;
         let accept = accept_websocket(server);
         tokio::pin!(accept);
-        assert!(futures_util::poll!(accept.as_mut()).is_pending());
+        anyhow::ensure!(
+            futures_util::poll!(accept.as_mut()).is_pending(),
+            "upgrade completed before receiving the full header"
+        );
         let mut tail = header[split..].to_vec();
         for payload in [b"hello".as_slice(), b"auth", b"after"] {
             tail.extend_from_slice(&frame(payload)?);
         }
         client.write_all(&tail).await?;
         let mut ws = accept.await?;
-        assert!(!ws.get_ref().read_ahead.is_empty());
-        assert_eq!(ws.next().await.context("missing hello")??, WsMessage::Text("hello".into()));
-        assert_eq!(ws.next().await.context("missing auth")??, WsMessage::Text("auth".into()));
+        anyhow::ensure!(!ws.get_ref().read_ahead.is_empty(), "pipelined frames were not read ahead");
+        anyhow::ensure!(
+            ws.next().await.context("missing hello")?? == WsMessage::Text("hello".into()),
+            "unexpected hello frame"
+        );
+        anyhow::ensure!(
+            ws.next().await.context("missing auth")?? == WsMessage::Text("auth".into()),
+            "unexpected auth frame"
+        );
         let mut ws = authenticated_websocket(ws).await;
-        assert_eq!(ws.next().await.context("missing pipelined frame")??, WsMessage::Text("after".into()));
+        anyhow::ensure!(
+            ws.next().await.context("missing pipelined frame")?? == WsMessage::Text("after".into()),
+            "unexpected pipelined frame"
+        );
         Ok(())
     }
 
@@ -1497,7 +1508,10 @@ mod tests {
     async fn pre_authentication_rejects_oversized_websocket_message() -> Result<()> {
         let (mut server, mut client) = upgraded_sockets().await?;
         client.send(WsMessage::Text("x".repeat(PRE_AUTH_LIMIT + 1).into())).await?;
-        assert!(server.next().await.context("missing websocket frame")?.is_err());
+        anyhow::ensure!(
+            server.next().await.context("missing websocket frame")?.is_err(),
+            "oversized pre-authentication frame was accepted"
+        );
         Ok(())
     }
 
@@ -1507,9 +1521,15 @@ mod tests {
         client.send(WsMessage::Text("auth".into())).await?;
         let large = "x".repeat(PRE_AUTH_LIMIT + 1);
         client.send(WsMessage::Text(large.clone().into())).await?;
-        assert_eq!(server.next().await.context("missing first frame")??, WsMessage::Text("auth".into()));
+        anyhow::ensure!(
+            server.next().await.context("missing first frame")?? == WsMessage::Text("auth".into()),
+            "unexpected authentication frame"
+        );
         let mut server = authenticated_websocket(server).await;
-        assert_eq!(server.next().await.context("missing pipelined frame")??, WsMessage::Text(large.into()));
+        anyhow::ensure!(
+            server.next().await.context("missing pipelined frame")?? == WsMessage::Text(large.into()),
+            "unexpected pipelined frame"
+        );
         Ok(())
     }
 
@@ -1536,7 +1556,10 @@ mod tests {
         }
         let mut extra = TcpStream::connect(address).await?;
         let mut byte = [0];
-        assert_eq!(tokio::time::timeout(Duration::from_secs(2), extra.read(&mut byte)).await??, 0);
+        anyhow::ensure!(
+            tokio::time::timeout(Duration::from_secs(2), extra.read(&mut byte)).await?? == 0,
+            "excess connection was not closed"
+        );
         shutdown_tx.send(true)?;
         server.await??;
         Ok(())
@@ -1565,27 +1588,39 @@ mod tests {
         let (mut server, mut client) = sockets(None).await;
         let mut seq = SeqState::default();
         let frame = envelope_for(1, "node", &mut SeqState::default(), Message::LabRequest);
-        assert!(!handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame).await);
-        assert!(matches!(
-            recv_envelope(&mut client).await?.context("missing server frame")?.payload,
-            Message::Refused(Refused {
-                code: RefusalCode::NotAuthorized
-            })
-        ));
-        assert!(events.try_recv().is_err());
+        anyhow::ensure!(
+            !handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame).await,
+            "invalid frame was accepted"
+        );
+        anyhow::ensure!(
+            matches!(
+                recv_envelope(&mut client).await?.context("missing server frame")?.payload,
+                Message::Refused(Refused {
+                    code: RefusalCode::NotAuthorized
+                })
+            ),
+            "expected not-authorized refusal"
+        );
+        anyhow::ensure!(events.try_recv().is_err(), "unauthorized frame emitted an event");
 
         let (ctx, mut events, _shutdown) = context(Role::Operator)?;
         let (mut server, mut client) = sockets(None).await;
         let mut seq = SeqState::default();
         let frame = envelope_for(1, "node", &mut SeqState::default(), Message::StepResult(step_result()));
-        assert!(!handle_frame(&mut server, &ctx, &mut seq, true, "node", "127.0.0.1:1".parse()?, frame).await);
-        assert!(matches!(
-            recv_envelope(&mut client).await?.context("missing server frame")?.payload,
-            Message::Refused(Refused {
-                code: RefusalCode::NotAuthorized
-            })
-        ));
-        assert!(events.try_recv().is_err());
+        anyhow::ensure!(
+            !handle_frame(&mut server, &ctx, &mut seq, true, "node", "127.0.0.1:1".parse()?, frame).await,
+            "viewer result was accepted"
+        );
+        anyhow::ensure!(
+            matches!(
+                recv_envelope(&mut client).await?.context("missing server frame")?.payload,
+                Message::Refused(Refused {
+                    code: RefusalCode::NotAuthorized
+                })
+            ),
+            "expected not-authorized refusal"
+        );
+        anyhow::ensure!(events.try_recv().is_err(), "unauthorized frame emitted an event");
         Ok(())
     }
 
@@ -1598,15 +1633,27 @@ mod tests {
         let frame = envelope_for(1, "node", &mut SeqState::default(), Message::StepResult(step_result()));
         let pending = handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame);
         tokio::pin!(pending);
-        assert!(futures_util::poll!(pending.as_mut()).is_pending());
-        assert!(client.next().now_or_never().is_none());
-        assert!(matches!(events.recv().await, Some(HubEvent::NodeConnected(_))));
-        assert!(pending.await);
-        assert!(matches!(events.recv().await, Some(HubEvent::StepResult(_, result)) if result.outbox_id == 7));
-        assert!(matches!(
-            recv_envelope(&mut client).await?.context("missing server frame")?.payload,
-            Message::Ack(Ack { up_to: 7, .. })
-        ));
+        anyhow::ensure!(futures_util::poll!(pending.as_mut()).is_pending(), "result did not wait for engine capacity");
+        anyhow::ensure!(
+            client.next().now_or_never().is_none(),
+            "result was acknowledged before engine capacity became available"
+        );
+        anyhow::ensure!(
+            matches!(events.recv().await, Some(HubEvent::NodeConnected(_))),
+            "missing queued connection event"
+        );
+        anyhow::ensure!(pending.await, "result frame was rejected");
+        anyhow::ensure!(
+            matches!(events.recv().await, Some(HubEvent::StepResult(_, result)) if result.outbox_id == 7),
+            "missing expected step result"
+        );
+        anyhow::ensure!(
+            matches!(
+                recv_envelope(&mut client).await?.context("missing server frame")?.payload,
+                Message::Ack(Ack { up_to: 7, .. })
+            ),
+            "missing expected acknowledgment"
+        );
         Ok(())
     }
 
@@ -1631,8 +1678,8 @@ mod tests {
             }],
             migrations: vec![],
         };
-        assert!(apply_lab_update(&update, &ctx.hub_state).is_err());
-        assert!(ctx.hub_state.tiers()?.is_empty());
+        anyhow::ensure!(apply_lab_update(&update, &ctx.hub_state).is_err(), "invalid source digest was accepted");
+        anyhow::ensure!(ctx.hub_state.tiers()?.is_empty(), "invalid update mutated tiers");
         Ok(())
     }
 
@@ -1648,14 +1695,20 @@ mod tests {
             }],
         };
         let frame = envelope_for(1, "node", &mut SeqState::default(), Message::TelemetryBatch(batch));
-        assert!(!handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame).await);
-        assert!(matches!(
-            recv_envelope(&mut client).await?.context("missing server frame")?.payload,
-            Message::Refused(Refused {
-                code: RefusalCode::ProtocolViolation
-            })
-        ));
-        assert_eq!(ctx.hub_state.sample_count()?, 0);
+        anyhow::ensure!(
+            !handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame).await,
+            "invalid frame was accepted"
+        );
+        anyhow::ensure!(
+            matches!(
+                recv_envelope(&mut client).await?.context("missing server frame")?.payload,
+                Message::Refused(Refused {
+                    code: RefusalCode::ProtocolViolation
+                })
+            ),
+            "expected protocol-violation refusal"
+        );
+        anyhow::ensure!(ctx.hub_state.sample_count()? == 0, "oversized batch persisted samples");
         Ok(())
     }
 
@@ -1677,12 +1730,18 @@ mod tests {
             ],
         };
         let frame = envelope_for(1, "node", &mut SeqState::default(), Message::TelemetryBatch(batch));
-        assert!(!handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame).await);
-        assert!(matches!(
-            recv_envelope(&mut client).await?.context("missing server frame")?.payload,
-            Message::Refused(Refused { code: RefusalCode::Malformed })
-        ));
-        assert_eq!(ctx.hub_state.sample_count()?, 0);
+        anyhow::ensure!(
+            !handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame).await,
+            "invalid frame was accepted"
+        );
+        anyhow::ensure!(
+            matches!(
+                recv_envelope(&mut client).await?.context("missing server frame")?.payload,
+                Message::Refused(Refused { code: RefusalCode::Malformed })
+            ),
+            "expected malformed-frame refusal"
+        );
+        anyhow::ensure!(ctx.hub_state.sample_count()? == 0, "malformed batch persisted samples");
         Ok(())
     }
 
@@ -1693,8 +1752,11 @@ mod tests {
         let (mut server, mut client) = sockets(None).await;
         let mut seq = SeqState::default();
         let frame = envelope_for(1, "node", &mut SeqState::default(), Message::StepResult(step_result()));
-        assert!(!handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame).await);
-        assert!(client.next().now_or_never().is_none());
+        anyhow::ensure!(
+            !handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame).await,
+            "invalid frame was accepted"
+        );
+        anyhow::ensure!(client.next().now_or_never().is_none(), "result was acknowledged after engine channel closed");
         Ok(())
     }
 }

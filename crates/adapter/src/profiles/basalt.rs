@@ -67,7 +67,7 @@ pub(crate) fn write_spawn_config(spec: &EngineSpec, engine_port: u16, private_di
                 }
                 return Ok(Some(config_path));
             }
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => {
                 return Err(error).with_context(|| format!("write generated config {}", config_path.display()));
             }
@@ -295,10 +295,19 @@ mod tests {
         let key_path = config.with_extension("key");
         let command = build_command(&spec, &config);
         let args: Vec<_> = command.get_args().collect();
-        assert!(!args.iter().any(|arg| arg.to_string_lossy().contains("secret-value")));
-        assert!(args.windows(2).any(|args| args[0] == "--api-key-file" && args[1] == key_path.as_os_str()));
-        assert_eq!(std::fs::read_to_string(&key_path)?, "secret-value");
-        assert_eq!(std::fs::metadata(&key_path)?.permissions().mode() & 0o077, 0);
+        anyhow::ensure!(
+            !args.iter().any(|arg| arg.to_string_lossy().contains("secret-value")),
+            "API key appeared in process arguments"
+        );
+        anyhow::ensure!(
+            args.windows(2).any(|args| args[0] == "--api-key-file" && args[1] == key_path.as_os_str()),
+            "missing API key file argument"
+        );
+        anyhow::ensure!(std::fs::read_to_string(&key_path)? == "secret-value", "API key file content differs");
+        anyhow::ensure!(
+            std::fs::metadata(&key_path)?.permissions().mode().trailing_zeros() >= 6,
+            "API key file is accessible to other users"
+        );
         std::fs::remove_file(key_path)?;
         std::fs::remove_file(config)?;
         Ok(())

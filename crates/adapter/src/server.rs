@@ -479,13 +479,17 @@ mod tests {
         let address = listener.local_addr()?;
         let producer = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await?;
-            let mut request = [0; 1024];
-            socket.read(&mut request).await?;
+            let mut request = Vec::new();
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                if socket.read_buf(&mut request).await? == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+            }
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: ")
                 .await?;
             let chunk = [b'x'; 8192];
-            for _ in 0..(MAX_SSE_LINE_BYTES / chunk.len() + 1) {
+            for _ in 0..=(MAX_SSE_LINE_BYTES / chunk.len()) {
                 if socket.write_all(&chunk).await.is_err() {
                     break;
                 }
@@ -515,8 +519,8 @@ mod tests {
         let response = stream_passthrough(shared, engine_response, "test".to_owned(), receiver, Instant::now());
         let bytes = axum::body::to_bytes(response.into_body(), MAX_SSE_LINE_BYTES).await?;
         let text = std::str::from_utf8(&bytes)?;
-        assert!(text.contains("event: error"));
-        assert!(text.contains("engine stream line exceeds limit"));
+        anyhow::ensure!(text.contains("event: error"), "stream did not report an error");
+        anyhow::ensure!(text.contains("engine stream line exceeds limit"), "stream did not report the size limit");
         producer.await??;
         Ok(())
     }
