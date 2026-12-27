@@ -57,7 +57,7 @@ impl NodeKey {
 
     pub fn save(&self, path: &Path) -> Result<()> {
         use std::io::Write;
-        let mut file = std::fs::File::create_new(path).map_err(|source| IdentityError::Write {
+        let mut file = create_private(path).map_err(|source| IdentityError::Write {
             path: path.to_path_buf(),
             source,
         })?;
@@ -93,6 +93,17 @@ pub fn hex(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+#[cfg(unix)]
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::create_new(path)
 }
 
 fn set_private(path: &Path) -> std::io::Result<()> {

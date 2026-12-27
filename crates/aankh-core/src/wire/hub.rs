@@ -11,20 +11,21 @@ use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
-use tokio_rustls::TlsAcceptor;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
+use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tracing::debug;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
 
-use crate::identity::NodeKey;
 use crate::hub_state::DecisionResolution;
 use crate::hub_state::HubState;
 use crate::hub_state::RoleMappingEntry;
+use crate::identity::NodeKey;
 use crate::roster::RosterStore;
 use crate::run::DecisionState;
 use crate::run::ExchangeAuthor;
@@ -96,6 +97,7 @@ use aankh_protocol::version_major;
 pub const INITIAL_EPOCH: u64 = 1;
 
 const ROSTER_POLL: Duration = Duration::from_secs(1);
+const HUB_FRAME_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct HubIdentity {
@@ -298,8 +300,12 @@ struct Authenticated {
     hello: Hello,
 }
 
+fn hub_ws_config() -> WebSocketConfig {
+    WebSocketConfig::default().max_frame_size(Some(HUB_FRAME_LIMIT))
+}
+
 async fn handshake(stream: TcpStream, ctx: &ConnContext) -> Result<Option<Authenticated>> {
-    let mut ws = tls::accept(&ctx.acceptor, stream, None).await?;
+    let mut ws = tls::accept(&ctx.acceptor, stream, Some(hub_ws_config())).await?;
     let mut seq = SeqState::default();
     let Some(hello_envelope) = recv_envelope(&mut ws).await.context("read hello")? else {
         refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
@@ -372,9 +378,7 @@ async fn session(
     let entries = ctx.roster.entries().context("read roster")?;
     let refusal = match authenticate_hello(&hello, &entries) {
         Err(code) => Some(code),
-        Ok(()) if viewer && !entries.iter().any(|entry| entry.node_id == node_id && entry.role == Role::Operator) => {
-            Some(RefusalCode::NotAuthorized)
-        }
+        Ok(()) if viewer && !entries.iter().any(|entry| entry.node_id == node_id && entry.role == Role::Operator) => Some(RefusalCode::NotAuthorized),
         Ok(()) => None,
     };
     if let Some(code) = refusal {

@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use aankh_protocol::telemetry::ModelInfo;
 use aankh_protocol::telemetry::ModelState;
 use serde::Deserialize;
@@ -103,9 +105,11 @@ impl EngineSpec {
         match self.mode {
             EngineMode::Spawn => {}
             EngineMode::Attach => {
-                if self.address.as_deref().unwrap_or("").trim().is_empty() {
+                let address = self.address.as_deref().unwrap_or("").trim();
+                if address.is_empty() {
                     return Err(SpecError::AttachWithoutAddress);
                 }
+                validate_attach_address(address)?;
             }
         }
         Ok(())
@@ -124,6 +128,28 @@ pub enum SpecError {
     MissingEngineName,
     #[error("attach-mode spec is missing the engine address")]
     AttachWithoutAddress,
+    #[error("attach-mode engine address is not a valid URL")]
+    AttachAddressInvalid,
+    #[error("attach-mode engine address must use http:// or https://")]
+    AttachAddressScheme,
+    #[error("attach-mode engine address must target localhost or a loopback IP")]
+    AttachAddressNotLoopback,
+}
+
+fn validate_attach_address(address: &str) -> Result<(), SpecError> {
+    let url = reqwest::Url::parse(address).map_err(|_| SpecError::AttachAddressInvalid)?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(SpecError::AttachAddressScheme);
+    }
+    let host = url.host_str().ok_or(SpecError::AttachAddressInvalid)?;
+    if host.eq_ignore_ascii_case("localhost") {
+        return Ok(());
+    }
+    let ip = host.parse::<IpAddr>().map_err(|_| SpecError::AttachAddressNotLoopback)?;
+    if ip.is_loopback() {
+        return Ok(());
+    }
+    Err(SpecError::AttachAddressNotLoopback)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,5 +297,35 @@ mod tests {
         assert!(deserialized.is_ok(), "deserialize attach spec with address: {:?}", deserialized.as_ref().err());
         let Ok(spec) = deserialized else { return };
         assert!(spec.validate().is_ok(), "{:?}", spec.validate());
+    }
+
+    #[test]
+    fn spec_validation_rejects_non_loopback_attach_targets() {
+        let value = serde_json::json!({
+            "contract": CONTRACT_VERSION,
+            "profile": "basalt",
+            "mode": "attach",
+            "engine": "e1",
+            "address": "http://10.0.0.5:8080"
+        });
+        let deserialized = serde_json::from_value::<EngineSpec>(value);
+        assert!(deserialized.is_ok(), "deserialize attach spec: {:?}", deserialized.as_ref().err());
+        let Ok(spec) = deserialized else { return };
+        assert!(matches!(spec.validate(), Err(SpecError::AttachAddressNotLoopback)));
+    }
+
+    #[test]
+    fn spec_validation_rejects_non_http_attach_schemes() {
+        let value = serde_json::json!({
+            "contract": CONTRACT_VERSION,
+            "profile": "basalt",
+            "mode": "attach",
+            "engine": "e1",
+            "address": "file:///tmp/engine.sock"
+        });
+        let deserialized = serde_json::from_value::<EngineSpec>(value);
+        assert!(deserialized.is_ok(), "deserialize attach spec: {:?}", deserialized.as_ref().err());
+        let Ok(spec) = deserialized else { return };
+        assert!(matches!(spec.validate(), Err(SpecError::AttachAddressScheme)));
     }
 }

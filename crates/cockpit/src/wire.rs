@@ -93,7 +93,7 @@ pub enum WireCommand {
 pub async fn run(
     url: String,
     key: NodeKey,
-    events: mpsc::UnboundedSender<WireEvent>,
+    events: mpsc::Sender<WireEvent>,
     mut commands: mpsc::UnboundedReceiver<WireCommand>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -110,7 +110,7 @@ pub async fn run(
             Err(error) => Some(error.to_string()),
         };
         if let Some(reason) = reason {
-            let _ = events.send(WireEvent::Lost { reason });
+            let _ = events.send(WireEvent::Lost { reason }).await;
         }
         if *shutdown.borrow() {
             break;
@@ -126,7 +126,7 @@ pub async fn run(
 async fn session(
     url: &str,
     key: &NodeKey,
-    events: &mpsc::UnboundedSender<WireEvent>,
+    events: &mpsc::Sender<WireEvent>,
     commands: &mut mpsc::UnboundedReceiver<WireCommand>,
     shutdown: &mut watch::Receiver<bool>,
     known_epoch: &mut u64,
@@ -167,10 +167,12 @@ async fn session(
         anyhow::bail!("hub presented stale or implausible epoch authority");
     }
     *known_epoch = epoch;
-    let _ = events.send(WireEvent::Connected {
-        epoch,
-        nodes: welcome.roster.len(),
-    });
+    let _ = events
+        .send(WireEvent::Connected {
+            epoch,
+            nodes: welcome.roster.len(),
+        })
+        .await;
 
     send_frame(&mut ws, &mut seq, epoch, &node_id, Message::CockpitRequest).await?;
     send_frame(&mut ws, &mut seq, epoch, &node_id, Message::RunsRequest).await?;
@@ -186,52 +188,56 @@ async fn session(
                 *known_epoch = (*known_epoch).max(envelope.epoch);
                 match envelope.payload {
                     Message::CockpitSnapshot(snapshot) => {
-                        let _ = events.send(WireEvent::Snapshot(snapshot));
+                        let _ = events.send(WireEvent::Snapshot(snapshot)).await;
                     }
                     Message::CockpitTelemetry(batch) => {
-                        let _ = events.send(WireEvent::Telemetry(batch));
+                        let _ = events.send(WireEvent::Telemetry(batch)).await;
                     }
                     Message::CockpitNodeStatus(status) => {
-                        let _ = events.send(WireEvent::NodeStatus(status));
+                        let _ = events.send(WireEvent::NodeStatus(status)).await;
                     }
                     Message::Refused(refused) => {
                         anyhow::bail!("hub refused the viewer session: {:?}", refused.code);
                     }
                     Message::WorkflowStored(stored) => {
-                        let _ = events.send(WireEvent::WorkflowStored { name: stored.name });
+                        let _ = events.send(WireEvent::WorkflowStored { name: stored.name }).await;
                     }
                     Message::WorkflowRejected(rejected) => {
-                        let _ = events.send(WireEvent::WorkflowRejected {
-                            name: rejected.name,
-                            reason: rejected.reason,
-                        });
+                        let _ = events
+                            .send(WireEvent::WorkflowRejected {
+                                name: rejected.name,
+                                reason: rejected.reason,
+                            })
+                            .await;
                     }
                     Message::RunsSnapshot(snapshot) => {
-                        let _ = events.send(WireEvent::Runs(snapshot));
+                        let _ = events.send(WireEvent::Runs(snapshot)).await;
                     }
                     Message::HitlResolved(resolved) => {
-                        let _ = events.send(WireEvent::HitlResolved { decision_id: resolved.decision_id });
+                        let _ = events.send(WireEvent::HitlResolved { decision_id: resolved.decision_id }).await;
                     }
                     Message::HitlReframed(reframed) => {
-                        let _ = events.send(WireEvent::HitlReframed { decision_id: reframed.decision_id });
+                        let _ = events.send(WireEvent::HitlReframed { decision_id: reframed.decision_id }).await;
                     }
                     Message::HitlRejected(rejected) => {
-                        let _ = events.send(WireEvent::HitlRejected {
-                            decision_id: rejected.decision_id,
-                            reason: rejected.reason,
-                        });
+                        let _ = events
+                            .send(WireEvent::HitlRejected {
+                                decision_id: rejected.decision_id,
+                                reason: rejected.reason,
+                            })
+                            .await;
                     }
                     Message::RosterUpdate(_) => {
                         send_frame(&mut ws, &mut seq, *known_epoch, &node_id, Message::CockpitRequest).await?;
                     }
                     Message::LabSnapshot(snapshot) => {
-                        let _ = events.send(WireEvent::Lab(snapshot));
+                        let _ = events.send(WireEvent::Lab(snapshot)).await;
                     }
                     Message::LabOutcome(outcome) => {
-                        let _ = events.send(WireEvent::LabOutcome { applied: outcome.applied, reason: outcome.reason });
+                        let _ = events.send(WireEvent::LabOutcome { applied: outcome.applied, reason: outcome.reason }).await;
                     }
                     Message::RosterAck(ack) => {
-                        let _ = events.send(WireEvent::Roster(ack.outcome));
+                        let _ = events.send(WireEvent::Roster(ack.outcome)).await;
                     }
                     _ => {}
                 }
@@ -492,7 +498,7 @@ mod tests {
         let hub_key = NodeKey::generate();
         let url = hub_address(&hub_key, port);
         let key = NodeKey::generate();
-        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<WireEvent>();
+        let (events_tx, mut events_rx) = mpsc::channel::<WireEvent>(64);
         let (_commands_tx, commands_rx) = mpsc::unbounded_channel::<WireCommand>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (viewer_tx, viewer_rx) = oneshot::channel::<bool>();
@@ -529,7 +535,7 @@ mod tests {
         Ok(())
     }
 
-    async fn next_event(events: &mut mpsc::UnboundedReceiver<WireEvent>) -> Result<WireEvent> {
+    async fn next_event(events: &mut mpsc::Receiver<WireEvent>) -> Result<WireEvent> {
         let event = timeout(Duration::from_secs(10), events.recv()).await.context("event timeout")?;
         event.context("event channel closed")
     }
@@ -541,7 +547,7 @@ mod tests {
         let hub_key = NodeKey::generate();
         let url = hub_address(&hub_key, port);
         let key = NodeKey::generate();
-        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<WireEvent>();
+        let (events_tx, mut events_rx) = mpsc::channel::<WireEvent>(64);
         let (commands_tx, commands_rx) = mpsc::unbounded_channel::<WireCommand>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (viewer_tx, viewer_rx) = oneshot::channel::<bool>();
@@ -625,7 +631,7 @@ mod tests {
         let hub_key = NodeKey::generate();
         let url = hub_address(&hub_key, port);
         let key = NodeKey::generate();
-        let (events_tx, mut events_rx) = mpsc::unbounded_channel::<WireEvent>();
+        let (events_tx, mut events_rx) = mpsc::channel::<WireEvent>(64);
         let (commands_tx, commands_rx) = mpsc::unbounded_channel::<WireCommand>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (viewer_tx, viewer_rx) = oneshot::channel::<bool>();

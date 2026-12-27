@@ -16,6 +16,8 @@ use cockpit::wire;
 use cockpit::wire::WireCommand;
 use cockpit::wire::WireEvent;
 
+const EVENT_QUEUE_CAPACITY: usize = 1024;
+
 #[derive(Default)]
 struct Connection {
     task: Mutex<Option<JoinHandle<()>>>,
@@ -71,7 +73,7 @@ async fn connect_hub(app: tauri::AppHandle, state: tauri::State<'_, Connection>,
     stop_connection(&state).await;
     let path = key::key_path().map_err(|error| error.to_string())?;
     let node_key: NodeKey = key::load_or_generate(&path).map_err(|error| error.to_string())?;
-    let (events_tx, events_rx) = mpsc::unbounded_channel::<WireEvent>();
+    let (events_tx, events_rx) = mpsc::channel::<WireEvent>(EVENT_QUEUE_CAPACITY);
     let (commands_tx, commands_rx) = mpsc::unbounded_channel::<WireCommand>();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let task = tokio::spawn(wire::run(url.clone(), node_key, events_tx, commands_rx, shutdown_rx));
@@ -109,7 +111,7 @@ async fn stop_connection(state: &Connection) {
     }
 }
 
-async fn forward_events(app: tauri::AppHandle, url: String, mut events: mpsc::UnboundedReceiver<WireEvent>) {
+async fn forward_events(app: tauri::AppHandle, url: String, mut events: mpsc::Receiver<WireEvent>) {
     let runs = app.state::<Runs>();
     while let Some(event) = events.recv().await {
         let name = event_name(&event);

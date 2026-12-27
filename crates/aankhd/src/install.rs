@@ -31,6 +31,19 @@ const PLIST_LABEL: &str = "com.aankh.aankhd";
 
 const ENV_FILE_TEMPLATE: &str = "# aankh secrets: one KEY=VALUE per line; read by aankhd at startup (mode 0600).\n";
 
+const ID_BINARIES: &[&str] = &["/usr/bin/id", "/bin/id"];
+const CHOWN_BINARIES: &[&str] = &["/usr/sbin/chown", "/usr/bin/chown", "/bin/chown"];
+
+#[cfg(target_os = "linux")]
+const USERADD_BINARIES: &[&str] = &["/usr/sbin/useradd", "/sbin/useradd", "/usr/bin/useradd"];
+#[cfg(target_os = "linux")]
+const SYSTEMCTL_BINARIES: &[&str] = &["/usr/bin/systemctl", "/bin/systemctl"];
+
+#[cfg(target_os = "macos")]
+const SYSADMINCTL_BINARIES: &[&str] = &["/usr/sbin/sysadminctl"];
+#[cfg(target_os = "macos")]
+const LAUNCHCTL_BINARIES: &[&str] = &["/bin/launchctl", "/usr/bin/launchctl"];
+
 #[derive(Debug, Args)]
 pub struct Options {
     #[arg(long)]
@@ -83,7 +96,7 @@ pub fn cmd(args: &Options) -> Result<()> {
 }
 
 fn user_exists() -> Result<bool> {
-    Command::new("id")
+    Command::new(command_path(ID_BINARIES)?)
         .arg("-u")
         .arg(SERVICE_USER)
         .output()
@@ -97,7 +110,7 @@ fn ensure_system_user() -> Result<()> {
         return Ok(());
     }
     run_command(
-        "useradd",
+        command_path(USERADD_BINARIES)?,
         &[
             "--system",
             "--comment",
@@ -119,7 +132,7 @@ fn ensure_system_user() -> Result<()> {
     }
     let password = random_hex(16)?;
     run_command(
-        "sysadminctl",
+        command_path(SYSADMINCTL_BINARIES)?,
         &[
             "-adduser",
             SERVICE_USER,
@@ -225,7 +238,7 @@ fn set_mode(path: &Path, mode: u32) -> Result<()> {
 }
 
 fn chown(path: &Path, owner: &str) -> Result<()> {
-    let status = Command::new("chown")
+    let status = Command::new(command_path(CHOWN_BINARIES)?)
         .arg(owner)
         .arg(path)
         .status()
@@ -243,6 +256,15 @@ fn run_command(program: &str, args: &[&str]) -> Result<()> {
         bail!("{program} {joined} exited with {status}");
     }
     Ok(())
+}
+
+fn command_path(candidates: &'static [&'static str]) -> Result<&'static str> {
+    for candidate in candidates {
+        if Path::new(candidate).exists() {
+            return Ok(*candidate);
+        }
+    }
+    bail!("none of the candidate binaries exist: {}", candidates.join(", "))
 }
 
 fn render_config(storage: &str) -> String {
@@ -317,16 +339,18 @@ fn xml_escape(text: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn activate() -> Result<()> {
-    run_command("systemctl", &["daemon-reload"])?;
-    run_command("systemctl", &["enable", "--now", "aankhd.service"])?;
+    let systemctl = command_path(SYSTEMCTL_BINARIES)?;
+    run_command(systemctl, &["daemon-reload"])?;
+    run_command(systemctl, &["enable", "--now", "aankhd.service"])?;
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn activate() -> Result<()> {
+    let launchctl = command_path(LAUNCHCTL_BINARIES)?;
     let bootout_target = format!("system/{PLIST_LABEL}");
-    let _ = Command::new("launchctl").args(["bootout", &bootout_target]).status();
-    run_command("launchctl", &["bootstrap", "system", UNIT_FILE])?;
+    let _ = Command::new(launchctl).args(["bootout", &bootout_target]).status();
+    run_command(launchctl, &["bootstrap", "system", UNIT_FILE])?;
     Ok(())
 }
 

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -9,6 +10,7 @@ use aankh_protocol::telemetry::ModelInfo;
 use aankh_protocol::telemetry::ModelState;
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 
 use crate::shared;
 use crate::shared::EngineHealth;
@@ -45,15 +47,40 @@ pub(crate) fn generated_config(models: &[ModelSpec], port: u16) -> serde_json::V
 }
 
 pub(crate) fn write_spawn_config(spec: &EngineSpec, engine_port: u16) -> Result<Option<PathBuf>> {
-    let config_path = std::env::temp_dir().join(format!("aankh-{}-{}.json", spec.engine, std::process::id()));
     let config = generated_config(&spec.models, engine_port);
-    write_private_json(&config_path, &config).with_context(|| format!("write generated config {}", config_path.display()))?;
-    Ok(Some(config_path))
+    let safe_engine = safe_engine_name(&spec.engine);
+    for attempt in 0..16_u8 {
+        let stamp = crate::contract::now_ms();
+        let suffix = if attempt == 0 { String::new() } else { format!("-{attempt}") };
+        let config_path = std::env::temp_dir().join(format!("aankh-{safe_engine}-{}-{stamp}{suffix}.json", std::process::id()));
+        match write_private_json(&config_path, &config) {
+            Ok(()) => return Ok(Some(config_path)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(error).with_context(|| format!("write generated config {}", config_path.display()));
+            }
+        }
+    }
+    bail!("could not allocate a unique generated config path for {}", spec.engine)
+}
+
+fn safe_engine_name(engine: &str) -> String {
+    let cleaned: String = engine
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() { "engine".to_owned() } else { cleaned }
 }
 
 fn write_private_json(path: &Path, value: &serde_json::Value) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::File::create(path)?;
+    let mut file = std::fs::OpenOptions::new().create_new(true).write(true).open(path)?;
     file.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
     file.write_all(b"\n")?;
     #[cfg(unix)]
@@ -254,6 +281,13 @@ mod tests {
         );
         assert!(sparse["models"][0].get("alias").is_none());
         assert!(sparse["models"][0].get("max-context").is_none());
+    }
+
+    #[test]
+    fn safe_engine_name_replaces_path_separators() {
+        assert_eq!(safe_engine_name("basalt"), "basalt");
+        assert_eq!(safe_engine_name("../../etc/passwd"), ".._.._etc_passwd");
+        assert_eq!(safe_engine_name(""), "engine");
     }
 
     #[test]

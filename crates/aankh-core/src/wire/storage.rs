@@ -81,6 +81,7 @@ pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const WEIGHT_CHUNK_BYTES: u64 = 8 * 1024 * 1024;
 
 const WEIGHT_FRAME_LIMIT: usize = 32 * 1024 * 1024;
+const MAX_WEIGHT_UPLOAD_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 
 const STORAGE_ID: &str = "storage";
 
@@ -327,9 +328,18 @@ impl StorageStore {
 
     fn weight_put_chunk(&self, model: &str, seq: u32, chunks: u32, size_bytes: u64, data: &[u8]) -> Result<WeightUpload> {
         ensure!(!model.trim().is_empty(), "weight model name is empty");
-        if chunks == 0 || seq >= chunks {
+        if chunks == 0 || seq >= chunks || size_bytes == 0 || size_bytes > MAX_WEIGHT_UPLOAD_BYTES {
             self.discard_upload(model)?;
             return Ok(WeightUpload::Invalid);
+        }
+        if seq == 0 && !self.has_weight(model)? {
+            let reserve = self.eviction_floor().max(1024 * 1024 * 1024);
+            let free = self.disk_free()?;
+            if size_bytes > free.saturating_sub(reserve) {
+                warn!(model, free, reserve, size_bytes, "weight upload refused: free-space floor would be breached");
+                self.discard_upload(model)?;
+                return Ok(WeightUpload::Invalid);
+            }
         }
         let key = safe_key(model);
         let path = self.weights_dir.join(&key);
