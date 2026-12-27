@@ -12,8 +12,6 @@ use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::accept_async;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use aankh_core::hub_state::HubState;
@@ -33,6 +31,7 @@ use aankh_core::wire;
 use aankh_core::wire::admin;
 use aankh_core::wire::hub;
 use aankh_core::wire::node;
+use aankh_core::wire::tls;
 use aankh_protocol::telemetry::OsSnapshot;
 use aankh_protocol::telemetry::SamplePayload;
 
@@ -46,6 +45,7 @@ use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::RefusalCode;
 use aankh_protocol::Revoke;
+use aankh_protocol::Role;
 use aankh_protocol::RosterAck;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::RosterOutcome;
@@ -90,6 +90,14 @@ fn entry(key: &NodeKey, name: &str) -> RosterEntry {
         public_key: key.public_hex(),
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
+        role: Role::Node,
+    }
+}
+
+fn operator_entry(key: &NodeKey, name: &str) -> RosterEntry {
+    RosterEntry {
+        role: Role::Operator,
+        ..entry(key, name)
     }
 }
 
@@ -155,6 +163,7 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
     let identity = hub::HubIdentity {
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
+        key: hub_key.clone(),
     };
     let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
@@ -164,7 +173,7 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
         let _shutdown_tx = shutdown_tx;
         let _ = hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx, shutdown_rx).await;
     });
-    Ok(format!("ws://127.0.0.1:{port}"))
+    Ok(tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex()))
 }
 
 fn spawn_node(hub_address: &str, key: NodeKey, name: &str, outbox: Arc<Outbox>, outgoing: mpsc::Receiver<TelemetryBatch>) -> Arc<node::NodeState> {
@@ -184,7 +193,7 @@ fn spawn_node(hub_address: &str, key: NodeKey, name: &str, outbox: Arc<Outbox>, 
 }
 
 async fn raw_hello_refusal(hub_address: &str, hello: Hello) -> Option<RefusalCode> {
-    let (mut ws, _response) = connect_async::<&str>(hub_address).await.ok()?;
+    let mut ws = tls::connect(hub_address, None).await.ok()?;
     let node_id = hello.node_id.clone();
     let mut seq = SeqState::default();
     let envelope = Envelope {
@@ -386,15 +395,16 @@ async fn version_mismatch_is_refused() -> Result<()> {
 async fn stale_epoch_hub_frames_are_rejected() -> Result<()> {
     let port = free_port()?;
     let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind fake hub")?;
-    let hub_address = format!("ws://127.0.0.1:{port}");
     let hub_key = NodeKey::generate();
+    let hub_address = tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex());
+    let acceptor = tls::acceptor(&hub_key)?;
     let (obs_tx, mut obs_rx) = mpsc::channel(4);
     tokio::spawn(async move {
         let Ok((stream, _peer)) = listener.accept().await else {
             return;
         };
         tokio::spawn(async move {
-            let Ok(mut ws) = accept_async(stream).await else {
+            let Ok(mut ws) = tls::accept(&acceptor, stream, None).await else {
                 return;
             };
             if recv_raw(&mut ws).await.is_none() {
@@ -419,6 +429,7 @@ async fn stale_epoch_hub_frames_are_rejected() -> Result<()> {
                 public_key: "00".repeat(32),
                 name: Some("rogue".to_owned()),
                 tags: vec![],
+                role: Role::Node,
             };
             send_raw(
                 &mut ws,
@@ -547,7 +558,7 @@ async fn telemetry_backfills_after_reconnect_without_losing_history() -> Result<
     roster.admit(&entry(&rig_key, "rig-b")).context("admit rig-b")?;
 
     let port = free_port()?;
-    let hub_address = format!("ws://127.0.0.1:{port}");
+    let hub_address = tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex());
     let outbox = test_outbox()?;
     let (tx, rx) = mpsc::channel(8);
     let state = spawn_node(&hub_address, rig_key, "rig-b", Arc::clone(&outbox), rx);
@@ -567,6 +578,7 @@ async fn telemetry_backfills_after_reconnect_without_losing_history() -> Result<
     let identity = hub::HubIdentity {
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
+        key: hub_key.clone(),
     };
     let hub_roster = Arc::clone(&roster);
     let hub_store = Arc::clone(&hub_state);
@@ -612,14 +624,15 @@ async fn telemetry_backfills_after_reconnect_without_losing_history() -> Result<
 async fn admin_rejects_stale_epoch_authority() -> Result<()> {
     let port = free_port()?;
     let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind fake hub")?;
-    let hub_address = format!("ws://127.0.0.1:{port}");
     let hub_key = NodeKey::generate();
+    let hub_address = tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex());
+    let acceptor = tls::acceptor(&hub_key)?;
     tokio::spawn(async move {
         let Ok((stream, _peer)) = listener.accept().await else {
             return;
         };
         tokio::spawn(async move {
-            let Ok(mut ws) = accept_async(stream).await else {
+            let Ok(mut ws) = tls::accept(&acceptor, stream, None).await else {
                 return;
             };
             if recv_raw(&mut ws).await.is_none() {
@@ -658,6 +671,7 @@ async fn admin_rejects_stale_epoch_authority() -> Result<()> {
         public_key: "00".repeat(32),
         name: None,
         tags: vec![],
+        role: Role::Node,
     });
     let outcome = admin::run_admin(&hub_address, &admin_key, command, "someone", Duration::from_secs(5)).await;
     let message = match outcome {
@@ -712,15 +726,17 @@ async fn admitted_viewer_gets_cockpit_snapshot_status_and_telemetry() -> Result<
     let rig_id = rig_key.node_id();
     let cockpit_key = NodeKey::generate();
     let cockpit_id = cockpit_key.node_id();
-    for (key, name) in [(&hub_key, "hub-rig"), (&rig_key, "rig-b"), (&cockpit_key, "cockpit")] {
+    for (key, name) in [(&hub_key, "hub-rig"), (&rig_key, "rig-b")] {
         roster.admit(&entry(key, name)).with_context(|| format!("admit {name}"))?;
     }
+    roster.admit(&operator_entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
 
     let port = free_port()?;
     let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind hub listener")?;
     let identity = hub::HubIdentity {
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
+        key: hub_key.clone(),
     };
     let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
@@ -731,9 +747,9 @@ async fn admitted_viewer_gets_cockpit_snapshot_status_and_telemetry() -> Result<
         let _shutdown_tx = shutdown_tx;
         let _ = hub::serve_with_listener(listener, roster, identity, hub_state_wire, dispatch_rx, event_tx, shutdown_rx).await;
     });
-    let hub_address = format!("ws://127.0.0.1:{port}");
+    let hub_address = tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex());
 
-    let (mut ws, _response) = connect_async::<&str>(&hub_address).await.context("viewer connect")?;
+    let mut ws = tls::connect(&hub_address, None).await.context("viewer connect")?;
     let mut seq = SeqState::default();
     let mut hello = Hello {
         protocol_version: PROTOCOL_VERSION,
@@ -847,14 +863,14 @@ async fn viewer_workflow_submit_is_stored_and_validated() -> Result<()> {
     let hub_key = NodeKey::generate();
     let cockpit_key = NodeKey::generate();
     let cockpit_id = cockpit_key.node_id();
-    for (key, name) in [(&hub_key, "hub-rig"), (&cockpit_key, "cockpit")] {
-        roster.admit(&entry(key, name)).with_context(|| format!("admit {name}"))?;
-    }
+    roster.admit(&entry(&hub_key, "hub-rig")).context("admit hub")?;
+    roster.admit(&operator_entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
     let port = free_port()?;
     let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind hub listener")?;
     let identity = hub::HubIdentity {
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
+        key: hub_key.clone(),
     };
     let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
@@ -865,8 +881,8 @@ async fn viewer_workflow_submit_is_stored_and_validated() -> Result<()> {
         let _shutdown_tx = shutdown_tx;
         let _ = hub::serve_with_listener(listener, roster, identity, hub_state_wire, dispatch_rx, event_tx, shutdown_rx).await;
     });
-    let hub_address = format!("ws://127.0.0.1:{port}");
-    let (mut ws, _response) = connect_async::<&str>(&hub_address).await.context("viewer connect")?;
+    let hub_address = tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex());
+    let mut ws = tls::connect(&hub_address, None).await.context("viewer connect")?;
     let mut seq = SeqState::default();
     let mut hello = Hello {
         protocol_version: PROTOCOL_VERSION,
@@ -940,12 +956,8 @@ async fn viewer_workflow_submit_is_stored_and_validated() -> Result<()> {
     Ok(())
 }
 
-async fn connect_peer(
-    hub_address: &str,
-    key: &NodeKey,
-    viewer: bool,
-) -> Result<(WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, SeqState)> {
-    let (mut ws, _response) = connect_async::<&str>(hub_address).await.context("peer connect")?;
+async fn connect_peer(hub_address: &str, key: &NodeKey, viewer: bool) -> Result<(tls::ClientStream, SeqState)> {
+    let mut ws = tls::connect(hub_address, None).await.context("peer connect")?;
     let mut seq = SeqState::default();
     let node_id = key.node_id();
     let mut hello = Hello {
@@ -982,7 +994,7 @@ async fn viewer_edits_lab_config_over_the_wire() -> Result<()> {
     let hub_key = NodeKey::generate();
     let cockpit_key = NodeKey::generate();
     roster.admit(&entry(&hub_key, "hub-rig"))?;
-    roster.admit(&entry(&cockpit_key, "cockpit"))?;
+    roster.admit(&operator_entry(&cockpit_key, "cockpit"))?;
     let hub_address = start_hub(roster, &hub_key, hub_state.clone()).await?;
     let (mut ws, mut seq) = connect_peer(&hub_address, &cockpit_key, true).await?;
     let cockpit_id = cockpit_key.node_id();
@@ -1070,7 +1082,7 @@ async fn viewer_introduction_and_revocation_get_roster_acks() -> Result<()> {
     let rig_key = NodeKey::generate();
     let rig_id = rig_key.node_id();
     roster.admit(&entry(&hub_key, "hub-rig"))?;
-    roster.admit(&entry(&cockpit_key, "cockpit"))?;
+    roster.admit(&operator_entry(&cockpit_key, "cockpit"))?;
     let hub_address = start_hub(roster, &hub_key, hub_state).await?;
     let (mut ws, mut seq) = connect_peer(&hub_address, &cockpit_key, true).await?;
     let cockpit_id = cockpit_key.node_id();
@@ -1079,6 +1091,7 @@ async fn viewer_introduction_and_revocation_get_roster_acks() -> Result<()> {
         public_key: rig_key.public_hex(),
         name: Some("rig-b".to_owned()),
         tags: vec!["gpu".to_owned()],
+        role: Role::Node,
     };
     send_frame(&mut ws, &mut seq, &cockpit_id, Message::Admit(admit)).await?;
     let ack = loop {
@@ -1133,7 +1146,7 @@ async fn storage_pressure_surfaces_in_the_cockpit_snapshot() -> Result<()> {
     let cockpit_key = NodeKey::generate();
     roster.admit(&entry(&hub_key, "hub-rig"))?;
     roster.admit(&entry(&storage_key, "storage-rig"))?;
-    roster.admit(&entry(&cockpit_key, "cockpit"))?;
+    roster.admit(&operator_entry(&cockpit_key, "cockpit"))?;
     let hub_address = start_hub(roster, &hub_key, hub_state).await?;
 
     let (mut node_ws, mut node_seq) = connect_peer(&hub_address, &storage_key, false).await?;
@@ -1204,9 +1217,10 @@ async fn join_failure_surfaces_with_retry_and_degraded_continuation() -> Result<
     let rig2_id = rig2_key.node_id();
     let cockpit_key = NodeKey::generate();
     let cockpit_id = cockpit_key.node_id();
-    for (key, name) in [(&hub_key, "hub-rig"), (&rig1_key, "rig-1"), (&cockpit_key, "cockpit")] {
+    for (key, name) in [(&hub_key, "hub-rig"), (&rig1_key, "rig-1")] {
         roster.admit(&entry(key, name)).with_context(|| format!("admit {name}"))?;
     }
+    roster.admit(&operator_entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
     let hub_address = start_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
 
     let outbox1 = test_outbox()?;
@@ -1225,6 +1239,7 @@ async fn join_failure_surfaces_with_retry_and_degraded_continuation() -> Result<
             public_key: "zz".repeat(32),
             name: Some("broken".to_owned()),
             tags: vec![],
+            role: Role::Node,
         }),
     )
     .await?;
@@ -1274,6 +1289,7 @@ async fn join_failure_surfaces_with_retry_and_degraded_continuation() -> Result<
             public_key: rig2_key.public_hex(),
             name: Some("rig-2".to_owned()),
             tags: vec!["gpu".to_owned()],
+            role: Role::Node,
         }),
     )
     .await?;
@@ -1306,7 +1322,8 @@ async fn boot_degrades_until_storage_and_hub_appear() -> Result<()> {
     let hub_address = start_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
 
     let storage_port = free_port().context("free storage port")?;
-    let storage_address = format!("ws://127.0.0.1:{storage_port}");
+    let storage_key = NodeKey::generate();
+    let storage_address = tls::format_address(&format!("127.0.0.1:{storage_port}"), &storage_key.public_hex());
     let attempts: Arc<tokio::sync::Mutex<Vec<std::time::Instant>>> = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let (counting_stop_tx, mut counting_stop_rx) = tokio::sync::watch::channel(false);
     let counting = TcpListener::bind(("127.0.0.1", storage_port)).await.context("bind counting listener")?;
@@ -1394,7 +1411,7 @@ async fn boot_degrades_until_storage_and_hub_appear() -> Result<()> {
         .context("seed hub record")?;
     let storage_listener = TcpListener::bind(("127.0.0.1", storage_port)).await.context("bind storage")?;
     tokio::spawn(async move {
-        let _ = wire::storage::serve(storage_listener, store).await;
+        let _ = wire::storage::serve(storage_listener, store, &storage_key).await;
     });
 
     let joined = wait_until(|| state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
@@ -1439,13 +1456,14 @@ async fn operator_journey_from_admission_to_completed_run() -> Result<()> {
     let rig_key = NodeKey::generate();
     let rig_id = rig_key.node_id();
     roster.admit(&entry(&hub_key, "hub-rig")).context("admit hub")?;
-    roster.admit(&entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
+    roster.admit(&operator_entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
 
     let port = free_port().context("free hub port")?;
     let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind hub")?;
     let identity = hub::HubIdentity {
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
+        key: hub_key.clone(),
     };
     let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -1464,7 +1482,7 @@ async fn operator_journey_from_admission_to_completed_run() -> Result<()> {
         let _shutdown_tx = shutdown_tx;
         let _ = hub::serve_with_listener(listener, hub_roster, identity, hub_state_wire, dispatch_rx, event_tx, shutdown_rx).await;
     });
-    let hub_address = format!("ws://127.0.0.1:{port}");
+    let hub_address = tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex());
 
     let (mut ws, mut seq) = connect_peer(&hub_address, &cockpit_key, true).await?;
     send_frame(
@@ -1475,6 +1493,7 @@ async fn operator_journey_from_admission_to_completed_run() -> Result<()> {
             public_key: rig_key.public_hex(),
             name: Some("rig-b".to_owned()),
             tags: vec!["gpu".to_owned()],
+            role: Role::Node,
         }),
     )
     .await?;
@@ -1643,5 +1662,180 @@ async fn operator_journey_from_admission_to_completed_run() -> Result<()> {
     ensure!(run.state == "completed", "final run state: {run:?}");
     let build = run.steps.iter().find(|step| step.step_id == "build").context("build step missing")?;
     ensure!(build.state == "completed" && build.attempts == 1, "build step ended {build:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn admitted_non_operator_viewer_is_refused() -> Result<()> {
+    let root = scratch_dir("viewer-role")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let node_key = NodeKey::generate();
+    roster.admit(&entry(&hub_key, "hub-rig"))?;
+    roster.admit(&entry(&node_key, "rig-1"))?;
+    let hub_address = start_hub(roster, &hub_key, hub_state).await?;
+
+    let refused = connect_peer(&hub_address, &node_key, true).await;
+    ensure!(refused.is_err(), "a node-role key must not open a viewer session");
+    let mut hello = Hello {
+        protocol_version: PROTOCOL_VERSION,
+        node_id: node_key.node_id(),
+        public_key: node_key.public_hex(),
+        name: None,
+        tags: vec![],
+        viewer: true,
+        signature: String::new(),
+    };
+    hello.signature = aankh_protocol::hex::encode(&node_key.sign(&hello_sign_bytes(&hello)).to_bytes());
+    let mut ws = tls::connect(&hub_address, None).await?;
+    let mut seq = SeqState::default();
+    let node_id = node_key.node_id();
+    send_frame(&mut ws, &mut seq, &node_id, Message::Hello(hello)).await?;
+    let Message::Challenge(challenge) = recv_frame(&mut ws).await? else {
+        anyhow::bail!("expected a challenge");
+    };
+    let signature = aankh_protocol::hex::encode(&node_key.sign(&challenge_sign_bytes(&node_id, &challenge.nonce)).to_bytes());
+    send_frame(&mut ws, &mut seq, &node_id, Message::Auth(Auth { signature })).await?;
+    let reply = recv_frame(&mut ws).await?;
+    ensure!(
+        matches!(&reply, Message::Refused(refused) if refused.code == RefusalCode::NotAuthorized),
+        "viewer refusal: {reply:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn operator_frames_from_a_node_and_node_frames_from_a_viewer_are_refused() -> Result<()> {
+    let root = scratch_dir("frame-role")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let node_key = NodeKey::generate();
+    let operator_key = NodeKey::generate();
+    roster.admit(&entry(&hub_key, "hub-rig"))?;
+    roster.admit(&entry(&node_key, "rig-1"))?;
+    roster.admit(&operator_entry(&operator_key, "cockpit"))?;
+    let hub_address = start_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
+    let before = roster.entries()?;
+
+    let forbidden = [
+        Message::Admit(Admit {
+            public_key: NodeKey::generate().public_hex(),
+            name: None,
+            tags: vec![],
+            role: Role::Operator,
+        }),
+        Message::Revoke(Revoke { node_id: hub_key.node_id() }),
+        Message::CockpitRequest,
+        Message::RunsRequest,
+        Message::LabRequest,
+        Message::LabUpdate(LabUpdate {
+            tiers: vec!["large".to_owned()],
+            mappings: vec![],
+            migrations: vec![],
+        }),
+        Message::WorkflowSubmit(WorkflowSubmit {
+            name: "evil".to_owned(),
+            definition: "{\"step\":[{\"id\":\"a\",\"kind\":\"inference\",\"prompt\":\"p\"}]}".to_owned(),
+        }),
+        Message::HitlResolve(aankh_protocol::cockpit::HitlResolve {
+            decision_id: "d".to_owned(),
+            choice: "approve".to_owned(),
+            note: None,
+            model: None,
+            role: None,
+            definition: None,
+        }),
+        Message::HubHandoffRequest,
+    ];
+    for frame in forbidden {
+        let (mut ws, mut seq) = connect_peer(&hub_address, &node_key, false).await?;
+        let label = format!("{frame:?}");
+        send_frame(&mut ws, &mut seq, &node_key.node_id(), frame).await?;
+        let reply = recv_frame(&mut ws).await?;
+        ensure!(
+            matches!(&reply, Message::Refused(refused) if refused.code == RefusalCode::NotAuthorized),
+            "{label} from a node answered {reply:?}"
+        );
+    }
+    ensure!(roster.entries()? == before, "refused frames must not change the roster");
+    ensure!(hub_state.load_workflow_def("evil")?.is_none(), "refused workflow must not be stored");
+    ensure!(hub_state.tiers()?.is_empty(), "refused lab update must not apply");
+
+    let (mut ws, mut seq) = connect_peer(&hub_address, &operator_key, true).await?;
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &operator_key.node_id(),
+        Message::TelemetryBatch(TelemetryBatch {
+            samples: vec![TelemetrySample {
+                seq: 1,
+                payload: sample_payload(1_000, 10.0),
+            }],
+        }),
+    )
+    .await?;
+    let reply = recv_frame(&mut ws).await?;
+    ensure!(
+        matches!(&reply, Message::Refused(refused) if refused.code == RefusalCode::NotAuthorized),
+        "viewer telemetry answered {reply:?}"
+    );
+    ensure!(hub_state.sample_count()? == 0, "viewer telemetry must not be recorded");
+    Ok(())
+}
+
+#[tokio::test]
+async fn client_rejects_a_server_with_a_different_key_and_plain_ws() -> Result<()> {
+    let root = scratch_dir("pinning")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let hub_address = start_hub(roster, &hub_key, hub_state).await?;
+    let authority = tls::parse_address(&hub_address)?.authority.to_owned();
+
+    ensure!(tls::connect(&hub_address, None).await.is_ok(), "the pinned key must connect");
+    let impostor = tls::format_address(&authority, &NodeKey::generate().public_hex());
+    ensure!(tls::connect(&impostor, None).await.is_err(), "a different server key must be rejected");
+    ensure!(tls::connect(&format!("ws://{authority}"), None).await.is_err(), "plain ws must be rejected");
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_between_challenge_and_auth_denies_the_session() -> Result<()> {
+    let root = scratch_dir("revoke-mid-handshake")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let node_key = NodeKey::generate();
+    let node_id = node_key.node_id();
+    roster.admit(&entry(&hub_key, "hub-rig"))?;
+    roster.admit(&entry(&node_key, "rig-1"))?;
+    let hub_address = start_hub(Arc::clone(&roster), &hub_key, hub_state).await?;
+
+    let mut hello = Hello {
+        protocol_version: PROTOCOL_VERSION,
+        node_id: node_id.clone(),
+        public_key: node_key.public_hex(),
+        name: None,
+        tags: vec![],
+        viewer: false,
+        signature: String::new(),
+    };
+    hello.signature = aankh_protocol::hex::encode(&node_key.sign(&hello_sign_bytes(&hello)).to_bytes());
+    let mut ws = tls::connect(&hub_address, None).await?;
+    let mut seq = SeqState::default();
+    send_frame(&mut ws, &mut seq, &node_id, Message::Hello(hello)).await?;
+    let Message::Challenge(challenge) = recv_frame(&mut ws).await? else {
+        anyhow::bail!("expected a challenge");
+    };
+    roster.revoke(&node_id)?;
+    let signature = aankh_protocol::hex::encode(&node_key.sign(&challenge_sign_bytes(&node_id, &challenge.nonce)).to_bytes());
+    send_frame(&mut ws, &mut seq, &node_id, Message::Auth(Auth { signature })).await?;
+    let reply = recv_frame(&mut ws).await?;
+    ensure!(
+        matches!(&reply, Message::Refused(refused) if refused.code == RefusalCode::NotAdmitted),
+        "revoked peer answered {reply:?}"
+    );
     Ok(())
 }

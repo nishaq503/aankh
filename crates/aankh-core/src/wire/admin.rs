@@ -10,6 +10,7 @@ use crate::identity::NodeKey;
 use crate::wire::envelope_for;
 use crate::wire::next_frame;
 use crate::wire::send_envelope;
+use crate::wire::tls;
 
 use aankh_protocol::Auth;
 use aankh_protocol::Hello;
@@ -28,7 +29,10 @@ pub enum AdminOutcome {
 }
 
 pub async fn run_admin(hub_address: &str, key: &NodeKey, command: Message, expect_node_id: &str, timeout: Duration) -> Result<AdminOutcome> {
-    let (mut ws, _response) = tokio_tungstenite::connect_async::<&str>(hub_address).await.context("dial hub")?;
+    let mut ws = tokio::time::timeout(timeout, tls::connect(hub_address, None))
+        .await
+        .context("timed out dialing the hub")?
+        .context("dial hub")?;
     let node_id = key.node_id();
     let mut seq = SeqState::default();
     let mut hello = Hello {

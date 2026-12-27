@@ -35,6 +35,7 @@ const DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 
 struct Harness {
+    root: PathBuf,
     hub_state: Arc<HubState>,
     dispatch_tx: mpsc::UnboundedSender<(String, Message)>,
     dispatch_rx: mpsc::UnboundedReceiver<(String, Message)>,
@@ -52,7 +53,11 @@ fn connect(event_tx: &mpsc::UnboundedSender<HubEvent>) -> Result<()> {
 }
 
 fn send(event_tx: &mpsc::UnboundedSender<HubEvent>, result: StepResult) -> Result<()> {
-    event_tx.send(HubEvent::StepResult(result)).context("send step result")
+    send_from(event_tx, NODE, result)
+}
+
+fn send_from(event_tx: &mpsc::UnboundedSender<HubEvent>, node_id: &str, result: StepResult) -> Result<()> {
+    event_tx.send(HubEvent::StepResult(node_id.to_owned(), result)).context("send step result")
 }
 
 fn fake_engine(name: &str, health: HealthRecord, models: Vec<ModelInfo>) -> EngineRecord {
@@ -95,6 +100,7 @@ impl Harness {
         seed_telemetry(&hub_state, NODE, 1, vec![fake_engine("fake-engine", HealthRecord::ready(), vec![])])?;
         let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
         Ok(Self {
+            root,
             hub_state,
             dispatch_tx,
             dispatch_rx,
@@ -185,6 +191,7 @@ fn ok(dispatch: &StepDispatch, output: &str) -> StepResult {
         run_id: dispatch.run_id.clone(),
         step_id: dispatch.step_id.clone(),
         attempt: dispatch.attempt,
+        dispatch_id: dispatch.dispatch_id.clone(),
         output: Some(output.to_owned()),
         port: None,
         error: None,
@@ -198,6 +205,7 @@ fn port(dispatch: &StepDispatch, port: &str, output: &str) -> StepResult {
         run_id: dispatch.run_id.clone(),
         step_id: dispatch.step_id.clone(),
         attempt: dispatch.attempt,
+        dispatch_id: dispatch.dispatch_id.clone(),
         output: Some(output.to_owned()),
         port: Some(port.to_owned()),
         error: None,
@@ -211,6 +219,7 @@ fn crash(dispatch: &StepDispatch, error: &str) -> StepResult {
         run_id: dispatch.run_id.clone(),
         step_id: dispatch.step_id.clone(),
         attempt: dispatch.attempt,
+        dispatch_id: dispatch.dispatch_id.clone(),
         output: None,
         port: None,
         error: Some(error.to_owned()),
@@ -530,6 +539,125 @@ async fn node_step_cap_bounds_concurrent_dispatches() -> Result<()> {
     Ok(())
 }
 
+fn revise_loop(steps: &[&str]) -> Workflow {
+    let mut edges: Vec<EdgeDef> = steps.windows(2).map(|pair| dep(pair[0], pair[1])).collect();
+    edges.push(EdgeDef {
+        from: steps.last().copied().unwrap_or_default().to_owned(),
+        to: steps.first().copied().unwrap_or_default().to_owned(),
+        port: Some("revise".to_owned()),
+        hardness: None,
+        minimum: None,
+        budget: Some(2),
+    });
+    Workflow {
+        steps: steps.iter().map(|id| step_def(id, id)).collect(),
+        edges,
+    }
+}
+
+async fn expect_step(harness: &mut Harness, step_id: &str) -> Result<StepDispatch> {
+    let dispatch = harness.next_dispatch().await?;
+    ensure!(dispatch.step_id == step_id, "dispatched {}, want {step_id}", dispatch.step_id);
+    Ok(dispatch)
+}
+
+#[tokio::test]
+async fn result_from_an_unassigned_node_is_ignored() -> Result<()> {
+    let mut harness = Harness::new("wrong-node")?;
+    let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
+    let workflow = Workflow {
+        steps: vec![step_def("lone", "lone")],
+        edges: vec![],
+    };
+    let run_id = engine.submit(&workflow).context("submit")?;
+    connect(&event_tx)?;
+    let dispatch = expect_step(&mut harness, "lone").await?;
+    send_from(&event_tx, "intruder", ok(&dispatch, "forged"))?;
+    send(&event_tx, ok(&dispatch, "genuine"))?;
+    harness.wait_run_state(&run_id, RunState::Completed).await?;
+    let lone = harness.step(&run_id, "lone")?.context("lone step missing")?;
+    ensure!(lone.output.as_deref() == Some("genuine"), "forged result landed: {lone:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_dispatch_is_ignored_after_a_requeue_resets_attempts() -> Result<()> {
+    let mut harness = Harness::new("stale-dispatch")?;
+    let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
+    let run_id = engine.submit(&revise_loop(&["draft", "review"])).context("submit")?;
+    connect(&event_tx)?;
+    let first = expect_step(&mut harness, "draft").await?;
+    send(&event_tx, ok(&first, "draft v1"))?;
+    let review = expect_step(&mut harness, "review").await?;
+    send(&event_tx, port(&review, "revise", "needs work"))?;
+    let redraft = expect_step(&mut harness, "draft").await?;
+    ensure!(redraft.attempt == first.attempt, "attempts did not reset: {}", redraft.attempt);
+    ensure!(redraft.dispatch_id != first.dispatch_id, "dispatch id repeated");
+    send(&event_tx, ok(&first, "stale"))?;
+    send(&event_tx, ok(&redraft, "draft v2"))?;
+    expect_step(&mut harness, "review").await?;
+    let draft = harness.step(&run_id, "draft")?.context("draft step missing")?;
+    ensure!(draft.output.as_deref() == Some("draft v2"), "stale result landed: {draft:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn loopback_over_three_steps_reruns_the_whole_path() -> Result<()> {
+    let mut harness = Harness::new("loop-path")?;
+    let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
+    let run_id = engine.submit(&revise_loop(&["draft", "polish", "review"])).context("submit")?;
+    connect(&event_tx)?;
+    for round in ["v1", "v2"] {
+        let draft = expect_step(&mut harness, "draft").await?;
+        send(&event_tx, ok(&draft, round))?;
+        let polish = expect_step(&mut harness, "polish").await?;
+        send(&event_tx, ok(&polish, round))?;
+        let review = expect_step(&mut harness, "review").await?;
+        let verdict = if round == "v1" {
+            port(&review, "revise", "needs work")
+        } else {
+            ok(&review, "approved")
+        };
+        send(&event_tx, verdict)?;
+    }
+    harness.wait_run_state(&run_id, RunState::Completed).await?;
+    let steps = harness.steps(&run_id)?;
+    ensure!(
+        steps.iter().all(|step| step.state == StepState::Completed && step.iterations == 1),
+        "path did not fully re-run: {steps:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn pending_rerun_survives_reopening_hub_state() -> Result<()> {
+    let mut harness = Harness::new("loop-restart")?;
+    let (engine, event_tx, engine_task) = harness.build_engine(2)?;
+    let run_id = engine.submit(&revise_loop(&["draft", "polish", "review"])).context("submit")?;
+    connect(&event_tx)?;
+    let draft = expect_step(&mut harness, "draft").await?;
+    send(&event_tx, ok(&draft, "v1"))?;
+    let polish = expect_step(&mut harness, "polish").await?;
+    send(&event_tx, ok(&polish, "v1"))?;
+    let review = expect_step(&mut harness, "review").await?;
+    send(&event_tx, port(&review, "revise", "needs work"))?;
+    let redraft = expect_step(&mut harness, "draft").await?;
+
+    engine_task.abort();
+    drop(engine);
+    drop(event_tx);
+    harness.hub_state = Arc::new(HubState::open(&db_path(&harness.root)).context("reopen hub state db")?);
+
+    let (_engine, event_tx, _engine_task) = harness.build_engine(2)?;
+    connect(&event_tx)?;
+    send(&event_tx, ok(&redraft, "v2"))?;
+    let repolish = expect_step(&mut harness, "polish").await?;
+    send(&event_tx, ok(&repolish, "v2"))?;
+    let rereview = expect_step(&mut harness, "review").await?;
+    send(&event_tx, ok(&rereview, "approved"))?;
+    harness.wait_run_state(&run_id, RunState::Completed).await
+}
+
 #[tokio::test]
 async fn restart_reconciles_and_redelivered_result_lands_once() -> Result<()> {
     let mut harness = Harness::new("reconcile")?;
@@ -636,7 +764,7 @@ async fn retry_migrates_to_another_eligible_node() -> Result<()> {
     )?;
     let second = dispatch_on(&mut harness, BACKUP).await?;
     ensure!(second.attempt == 2, "second attempt was {}", second.attempt);
-    send(&event_tx, ok(&second, "recovered on the backup"))?;
+    send_from(&event_tx, BACKUP, ok(&second, "recovered on the backup"))?;
     harness.wait_run_state(&run_id, RunState::Completed).await?;
     let record = harness.step(&run_id, "fragile")?.context("fragile step missing")?;
     ensure!(record.state == StepState::Completed, "fragile ended {:?}, want Completed", record.state);

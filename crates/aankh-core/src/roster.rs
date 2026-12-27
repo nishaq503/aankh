@@ -11,6 +11,7 @@ use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
 
+use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
 
 const SCHEMA: &str = "
@@ -20,7 +21,8 @@ CREATE TABLE IF NOT EXISTS roster (
     public_key TEXT NOT NULL,
     name TEXT,
     tags TEXT NOT NULL,
-    admitted_ms INTEGER NOT NULL
+    admitted_ms INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'node'
 );
 CREATE TABLE IF NOT EXISTS roster_meta (
     key TEXT PRIMARY KEY,
@@ -58,7 +60,7 @@ impl RosterStore {
     pub fn entries(&self) -> Result<Vec<RosterEntry>> {
         let conn = lock(&self.conn);
         let mut stmt = conn
-            .prepare("SELECT node_id, public_key, name, tags FROM roster ORDER BY node_id")
+            .prepare("SELECT node_id, public_key, name, tags, role FROM roster ORDER BY node_id")
             .context("prepare roster scan")?;
         let rows = stmt
             .query_map([], |row| {
@@ -69,6 +71,7 @@ impl RosterStore {
                     public_key: row.get(1)?,
                     name: row.get(2)?,
                     tags,
+                    role: Role::parse(&row.get::<_, String>(4)?),
                 })
             })
             .context("scan roster")?;
@@ -95,35 +98,68 @@ impl RosterStore {
         }
     }
 
+    pub fn role(&self, node_id: &str) -> Result<Option<Role>> {
+        let conn = lock(&self.conn);
+        conn.query_row("SELECT role FROM roster WHERE node_id = ?1", params![node_id], |row| row.get::<_, String>(0))
+            .optional()
+            .map(|role| role.map(|role| Role::parse(&role)))
+            .context("read roster role")
+    }
+
     pub fn admit(&self, entry: &RosterEntry) -> Result<bool> {
         let conn = lock(&self.conn);
         let tags_json = serde_json::to_string(&entry.tags).context("serialize roster tags")?;
         let existing = conn
-            .query_row("SELECT public_key, name, tags FROM roster WHERE node_id = ?1", params![entry.node_id], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, String>(2)?))
+            .query_row("SELECT public_key, name, tags, role FROM roster WHERE node_id = ?1", params![entry.node_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
             })
             .optional()
             .context("read existing roster entry")?;
-        if let Some((public_key, name, tags)) = existing
+        if let Some((public_key, name, tags, role)) = existing
             && public_key == entry.public_key
             && name == entry.name
             && tags == tags_json
+            && role == entry.role.as_str()
         {
             return Ok(false);
         }
         let admitted_ms = i64::try_from(now_ms()).context("now out of i64 range")?;
         conn.execute(
-            "INSERT INTO roster (node_id, public_key, name, tags, admitted_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO roster (node_id, public_key, name, tags, admitted_ms, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(node_id) DO UPDATE SET
                 public_key = excluded.public_key,
                 name = excluded.name,
                 tags = excluded.tags,
-                admitted_ms = excluded.admitted_ms",
-            params![entry.node_id, entry.public_key, entry.name, tags_json, admitted_ms],
+                admitted_ms = excluded.admitted_ms,
+                role = excluded.role",
+            params![entry.node_id, entry.public_key, entry.name, tags_json, admitted_ms, entry.role.as_str()],
         )
         .context("upsert roster entry")?;
         bump_version(&conn)?;
         Ok(true)
+    }
+
+    pub fn replace(&self, entries: &[RosterEntry]) -> Result<()> {
+        let mut conn = lock(&self.conn);
+        let transaction = conn.transaction().context("begin roster replacement")?;
+        transaction.execute("DELETE FROM roster", []).context("clear the roster")?;
+        let admitted_ms = i64::try_from(now_ms()).context("now out of i64 range")?;
+        for entry in entries {
+            let tags_json = serde_json::to_string(&entry.tags).context("serialize roster tags")?;
+            transaction
+                .execute(
+                    "INSERT INTO roster (node_id, public_key, name, tags, admitted_ms, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![entry.node_id, entry.public_key, entry.name, tags_json, admitted_ms, entry.role.as_str()],
+                )
+                .with_context(|| format!("insert roster entry {}", entry.node_id))?;
+        }
+        bump_version(&transaction)?;
+        transaction.commit().context("commit roster replacement")
     }
 
     pub fn revoke(&self, node_id: &str) -> Result<bool> {
@@ -167,6 +203,7 @@ mod tests {
             public_key: public_key.to_owned(),
             name: name.map(str::to_owned),
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            role: Role::Node,
         }
     }
 

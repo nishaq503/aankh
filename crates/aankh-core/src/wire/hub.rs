@@ -10,16 +10,18 @@ use anyhow::Result;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsAcceptor;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::accept_async;
 use tracing::debug;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
 
+use crate::identity::NodeKey;
 use crate::hub_state::DecisionResolution;
 use crate::hub_state::HubState;
 use crate::hub_state::RoleMappingEntry;
@@ -34,6 +36,7 @@ use crate::wire::envelope_for;
 use crate::wire::random_nonce_hex;
 use crate::wire::recv_envelope;
 use crate::wire::send_envelope;
+use crate::wire::tls;
 use crate::wire::verify_signature;
 use crate::workflow::canonicalize;
 use aankh_protocol::cockpit::CockpitNode;
@@ -74,6 +77,7 @@ use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::RefusalCode;
 use aankh_protocol::Refused;
+use aankh_protocol::Role;
 use aankh_protocol::RosterAck;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::RosterOutcome;
@@ -97,6 +101,7 @@ const ROSTER_POLL: Duration = Duration::from_secs(1);
 pub struct HubIdentity {
     pub node_id: String,
     pub epoch: u64,
+    pub key: NodeKey,
 }
 
 enum Outgoing {
@@ -106,7 +111,7 @@ enum Outgoing {
 
 #[derive(Debug, Clone)]
 pub enum HubEvent {
-    StepResult(StepResult),
+    StepResult(String, StepResult),
     NodeConnected(String),
     NodeDisconnected(String),
     WeightFetchResult(WeightFetchResult),
@@ -138,6 +143,7 @@ fn notify_viewers(handles: &Handles, node_id: &str, connected: bool) {
 }
 
 struct ConnContext {
+    acceptor: TlsAcceptor,
     identity: HubIdentity,
     roster: Arc<RosterStore>,
     hub_state: Arc<HubState>,
@@ -177,6 +183,7 @@ pub async fn serve_with_listener(
         },
     };
     let wire = HubWire {
+        acceptor: tls::acceptor(&identity.key)?,
         roster: Arc::clone(&roster),
         broadcast,
         identity,
@@ -191,6 +198,7 @@ pub async fn serve_with_listener(
 }
 
 struct HubWire {
+    acceptor: TlsAcceptor,
     roster: Arc<RosterStore>,
     broadcast: RosterBroadcast,
     identity: HubIdentity,
@@ -203,6 +211,7 @@ struct HubWire {
 
 async fn serve_loop(listener: TcpListener, wire: HubWire) {
     let HubWire {
+        acceptor,
         roster,
         broadcast,
         identity,
@@ -224,6 +233,7 @@ async fn serve_loop(listener: TcpListener, wire: HubWire) {
                         next_conn_id += 1;
                         let (tx, rx) = mpsc::unbounded_channel();
                         let ctx = ConnContext {
+                            acceptor: acceptor.clone(),
                             identity: identity.clone(),
                             roster: Arc::clone(&roster),
                             hub_state: Arc::clone(&hub_state),
@@ -240,7 +250,10 @@ async fn serve_loop(listener: TcpListener, wire: HubWire) {
             }
             dispatched = dispatch_rx.recv() => {
                 if let Some((node_id, message)) = dispatched {
-                    let target = lock(&handles).iter().find(|handle| handle.node_id == node_id).map(|handle| handle.tx.clone());
+                    let target = lock(&handles)
+                        .iter()
+                        .find(|handle| handle.node_id == node_id && !handle.viewer)
+                        .map(|handle| handle.tx.clone());
                     if let Some(tx) = target {
                         if tx.send(Outgoing::Frame(message)).is_err() {
                             warn!(node_id = %node_id, "dispatch target connection gone");
@@ -266,79 +279,110 @@ async fn serve_loop(listener: TcpListener, wire: HubWire) {
     }
 }
 
-async fn handle_connection<S>(
-    stream: S,
+async fn handle_connection(
+    stream: TcpStream,
     peer: SocketAddr,
     ctx: ConnContext,
     conn_id: usize,
     tx: mpsc::UnboundedSender<Outgoing>,
     rx: mpsc::UnboundedReceiver<Outgoing>,
-) where
-    S: AsyncRead + AsyncWrite + Unpin + 'static,
-{
+) {
     if let Err(err) = session(stream, peer, ctx, conn_id, tx, rx).await {
         warn!(%err, %peer, "hub wire connection ended");
     }
 }
 
-async fn session<S>(
-    stream: S,
-    peer: SocketAddr,
-    ctx: ConnContext,
-    conn_id: usize,
-    tx: mpsc::UnboundedSender<Outgoing>,
-    rx: mpsc::UnboundedReceiver<Outgoing>,
-) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + 'static,
-{
-    let mut ws = accept_async(stream).await.context("websocket accept")?;
+struct Authenticated {
+    ws: tls::ServerStream,
+    seq: SeqState,
+    hello: Hello,
+}
+
+async fn handshake(stream: TcpStream, ctx: &ConnContext) -> Result<Option<Authenticated>> {
+    let mut ws = tls::accept(&ctx.acceptor, stream, None).await?;
     let mut seq = SeqState::default();
     let Some(hello_envelope) = recv_envelope(&mut ws).await.context("read hello")? else {
         refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
-        return Ok(());
+        return Ok(None);
     };
     if !seq.observe(hello_envelope.seq) {
         refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
-        return Ok(());
+        return Ok(None);
     }
     let Message::Hello(hello) = hello_envelope.payload else {
         refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
-        return Ok(());
+        return Ok(None);
     };
     let entries = ctx.roster.entries().context("read roster")?;
     if let Err(code) = authenticate_hello(&hello, &entries) {
         refuse_frame(&mut ws, &ctx.identity, &mut seq, code).await;
-        return Ok(());
+        return Ok(None);
     }
     let nonce = random_nonce_hex();
     let challenge = Message::Challenge(Challenge { nonce: nonce.clone() });
     send_envelope(&mut ws, &envelope_for(ctx.identity.epoch, &ctx.identity.node_id, &mut seq, challenge)).await?;
     let Some(auth_envelope) = recv_envelope(&mut ws).await.context("read auth")? else {
         refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
-        return Ok(());
+        return Ok(None);
     };
     if !seq.observe(auth_envelope.seq) {
         refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
-        return Ok(());
+        return Ok(None);
     }
     let Message::Auth(auth) = auth_envelope.payload else {
         refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::ProtocolViolation).await;
-        return Ok(());
+        return Ok(None);
     };
     let challenge_bytes = challenge_sign_bytes(&hello.node_id, &nonce);
     match verify_signature(&hello.public_key, &challenge_bytes, &auth.signature) {
-        Ok(true) => {}
+        Ok(true) => Ok(Some(Authenticated { ws, seq, hello })),
         Ok(false) => {
             refuse_frame(&mut ws, &ctx.identity, &mut seq, RefusalCode::AuthFailed).await;
-            return Ok(());
+            Ok(None)
         }
         Err(code) => {
             refuse_frame(&mut ws, &ctx.identity, &mut seq, code).await;
-            return Ok(());
+            Ok(None)
         }
     }
-    send_envelope(
+}
+
+async fn session(
+    stream: TcpStream,
+    peer: SocketAddr,
+    ctx: ConnContext,
+    conn_id: usize,
+    tx: mpsc::UnboundedSender<Outgoing>,
+    rx: mpsc::UnboundedReceiver<Outgoing>,
+) -> Result<()> {
+    let authenticated = tokio::time::timeout(tls::HANDSHAKE_TIMEOUT, handshake(stream, &ctx))
+        .await
+        .context("handshake timed out")??;
+    let Some(Authenticated { mut ws, mut seq, hello }) = authenticated else {
+        return Ok(());
+    };
+    let node_id = hello.node_id.clone();
+    let viewer = hello.viewer;
+    lock(&ctx.handles).push(ConnHandle {
+        conn_id,
+        node_id: node_id.clone(),
+        viewer,
+        tx,
+    });
+    let entries = ctx.roster.entries().context("read roster")?;
+    let refusal = match authenticate_hello(&hello, &entries) {
+        Err(code) => Some(code),
+        Ok(()) if viewer && !entries.iter().any(|entry| entry.node_id == node_id && entry.role == Role::Operator) => {
+            Some(RefusalCode::NotAuthorized)
+        }
+        Ok(()) => None,
+    };
+    if let Some(code) = refusal {
+        lock(&ctx.handles).retain(|handle| handle.conn_id != conn_id);
+        refuse_frame(&mut ws, &ctx.identity, &mut seq, code).await;
+        return Ok(());
+    }
+    if let Err(error) = send_envelope(
         &mut ws,
         &envelope_for(
             ctx.identity.epoch,
@@ -347,16 +391,12 @@ where
             Message::Welcome(Welcome { roster: entries }),
         ),
     )
-    .await?;
-    info!(node_id = %hello.node_id, %peer, name = ?hello.name, viewer = hello.viewer, "node connected");
-    let node_id = hello.node_id;
-    let viewer = hello.viewer;
-    lock(&ctx.handles).push(ConnHandle {
-        conn_id,
-        node_id: node_id.clone(),
-        viewer,
-        tx,
-    });
+    .await
+    {
+        lock(&ctx.handles).retain(|handle| handle.conn_id != conn_id);
+        return Err(error);
+    }
+    info!(node_id = %node_id, %peer, name = ?hello.name, viewer, "node connected");
     if !viewer {
         notify_viewers(&ctx.handles, &node_id, true);
         let _ = ctx.event_tx.send(HubEvent::NodeConnected(node_id.clone()));
@@ -462,10 +502,21 @@ where
         return true;
     }
     let admin = node_id == ctx.identity.node_id;
+    let operator = match ctx.roster.role(node_id) {
+        Ok(Some(role)) => role == Role::Operator,
+        Ok(None) => {
+            refuse_frame(ws, &ctx.identity, seq, RefusalCode::Revoked).await;
+            return false;
+        }
+        Err(error) => {
+            error!(%error, "roster role read failed");
+            return false;
+        }
+    };
 
     match frame.payload {
-        Message::Admit(admit) if admin || viewer => {
-            match admit_entry(&admit, &ctx.roster) {
+        Message::Admit(admit) if operator => {
+            match admit_entry(&admit, &ctx.identity.node_id, &ctx.roster) {
                 Ok(entry) => {
                     if let Err(error) = ctx.hub_state.record_admission(&entry) {
                         error!(%error, node_id = %entry.node_id, "registry admission mirror failed");
@@ -486,7 +537,7 @@ where
             }
             true
         }
-        Message::Revoke(revoke) if admin || viewer => {
+        Message::Revoke(revoke) if operator => {
             match ctx.roster.revoke(&revoke.node_id) {
                 Ok(true) => {
                     if let Err(error) = ctx.hub_state.record_revocation(&revoke.node_id) {
@@ -515,7 +566,7 @@ where
             }
             true
         }
-        Message::CockpitRequest if admin || viewer => {
+        Message::CockpitRequest if operator => {
             match cockpit_snapshot(ctx) {
                 Ok(snapshot) => {
                     let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, Message::CockpitSnapshot(snapshot));
@@ -529,7 +580,7 @@ where
             }
             true
         }
-        Message::WorkflowSubmit(submit) if admin || viewer => {
+        Message::WorkflowSubmit(submit) if operator => {
             match store_workflow_definition(&submit.name, &submit.definition, &ctx.hub_state) {
                 Ok(()) => {
                     let name = submit.name.trim().to_owned();
@@ -557,7 +608,7 @@ where
             }
             true
         }
-        Message::RunsRequest if admin || viewer => {
+        Message::RunsRequest if operator => {
             match runs_snapshot(&ctx.hub_state) {
                 Ok(snapshot) => {
                     let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, Message::RunsSnapshot(snapshot));
@@ -571,7 +622,7 @@ where
             }
             true
         }
-        Message::HitlResolve(resolve) if admin || viewer => {
+        Message::HitlResolve(resolve) if operator => {
             let outcome = match apply_hitl_resolve(&resolve, &ctx.hub_state) {
                 Ok(decision_id) => Message::HitlResolved(HitlResolved { decision_id }),
                 Err((decision_id, reason)) => {
@@ -582,7 +633,7 @@ where
             let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, outcome);
             send_envelope(ws, &envelope).await.is_ok()
         }
-        Message::HitlReframe(reframe) if admin || viewer => {
+        Message::HitlReframe(reframe) if operator => {
             let outcome = match apply_hitl_reframe(&reframe, &ctx.hub_state) {
                 Ok(decision_id) => Message::HitlReframed(HitlReframed { decision_id }),
                 Err((decision_id, reason)) => {
@@ -593,7 +644,7 @@ where
             let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, outcome);
             send_envelope(ws, &envelope).await.is_ok()
         }
-        Message::LabRequest if admin || viewer => {
+        Message::LabRequest if operator => {
             match ctx.hub_state.lab_snapshot() {
                 Ok(lab) => {
                     let snapshot = LabSnapshot {
@@ -626,7 +677,7 @@ where
             }
             true
         }
-        Message::LabUpdate(update) if admin || viewer => {
+        Message::LabUpdate(update) if operator => {
             let outcome = match apply_lab_update(&update, &ctx.hub_state) {
                 Ok(()) => {
                     info!("lab config updated over the wire");
@@ -647,19 +698,7 @@ where
             *ctx.pressure.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((node_id.to_owned(), pressure));
             true
         }
-        Message::Admit(_)
-        | Message::Revoke(_)
-        | Message::CockpitRequest
-        | Message::WorkflowSubmit(_)
-        | Message::RunsRequest
-        | Message::HitlResolve(_)
-        | Message::HitlReframe(_)
-        | Message::LabRequest
-        | Message::LabUpdate(_) => {
-            refuse_frame(ws, &ctx.identity, seq, RefusalCode::NotAuthorized).await;
-            false
-        }
-        Message::TelemetryBatch(batch) => {
+        Message::TelemetryBatch(batch) if !viewer => {
             let mut parsed: Vec<(u64, SamplePayload)> = Vec::with_capacity(batch.samples.len());
             for sample in &batch.samples {
                 match serde_json::from_str::<SamplePayload>(&sample.payload) {
@@ -706,8 +745,8 @@ where
             }
             true
         }
-        Message::StepResult(result) => {
-            if ctx.event_tx.send(HubEvent::StepResult(result.clone())).is_err() {
+        Message::StepResult(result) if !viewer => {
+            if ctx.event_tx.send(HubEvent::StepResult(node_id.to_owned(), result.clone())).is_err() {
                 warn!(run_id = %result.run_id, step_id = %result.step_id, "engine event channel closed; step result dropped");
             }
             let envelope = envelope_for(
@@ -721,13 +760,13 @@ where
             );
             send_envelope(ws, &envelope).await.is_ok()
         }
-        Message::WeightFetchResult(result) => {
+        Message::WeightFetchResult(result) if !viewer => {
             if ctx.event_tx.send(HubEvent::WeightFetchResult(result.clone())).is_err() {
                 warn!(model = %result.model, "engine event channel closed; weight fetch result dropped");
             }
             true
         }
-        Message::HubHandoffRequest => match ctx.hub_state.snapshot() {
+        Message::HubHandoffRequest if operator => match ctx.hub_state.snapshot() {
             Ok(snapshot) => match serde_json::to_string(&snapshot) {
                 Ok(snapshot_json) => {
                     let handoff = Message::HubHandoff(HubHandoff {
@@ -750,6 +789,22 @@ where
                 false
             }
         },
+        Message::Admit(_)
+        | Message::Revoke(_)
+        | Message::CockpitRequest
+        | Message::WorkflowSubmit(_)
+        | Message::RunsRequest
+        | Message::HitlResolve(_)
+        | Message::HitlReframe(_)
+        | Message::LabRequest
+        | Message::LabUpdate(_)
+        | Message::TelemetryBatch(_)
+        | Message::StepResult(_)
+        | Message::WeightFetchResult(_)
+        | Message::HubHandoffRequest => {
+            refuse_frame(ws, &ctx.identity, seq, RefusalCode::NotAuthorized).await;
+            false
+        }
         other => {
             debug!(?other, %peer, "ignoring node frame");
             true
@@ -1045,13 +1100,16 @@ fn authenticate_hello(hello: &Hello, roster: &[RosterEntry]) -> std::result::Res
     }
 }
 
-fn admit_entry(admit: &Admit, roster: &RosterStore) -> std::result::Result<RosterEntry, RefusalCode> {
+fn admit_entry(admit: &Admit, hub_node_id: &str, roster: &RosterStore) -> std::result::Result<RosterEntry, RefusalCode> {
     let key_bytes = decode_hex_array::<32>(&admit.public_key)?;
+    let node_id = derive_node_id(&key_bytes);
+    let role = if node_id == hub_node_id { Role::Operator } else { admit.role };
     let entry = RosterEntry {
-        node_id: derive_node_id(&key_bytes),
+        node_id,
         public_key: aankh_protocol::hex::encode(&key_bytes),
         name: admit.name.clone(),
         tags: admit.tags.clone(),
+        role,
     };
     match roster.admit(&entry) {
         Ok(_) => Ok(entry),
@@ -1105,6 +1163,15 @@ fn broadcast_if_changed(roster: &RosterStore, handles: &Handles, state: &mut Bro
         for handle in lock(handles).iter() {
             if handle.node_id == *node_id {
                 let _ = handle.tx.send(Outgoing::Shutdown(Message::Refused(Refused { code: RefusalCode::Revoked })));
+            }
+        }
+    }
+    for entry in update.added.iter().filter(|entry| entry.role != Role::Operator) {
+        for handle in lock(handles).iter() {
+            if handle.viewer && handle.node_id == entry.node_id {
+                let _ = handle.tx.send(Outgoing::Shutdown(Message::Refused(Refused {
+                    code: RefusalCode::NotAuthorized,
+                })));
             }
         }
     }

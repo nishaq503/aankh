@@ -22,6 +22,7 @@ nix = { workspace = true }
 rand_core = { workspace = true }
 sha2 = { workspace = true }
 tokio-tungstenite = { workspace = true }
+tokio-rustls = { workspace = true }
 futures-util = { workspace = true }
 reqwest = { workspace = true }
 

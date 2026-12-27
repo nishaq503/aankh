@@ -51,6 +51,10 @@ impl NodeKey {
         self.0.sign(message)
     }
 
+    pub(crate) fn seed(&self) -> [u8; PUBLIC_KEY_BYTES] {
+        self.0.to_bytes()
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         use std::io::Write;
         let mut file = std::fs::File::create_new(path).map_err(|source| IdentityError::Write {

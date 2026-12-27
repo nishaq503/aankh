@@ -158,6 +158,17 @@ fn spawn_spec(profile: &str, engine: &str, executable: &str, engine_args: &[&str
 }
 
 #[tokio::test]
+async fn completion_slower_than_the_probe_timeout_succeeds() -> Result<()> {
+    let fake = FakeEngine::spawn(&["--models", "alpha", "--completion-delay", "3"]).await?;
+    let address = format!("http://127.0.0.1:{}", fake.port);
+    let adapter = start_adapter(&attach_spec("slow-engine", &address), "test-token-slow").await?;
+
+    let content = adapter.client()?.chat(Some("alpha"), "hello").await?;
+    ensure!(content == "fake response", "completion content: {content}");
+    Ok(())
+}
+
+#[tokio::test]
 async fn attach_conformance_lifecycle() -> Result<()> {
     let mut fake = FakeEngine::spawn(&["--models", "alpha,beta", "--load-delay", "1.2", "--slots", "2"]).await?;
     let address = format!("http://127.0.0.1:{}", fake.port);

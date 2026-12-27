@@ -93,11 +93,24 @@ pub async fn cmd(args: &Options) -> Result<()> {
                 .set_pressure_threshold(pressure)
                 .with_context(|| format!("set the disk pressure threshold to {pressure}"))?;
         }
+        let mut hub_ids = Vec::with_capacity(config.storage.hub_keys.len() + 1);
+        for hub_key in &config.storage.hub_keys {
+            let bytes = aankh_protocol::hex::decode(hub_key)
+                .ok()
+                .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+                .with_context(|| format!("[storage] hub_keys entry {hub_key} is not a public key"))?;
+            hub_ids.push(aankh_protocol::derive_node_id(&bytes));
+        }
+        if config.hub.bind.is_some() {
+            hub_ids.push(node_key.node_id());
+        }
+        store.set_hub_ids(hub_ids);
         storage_store = Some(Arc::clone(&store));
         let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("bind storage wire {bind}"))?;
-        info!(bind = %bind, "storage wire capability enabled");
+        info!(address = %wire::tls::format_address(bind, &node_key.public_hex()), "storage wire capability enabled");
+        let storage_key = node_key.clone();
         wire_tasks.push(tokio::spawn(async move {
-            if let Err(error) = wire::storage::serve(listener, store).await {
+            if let Err(error) = wire::storage::serve(listener, store, &storage_key).await {
                 tracing::error!(%error, "storage wire server stopped");
             }
         }));
@@ -108,6 +121,7 @@ pub async fn cmd(args: &Options) -> Result<()> {
             public_key: node_key.public_hex(),
             name: config.node.name.clone(),
             tags: config.node.tags.clone(),
+            role: aankh_protocol::Role::Operator,
         };
         if roster.admit(&self_entry).context("self-admit the hub node")? {
             info!("hub self-admitted to the roster");
@@ -116,7 +130,9 @@ pub async fn cmd(args: &Options) -> Result<()> {
         let opened = Arc::new(HubState::open(&state_path).with_context(|| format!("open hub state db {}", state_path.display()))?);
         opened.record_admission(&self_entry).context("record hub self-admission in the registry")?;
         info!(path = %state_path.display(), "hub state db ready");
-        let hub_address = promotion::wire_address_for(bind).with_context(|| format!("resolve the hub wire address for {bind}"))?;
+        let hub_address = promotion::wire_address_for(bind, config.hub.advertise.as_deref(), &node_key.public_hex())
+            .with_context(|| format!("resolve the hub wire address for {bind}"))?;
+        info!(address = %hub_address, "hub wire address");
         let capability = promotion::HubCapability {
             bind: bind.to_owned(),
             hub_address,

@@ -9,6 +9,7 @@ use aankh_protocol::telemetry::KvUsage;
 use aankh_protocol::telemetry::ModelInfo;
 use anyhow::Result;
 
+use crate::shared;
 use crate::shared::EngineHealth;
 use crate::shared::RequestTiming;
 use crate::shared::Shared;
@@ -138,7 +139,25 @@ pub(crate) fn write_spawn_config(profile: EngineProfile, spec: &EngineSpec, engi
     }
 }
 
+fn refuse_exposed_hosts(args: &[String]) -> Result<()> {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg.as_str(), None),
+        };
+        if matches!(flag, "--host" | "--web-host") {
+            let value = inline.or_else(|| args.next().map(String::as_str));
+            if !matches!(value, Some(shared::LOOPBACK | "localhost")) {
+                anyhow::bail!("engine args set {flag} to a non-loopback address; spawned engines listen on loopback only");
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn spawn_command(profile: EngineProfile, spec: &EngineSpec, engine_port: u16, config_path: Option<&Path>) -> Result<tokio::process::Child> {
+    refuse_exposed_hosts(&spec.args)?;
     match profile {
         EngineProfile::Basalt => basalt::spawn_command(spec, config_path),
         EngineProfile::Ollama => ollama::spawn_command(spec, engine_port),
@@ -148,5 +167,25 @@ pub(crate) fn spawn_command(profile: EngineProfile, spec: &EngineSpec, engine_po
         EngineProfile::LmStudio => lm_studio::spawn_command(),
         EngineProfile::Mlx => mlx::spawn_command(spec, engine_port),
         EngineProfile::Generic => generic::spawn_command(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(args: &[&str]) -> bool {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        refuse_exposed_hosts(&args).is_err()
+    }
+
+    #[test]
+    fn operator_args_cannot_expose_a_spawned_engine() {
+        assert!(refused(&["--host", "0.0.0.0"]));
+        assert!(refused(&["--host=::"]));
+        assert!(refused(&["--web-host", "192.168.1.5"]));
+        assert!(refused(&["--host"]));
+        assert!(!refused(&["--host", "127.0.0.1", "--ctx-size", "4096"]));
+        assert!(!refused(&["--host=localhost"]));
     }
 }

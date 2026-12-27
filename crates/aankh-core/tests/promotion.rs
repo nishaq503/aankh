@@ -34,8 +34,10 @@ use aankh_core::telemetry;
 use aankh_core::wire;
 use aankh_core::wire::storage::CasOutcome;
 use aankh_core::wire::storage::ReplicateOutcome;
+use aankh_core::wire::tls;
 use aankh_protocol::HubRecord;
 use aankh_protocol::RefusalCode;
+use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::telemetry::OsSnapshot;
 use aankh_protocol::telemetry::SamplePayload;
@@ -74,6 +76,14 @@ fn entry(key: &NodeKey, name: &str) -> RosterEntry {
         public_key: key.public_hex(),
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
+        role: Role::Node,
+    }
+}
+
+fn operator_entry(key: &NodeKey, name: &str) -> RosterEntry {
+    RosterEntry {
+        role: Role::Operator,
+        ..entry(key, name)
     }
 }
 
@@ -111,6 +121,7 @@ fn push_telemetry(outbox: &Outbox, payload: String) -> Result<()> {
 
 struct StorageRig {
     address: String,
+    key: NodeKey,
     port: u16,
     store: Arc<wire::storage::StorageStore>,
     data_dir: PathBuf,
@@ -122,14 +133,17 @@ async fn start_storage(root: &Path, name: &str) -> Result<StorageRig> {
     std::fs::create_dir_all(&data_dir).with_context(|| format!("create {}", data_dir.display()))?;
     let store = Arc::new(wire::storage::StorageStore::open(&wire::storage::db_path(&data_dir)).context("open storage store")?);
     let port = free_port()?;
-    let address = format!("ws://127.0.0.1:{port}");
+    let key = NodeKey::generate();
+    let address = tls::format_address(&format!("127.0.0.1:{port}"), &key.public_hex());
     let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind storage listener")?;
     let store_task = Arc::clone(&store);
+    let serve_key = key.clone();
     let task = tokio::spawn(async move {
-        let _ = wire::storage::serve(listener, store_task).await;
+        let _ = wire::storage::serve(listener, store_task, &serve_key).await;
     });
     Ok(StorageRig {
         address,
+        key,
         port,
         store,
         data_dir,
@@ -153,10 +167,10 @@ fn start_capability(root: &Path, name: &str, storage_address: &str) -> Result<Ca
     let key = NodeKey::generate();
     let port = free_port()?;
     let bind = format!("127.0.0.1:{port}");
-    let address = format!("ws://127.0.0.1:{port}");
+    let address = tls::format_address(&bind, &key.public_hex());
     let hub_state = Arc::new(HubState::open(&db_path(&data_dir)).context("open hub state")?);
     let roster = Arc::new(RosterStore::open(&aankh_core::roster::db_path(&data_dir)).context("open roster")?);
-    let self_entry = entry(&key, name);
+    let self_entry = operator_entry(&key, name);
     roster.admit(&self_entry).context("self-admit")?;
     hub_state.record_admission(&self_entry).context("record self-admission")?;
     let capability = HubCapability {
@@ -229,6 +243,7 @@ async fn bootstrap_promotion_claims_the_record_and_serves() -> Result<()> {
     let root = scratch_dir("bootstrap")?;
     let storage = start_storage(&root, "s").await?;
     let a = start_capability(&root, "a", &storage.address)?;
+    storage.store.set_hub_ids([a.key.node_id()]);
     let report = promote(PromoteRequest {
         old_hub: None,
         storage: &storage.address,
@@ -258,14 +273,15 @@ async fn direct_promotion_moves_state_and_reforms_the_cluster() -> Result<()> {
     let root = scratch_dir("direct")?;
     let storage = start_storage(&root, "s").await?;
     let a = start_capability(&root, "a", &storage.address)?;
+    storage.store.set_hub_ids([a.key.node_id()]);
     bootstrap_promote(&a, &storage.address).await?;
     let a_serving = wait_until(|| TcpStream::connect(("127.0.0.1", a.port)).is_ok(), TEST_TIMEOUT).await;
     ensure!(a_serving, "A never came up");
 
     let b = start_capability(&root, "b", &storage.address)?;
+    storage.store.set_hub_ids([a.key.node_id(), b.key.node_id()]);
     let n_key = NodeKey::generate();
-    for (key, name) in [(&b.key, "b"), (&n_key, "n")] {
-        let peer = entry(key, name);
+    for peer in [operator_entry(&b.key, "b"), entry(&n_key, "n")] {
         a.roster.admit(&peer).context("admit peer")?;
         a.hub_state.record_admission(&peer).context("record admission")?;
     }
@@ -358,11 +374,13 @@ async fn storage_fallback_promotes_when_the_direct_channel_is_down() -> Result<(
     let root = scratch_dir("fallback")?;
     let storage = start_storage(&root, "s").await?;
     let a = start_capability(&root, "a", &storage.address)?;
+    storage.store.set_hub_ids([a.key.node_id()]);
     bootstrap_promote(&a, &storage.address).await?;
     let a_serving = wait_until(|| TcpStream::connect(("127.0.0.1", a.port)).is_ok(), TEST_TIMEOUT).await;
     ensure!(a_serving, "A never came up");
 
     let b = start_capability(&root, "b", &storage.address)?;
+    storage.store.set_hub_ids([a.key.node_id(), b.key.node_id()]);
     let peer = entry(&b.key, "b");
     a.roster.admit(&peer).context("admit peer")?;
     a.hub_state.record_admission(&peer).context("record admission")?;
@@ -377,8 +395,11 @@ async fn storage_fallback_promotes_when_the_direct_channel_is_down() -> Result<(
     .await;
     ensure!(replicated, "B never replicated to storage");
 
+    let revoked = NodeKey::generate();
+    b.roster.admit(&operator_entry(&revoked, "revoked")).context("seed a stale local operator")?;
+
     let dead_port = free_port()?;
-    let dead_address = format!("ws://127.0.0.1:{dead_port}");
+    let dead_address = tls::format_address(&format!("127.0.0.1:{dead_port}"), &a.key.public_hex());
     let report = promote(PromoteRequest {
         old_hub: Some(&dead_address),
         storage: &storage.address,
@@ -388,6 +409,7 @@ async fn storage_fallback_promotes_when_the_direct_channel_is_down() -> Result<(
     })
     .await?;
     ensure!(report.channel == HandoffChannel::Storage, "promotion took {:?}", report.channel);
+    ensure!(b.roster.role(&revoked.node_id())?.is_none(), "a key revoked elsewhere survived the promotion");
     ensure!(report.epoch == 2, "promotion epoch {}", report.epoch);
     ensure!(report.record_published, "record not published");
 
@@ -409,11 +431,13 @@ async fn outbox_last_resort_promotes_and_replication_heals_the_record() -> Resul
     let root = scratch_dir("outbox")?;
     let storage = start_storage(&root, "s").await?;
     let a = start_capability(&root, "a", &storage.address)?;
+    storage.store.set_hub_ids([a.key.node_id()]);
     bootstrap_promote(&a, &storage.address).await?;
     let a_serving = wait_until(|| TcpStream::connect(("127.0.0.1", a.port)).is_ok(), TEST_TIMEOUT).await;
     ensure!(a_serving, "A never came up");
 
     let b = start_capability(&root, "b", &storage.address)?;
+    storage.store.set_hub_ids([a.key.node_id(), b.key.node_id()]);
     let peer = entry(&b.key, "b");
     a.roster.admit(&peer).context("admit peer")?;
     a.hub_state.record_admission(&peer).context("record admission")?;
@@ -438,7 +462,7 @@ async fn outbox_last_resort_promotes_and_replication_heals_the_record() -> Resul
     ensure!(storage_down, "storage never went down");
 
     let dead_port = free_port()?;
-    let dead_address = format!("ws://127.0.0.1:{dead_port}");
+    let dead_address = tls::format_address(&format!("127.0.0.1:{dead_port}"), &a.key.public_hex());
     let report = promote(PromoteRequest {
         old_hub: Some(&dead_address),
         storage: &storage.address,
@@ -457,10 +481,12 @@ async fn outbox_last_resort_promotes_and_replication_heals_the_record() -> Resul
     ensure!(b_serving, "B never came up from the claim while storage was down");
 
     let store = Arc::new(wire::storage::StorageStore::open(&wire::storage::db_path(&storage.data_dir)).context("reopen storage store")?);
+    store.set_hub_ids([a.key.node_id(), b.key.node_id()]);
     let listener = TcpListener::bind(("127.0.0.1", storage.port)).await.context("rebind storage listener")?;
     let store_task = Arc::clone(&store);
+    let serve_key = storage.key.clone();
     let storage_task = tokio::spawn(async move {
-        let _ = wire::storage::serve(listener, store_task).await;
+        let _ = wire::storage::serve(listener, store_task, &serve_key).await;
     });
 
     let healed = wait_until(
@@ -493,6 +519,7 @@ async fn storage_arbitration_guards_epochs() -> Result<()> {
     let a_key = NodeKey::generate();
     let b_key = NodeKey::generate();
     let c_key = NodeKey::generate();
+    storage.store.set_hub_ids([a_key.node_id(), b_key.node_id()]);
     let bootstrap = HubSnapshot {
         registry: vec![entry(&a_key, "a"), entry(&b_key, "b")],
         tiers: Vec::new(),
@@ -545,7 +572,9 @@ async fn storage_arbitration_guards_epochs() -> Result<()> {
     .await?;
     ensure!(conflict == CasOutcome::Conflict, "CAS conflict: {conflict:?}");
 
-    let discovered = wire::storage::discover(&storage.address, &c_key, CLIENT_TIMEOUT)
+    let stray = wire::storage::discover(&storage.address, &c_key, CLIENT_TIMEOUT).await;
+    ensure!(stray.is_err(), "a stray must not discover the hub: {stray:?}");
+    let discovered = wire::storage::discover(&storage.address, &a_key, CLIENT_TIMEOUT)
         .await?
         .context("discovery lost the record")?;
     ensure!(
@@ -555,7 +584,7 @@ async fn storage_arbitration_guards_epochs() -> Result<()> {
 
     let unadmitted = wire::storage::replicate(&storage.address, &c_key, 3, "ws://127.0.0.1:9003", &bootstrap_json, CLIENT_TIMEOUT).await?;
     ensure!(
-        unadmitted == ReplicateOutcome::Refused(RefusalCode::NotAdmitted),
+        unadmitted == ReplicateOutcome::Refused(RefusalCode::NotAuthorized),
         "unadmitted replication: {unadmitted:?}"
     );
 
@@ -572,9 +601,55 @@ async fn storage_arbitration_guards_epochs() -> Result<()> {
     )
     .await?;
     ensure!(
-        unadmitted_cas == CasOutcome::Refused(RefusalCode::NotAdmitted),
+        unadmitted_cas == CasOutcome::Refused(RefusalCode::NotAuthorized),
         "unadmitted CAS: {unadmitted_cas:?}"
     );
+
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_failed_restore_does_not_publish_the_hub_record() -> Result<()> {
+    let root = scratch_dir("failed-restore")?;
+    let storage = start_storage(&root, "s").await?;
+    let old_key = NodeKey::generate();
+    let candidate = NodeKey::generate();
+    storage.store.set_hub_ids([old_key.node_id(), candidate.node_id()]);
+    let snapshot = HubSnapshot {
+        registry: vec![entry(&old_key, "old"), entry(&old_key, "old")],
+        tiers: Vec::new(),
+        role_mappings: Vec::new(),
+        role_migrations: Vec::new(),
+        runs: Vec::new(),
+        decisions: Vec::new(),
+        exchanges: Vec::new(),
+        high_water: Vec::new(),
+        rollups: Vec::new(),
+        telemetry_durable: Vec::new(),
+        workflow_defs: Vec::new(),
+    };
+    storage.store.set_hub_snapshot(&serde_json::to_string(&snapshot)?)?;
+    let record = HubRecord {
+        node_id: old_key.node_id(),
+        address: "wss://127.0.0.1:9001".to_owned(),
+        epoch: 1,
+    };
+    storage.store.set_hub_record(&record)?;
+
+    let data_dir = root.join("candidate");
+    std::fs::create_dir_all(&data_dir)?;
+    let outcome = promote(PromoteRequest {
+        old_hub: None,
+        storage: &storage.address,
+        hub_address: "wss://127.0.0.1:9002",
+        data_dir: &data_dir,
+        key: &candidate,
+    })
+    .await;
+    ensure!(outcome.is_err(), "a snapshot that cannot be restored must fail the promotion: {outcome:?}");
+    ensure!(storage.store.hub_record()? == Some(record), "the hub record must not move");
+    ensure!(load_claim(&data_dir)?.is_none(), "no claim may be written");
 
     storage.task.abort();
     Ok(())

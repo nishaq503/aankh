@@ -9,10 +9,10 @@ use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use aankh_core::identity::NodeKey;
+use aankh_core::wire::tls;
 use aankh_protocol::Admit;
 use aankh_protocol::Auth;
 use aankh_protocol::Envelope;
@@ -33,6 +33,7 @@ use aankh_protocol::cockpit::LabSnapshot;
 use aankh_protocol::cockpit::LabUpdate;
 use aankh_protocol::cockpit::RunsSnapshot;
 use aankh_protocol::hello_sign_bytes;
+use aankh_protocol::is_implausible_epoch;
 use aankh_protocol::is_stale_epoch;
 
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
@@ -97,11 +98,12 @@ pub async fn run(
     mut shutdown: watch::Receiver<bool>,
 ) {
     let mut backoff = RECONNECT_MIN;
+    let mut known_epoch = 0;
     loop {
         if *shutdown.borrow() {
             break;
         }
-        let outcome = session(&url, &key, &events, &mut commands, &mut shutdown).await;
+        let outcome = session(&url, &key, &events, &mut commands, &mut shutdown, &mut known_epoch).await;
         let reason = match outcome {
             Ok(()) if !*shutdown.borrow() => Some("hub closed the link".to_owned()),
             Ok(()) => None,
@@ -127,8 +129,12 @@ async fn session(
     events: &mpsc::UnboundedSender<WireEvent>,
     commands: &mut mpsc::UnboundedReceiver<WireCommand>,
     shutdown: &mut watch::Receiver<bool>,
+    known_epoch: &mut u64,
 ) -> Result<()> {
-    let (mut ws, _response) = connect_async::<&str>(url).await.with_context(|| format!("connect to hub {url}"))?;
+    let mut ws = tokio::time::timeout(tls::HANDSHAKE_TIMEOUT, tls::connect(url, None))
+        .await
+        .context("connect to hub timed out")?
+        .with_context(|| format!("connect to hub {url}"))?;
     let mut seq = SeqState::default();
     let node_id = key.node_id();
     let mut hello = Hello {
@@ -157,7 +163,10 @@ async fn session(
         anyhow::bail!("hub answered auth with {:?}", envelope.payload);
     };
     let epoch = envelope.epoch;
-    let mut known_epoch = epoch;
+    if is_stale_epoch(epoch, *known_epoch) || (*known_epoch > 0 && is_implausible_epoch(epoch, *known_epoch)) {
+        anyhow::bail!("hub presented stale or implausible epoch authority");
+    }
+    *known_epoch = epoch;
     let _ = events.send(WireEvent::Connected {
         epoch,
         nodes: welcome.roster.len(),
@@ -171,10 +180,10 @@ async fn session(
         tokio::select! {
             incoming = recv_frame(&mut ws) => {
                 let envelope = incoming.context("read hub frame")?;
-                if is_stale_epoch(envelope.epoch, known_epoch) {
-                    anyhow::bail!("hub presented stale epoch authority");
+                if is_stale_epoch(envelope.epoch, *known_epoch) || is_implausible_epoch(envelope.epoch, *known_epoch) {
+                    anyhow::bail!("hub presented stale or implausible epoch authority");
                 }
-                known_epoch = known_epoch.max(envelope.epoch);
+                *known_epoch = (*known_epoch).max(envelope.epoch);
                 match envelope.payload {
                     Message::CockpitSnapshot(snapshot) => {
                         let _ = events.send(WireEvent::Snapshot(snapshot));
@@ -213,7 +222,7 @@ async fn session(
                         });
                     }
                     Message::RosterUpdate(_) => {
-                        send_frame(&mut ws, &mut seq, known_epoch, &node_id, Message::CockpitRequest).await?;
+                        send_frame(&mut ws, &mut seq, *known_epoch, &node_id, Message::CockpitRequest).await?;
                     }
                     Message::LabSnapshot(snapshot) => {
                         let _ = events.send(WireEvent::Lab(snapshot));
@@ -262,16 +271,17 @@ async fn session(
                         send_frame(&mut ws, &mut seq, epoch, &node_id, Message::HitlReframe(HitlReframe { decision_id, note })).await?;
                     }
                     WireCommand::RequestLab => {
-                        send_frame(&mut ws, &mut seq, known_epoch, &node_id, Message::LabRequest).await?;
+                        send_frame(&mut ws, &mut seq, *known_epoch, &node_id, Message::LabRequest).await?;
                     }
                     WireCommand::UpdateLab(update) => {
-                        send_frame(&mut ws, &mut seq, known_epoch, &node_id, Message::LabUpdate(update)).await?;
+                        send_frame(&mut ws, &mut seq, *known_epoch, &node_id, Message::LabUpdate(update)).await?;
                     }
                     WireCommand::AdmitNode { public_key, name, tags } => {
-                        send_frame(&mut ws, &mut seq, known_epoch, &node_id, Message::Admit(Admit { public_key, name, tags })).await?;
+                        let role = aankh_protocol::Role::Node;
+                        send_frame(&mut ws, &mut seq, *known_epoch, &node_id, Message::Admit(Admit { public_key, name, tags, role })).await?;
                     }
                     WireCommand::RevokeNode { node_id: target_id } => {
-                        send_frame(&mut ws, &mut seq, known_epoch, &node_id, Message::Revoke(Revoke { node_id: target_id })).await?;
+                        send_frame(&mut ws, &mut seq, *known_epoch, &node_id, Message::Revoke(Revoke { node_id: target_id })).await?;
                     }
                 }
             }
@@ -329,7 +339,6 @@ mod tests {
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
-    use tokio_tungstenite::accept_async;
 
     const HUB_EPOCH: u64 = 7;
     const NODE_ID: &str = "node-a";
@@ -340,7 +349,12 @@ mod tests {
             public_key: "cd".repeat(32),
             name: Some("rig-1".to_owned()),
             tags: vec![],
+            role: aankh_protocol::Role::Node,
         }
+    }
+
+    fn hub_address(hub_key: &NodeKey, port: u16) -> String {
+        tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex())
     }
 
     async fn send_envelope<S>(ws: &mut WebSocketStream<S>, epoch: u64, payload: Message) -> Result<()>
@@ -372,9 +386,9 @@ mod tests {
         }
     }
 
-    async fn fake_hub(listener: TcpListener, viewer_tx: oneshot::Sender<bool>) -> Result<()> {
+    async fn fake_hub(listener: TcpListener, hub_key: NodeKey, viewer_tx: oneshot::Sender<bool>) -> Result<()> {
         let (stream, _peer) = listener.accept().await.context("accept viewer")?;
-        let mut ws = accept_async(stream).await.context("viewer handshake")?;
+        let mut ws = tls::accept(&tls::acceptor(&hub_key)?, stream, None).await.context("viewer handshake")?;
         let hello = recv_envelope(&mut ws).await?;
         let Message::Hello(hello) = hello.payload else {
             anyhow::bail!("expected hello");
@@ -475,13 +489,15 @@ mod tests {
     async fn viewer_session_receives_snapshot_telemetry_and_status() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await.context("bind")?;
         let port = listener.local_addr().context("local addr")?.port();
+        let hub_key = NodeKey::generate();
+        let url = hub_address(&hub_key, port);
         let key = NodeKey::generate();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel::<WireEvent>();
         let (_commands_tx, commands_rx) = mpsc::unbounded_channel::<WireCommand>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (viewer_tx, viewer_rx) = oneshot::channel::<bool>();
-        let hub = tokio::spawn(fake_hub(listener, viewer_tx));
-        let client = tokio::spawn(run(format!("ws://127.0.0.1:{port}/ws"), key, events_tx, commands_rx, shutdown_rx));
+        let hub = tokio::spawn(fake_hub(listener, hub_key, viewer_tx));
+        let client = tokio::spawn(run(url, key, events_tx, commands_rx, shutdown_rx));
         let connected = timeout(Duration::from_secs(10), events_rx.recv()).await.context("connected timeout")?;
         match connected {
             Some(WireEvent::Connected { epoch, nodes }) => {
@@ -522,13 +538,15 @@ mod tests {
     async fn viewer_submits_workflows_and_receives_decisions() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await.context("bind")?;
         let port = listener.local_addr().context("local addr")?.port();
+        let hub_key = NodeKey::generate();
+        let url = hub_address(&hub_key, port);
         let key = NodeKey::generate();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel::<WireEvent>();
         let (commands_tx, commands_rx) = mpsc::unbounded_channel::<WireCommand>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (viewer_tx, viewer_rx) = oneshot::channel::<bool>();
-        let hub = tokio::spawn(fake_hub(listener, viewer_tx));
-        let client = tokio::spawn(run(format!("ws://127.0.0.1:{port}/ws"), key, events_tx, commands_rx, shutdown_rx));
+        let hub = tokio::spawn(fake_hub(listener, hub_key, viewer_tx));
+        let client = tokio::spawn(run(url, key, events_tx, commands_rx, shutdown_rx));
         ensure!(matches!(next_event(&mut events_rx).await?, WireEvent::Connected { .. }));
         let definition = serde_json::to_string(&crate::editor::demo_doc().to_workflow()).context("encode demo")?;
         commands_tx
@@ -604,13 +622,15 @@ mod tests {
     async fn viewer_requests_runs_and_round_trips_hitl() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await.context("bind")?;
         let port = listener.local_addr().context("local addr")?.port();
+        let hub_key = NodeKey::generate();
+        let url = hub_address(&hub_key, port);
         let key = NodeKey::generate();
         let (events_tx, mut events_rx) = mpsc::unbounded_channel::<WireEvent>();
         let (commands_tx, commands_rx) = mpsc::unbounded_channel::<WireCommand>();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (viewer_tx, viewer_rx) = oneshot::channel::<bool>();
-        let hub = tokio::spawn(fake_hub(listener, viewer_tx));
-        let client = tokio::spawn(run(format!("ws://127.0.0.1:{port}/ws"), key, events_tx, commands_rx, shutdown_rx));
+        let hub = tokio::spawn(fake_hub(listener, hub_key, viewer_tx));
+        let client = tokio::spawn(run(url, key, events_tx, commands_rx, shutdown_rx));
         ensure!(matches!(next_event(&mut events_rx).await?, WireEvent::Connected { .. }));
         loop {
             if let WireEvent::Runs(snapshot) = next_event(&mut events_rx).await? {

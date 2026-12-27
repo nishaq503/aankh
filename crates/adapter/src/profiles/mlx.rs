@@ -23,7 +23,7 @@ fn build_command(spec: &EngineSpec, engine_port: u16) -> std::process::Command {
     if let Some(path) = shared::first_model_path(spec) {
         command.arg("--model").arg(path);
     }
-    command.arg("--port").arg(engine_port.to_string());
+    command.arg("--host").arg(shared::LOOPBACK).arg("--port").arg(engine_port.to_string());
     command
 }
 
@@ -95,6 +95,7 @@ mod tests {
     fn spawn_uses_mlx_lm_server_with_model_and_port() {
         let command = build_command(&test_spec(), 8080);
         let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|window| window == ["--host", "127.0.0.1"]), "loopback host: {args:?}");
         assert_eq!(command.get_program(), std::path::Path::new("mlx_lm.server"));
         assert!(
             args.windows(2).any(|window| window == ["--model", "mlx-community/Qwen2.5-7B-4bit"]),

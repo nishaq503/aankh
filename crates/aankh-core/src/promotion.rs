@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::ensure;
 use serde::Deserialize;
 use serde::Serialize;
 use tokio::net::TcpListener;
@@ -29,6 +30,7 @@ use crate::run::RunEngineConfig;
 use crate::wire;
 use crate::wire::storage::CasOutcome;
 use crate::wire::storage::ReplicateOutcome;
+use crate::wire::tls;
 use aankh_protocol::Auth;
 use aankh_protocol::Hello;
 use aankh_protocol::HubRecord;
@@ -102,14 +104,28 @@ fn write_json_file<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     std::fs::write(path, text).with_context(|| format!("write {}", path.display()))
 }
 
-pub fn wire_address_for(bind: &str) -> Result<String> {
-    let (host, port) = bind.rsplit_once(':').context("hub bind must be host:port")?;
-    let host = if host.is_empty() || host == "0.0.0.0" || host == "::" || host == "[::]" {
-        "127.0.0.1"
+fn is_wildcard_host(host: &str) -> bool {
+    matches!(host, "" | "0.0.0.0" | "::" | "[::]")
+}
+
+pub fn wire_address_for(bind: &str, advertise: Option<&str>, public_key_hex: &str) -> Result<String> {
+    let authority = if let Some(advertise) = advertise {
+        advertise
     } else {
-        host
+        let (host, _port) = bind.rsplit_once(':').context("hub bind must be host:port")?;
+        ensure!(
+            !is_wildcard_host(host),
+            "hub bind {bind} is a wildcard; set [hub] advertise to the host:port other machines dial"
+        );
+        bind
     };
-    Ok(format!("ws://{host}:{port}"))
+    Ok(tls::format_address(authority, public_key_hex))
+}
+
+pub fn local_wire_address_for(bind: &str, public_key_hex: &str) -> Result<String> {
+    let (host, port) = bind.rsplit_once(':').context("hub bind must be host:port")?;
+    let host = if is_wildcard_host(host) { "127.0.0.1" } else { host };
+    Ok(tls::format_address(&format!("{host}:{port}"), public_key_hex))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +159,9 @@ pub async fn promote(request: PromoteRequest<'_>) -> Result<PromotionReport> {
         epoch,
     };
     let base_epoch = epoch.saturating_sub(1);
+    if let Some(snapshot_json) = snapshot_json.as_deref() {
+        apply_snapshot(request.data_dir, snapshot_json)?;
+    }
     let record_published = match wire::storage::cas_record(request.storage, request.key, base_epoch, &record, STORAGE_TIMEOUT).await {
         Ok(CasOutcome::Swapped(epoch)) => {
             info!(epoch, "current-hub record swapped at storage");
@@ -157,9 +176,6 @@ pub async fn promote(request: PromoteRequest<'_>) -> Result<PromotionReport> {
             false
         }
     };
-    if let Some(snapshot_json) = snapshot_json.as_deref() {
-        apply_snapshot(request.data_dir, snapshot_json)?;
-    }
     let claim = HubClaim {
         node_id,
         address: request.hub_address.to_owned(),
@@ -179,10 +195,7 @@ fn apply_snapshot(data_dir: &Path, snapshot_json: &str) -> Result<()> {
     let hub_state = HubState::open(&crate::hub_state::db_path(data_dir)).context("open the local hub state db")?;
     hub_state.restore(&snapshot).context("restore the acquired hub state")?;
     let roster = RosterStore::open(&crate::roster::db_path(data_dir)).context("open the local roster db")?;
-    for entry in &snapshot.registry {
-        roster.admit(entry).with_context(|| format!("admit {} into the local roster", entry.node_id))?;
-    }
-    Ok(())
+    roster.replace(&snapshot.registry).context("replace the local roster")
 }
 
 async fn acquire(old_hub: Option<&str>, storage: &str, data_dir: &Path, key: &NodeKey) -> Result<(HandoffChannel, u64, Option<String>)> {
@@ -218,7 +231,7 @@ async fn handoff_from_hub(hub_address: &str, key: &NodeKey) -> Result<Option<(u6
 }
 
 async fn handoff_inner(hub_address: &str, key: &NodeKey) -> Result<Option<(u64, String)>> {
-    let (mut ws, _response) = tokio_tungstenite::connect_async::<&str>(hub_address).await.context("dial the old hub")?;
+    let mut ws = tls::connect(hub_address, None).await.context("dial the old hub")?;
     let node_id = key.node_id();
     let mut seq = SeqState::default();
     let mut hello = Hello {
@@ -347,6 +360,7 @@ impl HubCapability {
         let identity = wire::hub::HubIdentity {
             node_id: self.node_key.node_id(),
             epoch,
+            key: self.node_key.clone(),
         };
         let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();

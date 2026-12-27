@@ -3,11 +3,11 @@ use anyhow::Result;
 
 use crate::contract::DiagnosticsReport;
 use crate::contract::OperationAccepted;
+use crate::shared;
 use aankh_protocol::telemetry::EngineRecord;
 use aankh_protocol::telemetry::HealthRecord;
 use aankh_protocol::telemetry::ModelInfo;
 
-const CHAT_TIMEOUT_SECS: u64 = 300;
 pub struct AdapterClient {
     http: reqwest::Client,
     chat_http: reqwest::Client,
@@ -24,7 +24,8 @@ impl AdapterClient {
             .context("build loopback adapter client")?;
         let chat_http = reqwest::Client::builder()
             .no_proxy()
-            .timeout(std::time::Duration::from_secs(CHAT_TIMEOUT_SECS))
+            .connect_timeout(shared::CONNECT_TIMEOUT)
+            .read_timeout(shared::IDLE_TIMEOUT)
             .build()
             .context("build loopback adapter chat client")?;
         Ok(Self {

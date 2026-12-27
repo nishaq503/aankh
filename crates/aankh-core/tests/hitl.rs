@@ -62,7 +62,7 @@ fn connect(event_tx: &mpsc::UnboundedSender<HubEvent>) -> Result<()> {
 }
 
 fn send(event_tx: &mpsc::UnboundedSender<HubEvent>, result: StepResult) -> Result<()> {
-    event_tx.send(HubEvent::StepResult(result)).context("send step result")
+    event_tx.send(HubEvent::StepResult(NODE.to_owned(), result)).context("send step result")
 }
 
 fn fake_engine(name: &str, health: HealthRecord, models: Vec<ModelInfo>) -> EngineRecord {
@@ -231,6 +231,7 @@ fn ok(dispatch: &StepDispatch, output: &str) -> StepResult {
         run_id: dispatch.run_id.clone(),
         step_id: dispatch.step_id.clone(),
         attempt: dispatch.attempt,
+        dispatch_id: dispatch.dispatch_id.clone(),
         output: Some(output.to_owned()),
         port: None,
         error: None,
@@ -244,6 +245,7 @@ fn port(dispatch: &StepDispatch, port: &str, output: &str) -> StepResult {
         run_id: dispatch.run_id.clone(),
         step_id: dispatch.step_id.clone(),
         attempt: dispatch.attempt,
+        dispatch_id: dispatch.dispatch_id.clone(),
         output: Some(output.to_owned()),
         port: Some(port.to_owned()),
         error: None,
@@ -257,6 +259,7 @@ fn crash(dispatch: &StepDispatch, error: &str) -> StepResult {
         run_id: dispatch.run_id.clone(),
         step_id: dispatch.step_id.clone(),
         attempt: dispatch.attempt,
+        dispatch_id: dispatch.dispatch_id.clone(),
         output: None,
         port: None,
         error: Some(error.to_owned()),
@@ -270,6 +273,7 @@ fn ask(dispatch: &StepDispatch, question: &str) -> StepResult {
         run_id: dispatch.run_id.clone(),
         step_id: dispatch.step_id.clone(),
         attempt: dispatch.attempt,
+        dispatch_id: dispatch.dispatch_id.clone(),
         output: None,
         port: None,
         error: None,

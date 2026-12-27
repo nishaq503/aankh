@@ -48,6 +48,12 @@ const GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(15);
 
 const ENGINE_CALL_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+
+pub(crate) const LOOPBACK: &str = "127.0.0.1";
+
 const DIAG_TAIL_LINES: usize = 50;
 
 const EXIT_PERMANENT: u8 = 3;
@@ -224,7 +230,12 @@ pub(crate) struct Shared {
 
 impl Shared {
     fn new(profile: EngineProfile, spec: EngineSpec, token: String, engine_base: String) -> Result<Self> {
-        let http = reqwest::Client::builder().no_proxy().build().context("build engine client")?;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(IDLE_TIMEOUT)
+            .build()
+            .context("build engine client")?;
         Ok(Self {
             profile,
             spec,
@@ -262,7 +273,11 @@ impl Shared {
     }
 
     pub fn engine_request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
-        let mut builder = self.http.request(method, format!("{}{path}", self.engine_base)).timeout(ENGINE_CALL_TIMEOUT);
+        self.engine_work_request(method, path).timeout(ENGINE_CALL_TIMEOUT)
+    }
+
+    pub fn engine_work_request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        let mut builder = self.http.request(method, format!("{}{path}", self.engine_base));
         if let Some(key) = &self.spec.api_key {
             builder = builder.bearer_auth(key);
         }
@@ -674,7 +689,10 @@ fn free_port() -> std::io::Result<u16> {
 
 pub(crate) fn engine_command(program: &str) -> std::process::Command {
     let mut command = std::process::Command::new(program);
-    command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    command
+        .env_remove(crate::contract::TOKEN_ENV)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
     command
 }
 
@@ -887,6 +905,53 @@ mod tests {
         let (decode, prompt) = rates_of(&empty, now);
         assert!(decode.is_none());
         assert!(prompt.is_none());
+    }
+
+    #[tokio::test]
+    async fn slow_responses_fail_probes_but_not_work_requests() {
+        use tokio::io::AsyncReadExt;
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind((LOOPBACK, 0)).await;
+        assert!(listener.is_ok(), "{listener:?}");
+        let Ok(listener) = listener else { return };
+        let address = listener.local_addr();
+        assert!(address.is_ok(), "{address:?}");
+        let Ok(address) = address else { return };
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut request = [0u8; 1024];
+                    let _ = socket.read(&mut request).await;
+                    tokio::time::sleep(ENGINE_CALL_TIMEOUT + Duration::from_millis(500)).await;
+                    let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+                });
+            }
+        });
+
+        let base = format!("http://{address}");
+        let spec = EngineSpec {
+            contract: CONTRACT_VERSION,
+            profile: "generic".to_owned(),
+            mode: EngineMode::Attach,
+            engine: "slow-engine".to_owned(),
+            executable: None,
+            args: Vec::new(),
+            models: Vec::new(),
+            address: Some(base.clone()),
+            api_key: None,
+            ready_timeout_secs: None,
+        };
+        let built = Shared::new(EngineProfile::Generic, spec, "token".to_owned(), base);
+        assert!(built.is_ok(), "shared builds: {:?}", built.as_ref().err());
+        let Ok(shared) = built else { return };
+
+        let (probe, work) = tokio::join!(
+            shared.engine_request(reqwest::Method::GET, "/health").send(),
+            shared.engine_work_request(reqwest::Method::POST, "/v1/completions").send(),
+        );
+        assert!(probe.is_err_and(|error| error.is_timeout()), "probes stay bounded");
+        assert!(work.is_ok(), "slow completions survive: {work:?}");
     }
 
     #[test]

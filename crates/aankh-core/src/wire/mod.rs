@@ -2,6 +2,7 @@ pub mod admin;
 pub mod hub;
 pub mod node;
 pub mod storage;
+pub mod tls;
 
 use anyhow::Context;
 use anyhow::Result;

@@ -39,7 +39,7 @@ pub fn safe_key(name: &str) -> String {
             }
         })
         .collect();
-    if cleaned == name {
+    if cleaned == name && !matches!(name, "" | "." | "..") {
         return name.to_owned();
     }
     let digest = <sha2::Sha256 as Digest>::digest(name);
@@ -368,6 +368,9 @@ mod tests {
         assert_ne!(hashed, safe_key("org/model v2"));
         assert!(!hashed.contains('/'));
         assert!(!hashed.contains(' '));
+        for reserved in ["", ".", ".."] {
+            assert!(!matches!(safe_key(reserved).as_str(), "" | "." | ".."), "{reserved:?}");
+        }
     }
 
     #[test]

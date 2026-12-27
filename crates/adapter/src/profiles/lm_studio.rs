@@ -72,7 +72,7 @@ fn parse_catalog(value: &serde_json::Value) -> Result<Vec<ModelInfo>> {
 
 pub(crate) async fn engine_load(shared: &Shared, model: &str) -> Result<()> {
     let response = shared
-        .engine_request(reqwest::Method::POST, "/api/v1/models/load")
+        .engine_work_request(reqwest::Method::POST, "/api/v1/models/load")
         .json(&serde_json::json!({ "model": model }))
         .send()
         .await

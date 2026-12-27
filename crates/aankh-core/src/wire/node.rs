@@ -34,6 +34,7 @@ use crate::wire::next_frame;
 use crate::wire::recv_envelope;
 use crate::wire::send_envelope;
 use crate::wire::storage;
+use crate::wire::tls;
 
 use aankh_protocol::Auth;
 use aankh_protocol::Hello;
@@ -52,6 +53,7 @@ use aankh_protocol::WeightFetchResult;
 use aankh_protocol::Welcome;
 use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::hello_sign_bytes;
+use aankh_protocol::is_implausible_epoch;
 use aankh_protocol::is_stale_epoch;
 
 #[derive(Debug, Clone)]
@@ -183,6 +185,7 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                             run_id: dispatch.run_id,
                             step_id: dispatch.step_id,
                             attempt: dispatch.attempt,
+                            dispatch_id: dispatch.dispatch_id,
                             output: None,
                             port: None,
                             error: Some(format!("weight acquisition failed: {error:#}")),
@@ -204,6 +207,7 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                         run_id: dispatch.run_id,
                         step_id: dispatch.step_id,
                         attempt: dispatch.attempt,
+                        dispatch_id: dispatch.dispatch_id,
                         output: execution.output,
                         port: execution.port,
                         error: execution.error,
@@ -325,7 +329,10 @@ async fn session(
         fetch_tx,
         mut fetch_rx,
     } = channels;
-    let (mut ws, _response) = tokio_tungstenite::connect_async::<&str>(hub_address).await.context("dial hub")?;
+    let mut ws = tokio::time::timeout(tls::HANDSHAKE_TIMEOUT, tls::connect(hub_address, None))
+        .await
+        .context("dial hub timed out")?
+        .context("dial hub")?;
     let node_id = config.node_key.node_id();
     let mut seq = SeqState::default();
     let mut hello = Hello {
@@ -358,6 +365,11 @@ async fn session(
         (Message::Refused(refused), _) => return Ok(SessionOutcome::Refused(refused.code)),
         (other, _) => anyhow::bail!("hub sent {other:?} instead of a welcome"),
     };
+    let known_epoch = state.epoch();
+    if known_epoch > 0 && is_implausible_epoch(welcome_epoch, known_epoch) {
+        error!(welcome_epoch, known_epoch, "implausible hub epoch rejected");
+        return Ok(SessionOutcome::StaleAuthority);
+    }
     state.note_epoch(welcome_epoch);
     let entries = roster.len();
     *lock(&state.roster) = roster;
@@ -374,6 +386,10 @@ async fn session(
                 if is_stale_epoch(frame.epoch, state.epoch()) {
                     state.stale_rejections.fetch_add(1, Ordering::Relaxed);
                     error!(frame_epoch = frame.epoch, known_epoch = state.epoch(), "stale-epoch hub frame rejected; dropping the session");
+                    return Ok(SessionOutcome::StaleAuthority);
+                }
+                if is_implausible_epoch(frame.epoch, state.epoch()) {
+                    error!(frame_epoch = frame.epoch, known_epoch = state.epoch(), "implausible hub epoch rejected; dropping the session");
                     return Ok(SessionOutcome::StaleAuthority);
                 }
                 if !seq.observe(frame.seq) {

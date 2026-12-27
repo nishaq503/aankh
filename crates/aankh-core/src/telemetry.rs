@@ -65,38 +65,6 @@ CREATE TABLE IF NOT EXISTS telemetry_durable (
 );
 ";
 
-const ROLLUPS_PER_NODE_MIGRATION: &str = "
-CREATE TABLE rollups_per_node (
-    node_id TEXT NOT NULL DEFAULT '',
-    bucket_ms INTEGER NOT NULL,
-    scope TEXT NOT NULL,
-    metric TEXT NOT NULL,
-    avg REAL NOT NULL,
-    max REAL NOT NULL,
-    samples INTEGER NOT NULL,
-    PRIMARY KEY (node_id, bucket_ms, scope, metric)
-);
-INSERT INTO rollups_per_node (node_id, bucket_ms, scope, metric, avg, max, samples)
-    SELECT '', bucket_ms, scope, metric, avg, max, samples FROM rollups;
-DROP TABLE rollups;
-ALTER TABLE rollups_per_node RENAME TO rollups;
-";
-
-const HIGH_WATER_PER_NODE_MIGRATION: &str = "
-CREATE TABLE high_water_per_node (
-    node_id TEXT NOT NULL DEFAULT '',
-    scope TEXT NOT NULL,
-    metric TEXT NOT NULL,
-    value REAL NOT NULL,
-    ts_ms INTEGER NOT NULL,
-    PRIMARY KEY (node_id, scope, metric)
-);
-INSERT INTO high_water_per_node (node_id, scope, metric, value, ts_ms)
-    SELECT '', scope, metric, value, ts_ms FROM high_water;
-DROP TABLE high_water;
-ALTER TABLE high_water_per_node RENAME TO high_water;
-";
-
 fn lock(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
     conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -171,20 +139,6 @@ impl Store {
 
 pub(crate) fn apply_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA).context("create telemetry schema")?;
-    let has_node_id = conn.prepare("SELECT node_id FROM samples LIMIT 0").is_ok();
-    if !has_node_id {
-        conn.execute("ALTER TABLE samples ADD COLUMN node_id TEXT NOT NULL DEFAULT ''", [])
-            .context("migrate samples node_id")?;
-    }
-    let has_node_id_rollups = conn.prepare("SELECT node_id FROM rollups LIMIT 0").is_ok();
-    if !has_node_id_rollups {
-        conn.execute_batch(ROLLUPS_PER_NODE_MIGRATION).context("migrate rollups to per-node keys")?;
-    }
-    let has_node_id_marks = conn.prepare("SELECT node_id FROM high_water LIMIT 0").is_ok();
-    if !has_node_id_marks {
-        conn.execute_batch(HIGH_WATER_PER_NODE_MIGRATION)
-            .context("migrate high-water to per-node keys")?;
-    }
     Ok(())
 }
 
@@ -733,47 +687,5 @@ mod tests {
             Err(_) => Vec::new(),
         };
         assert_eq!(nodes.iter().filter(|id| *id == "rig-1").count(), 3, "attribution survives");
-    }
-
-    #[test]
-    fn legacy_telemetry_tables_migrate_to_per_node() {
-        let path = std::env::temp_dir().join(format!("aankh-telemetry-legacy-{}.sqlite", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let opened = Connection::open(&path);
-        assert!(opened.is_ok(), "open legacy db");
-        let Ok(connection) = opened else { return };
-        let legacy = connection.execute_batch(
-            "CREATE TABLE samples (id INTEGER PRIMARY KEY, ts_ms INTEGER NOT NULL, os_json TEXT NOT NULL, engines_json TEXT NOT NULL, rolled INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE rollups (bucket_ms INTEGER NOT NULL, scope TEXT NOT NULL, metric TEXT NOT NULL, avg REAL NOT NULL, max REAL NOT NULL, samples INTEGER NOT NULL, PRIMARY KEY (bucket_ms, scope, metric));
-             CREATE TABLE high_water (scope TEXT NOT NULL, metric TEXT NOT NULL, value REAL NOT NULL, ts_ms INTEGER NOT NULL, PRIMARY KEY (scope, metric));",
-        );
-        assert!(legacy.is_ok(), "{:?}", legacy.err());
-        let seeded = connection.execute(
-            "INSERT INTO rollups (bucket_ms, scope, metric, avg, max, samples) VALUES (1, 'os', 'cpu_pct', 50.0, 60.0, 2)",
-            [],
-        );
-        assert!(seeded.is_ok(), "{:?}", seeded.err());
-        let seeded = connection.execute("INSERT INTO high_water (scope, metric, value, ts_ms) VALUES ('os', 'cpu_pct', 60.0, 2)", []);
-        assert!(seeded.is_ok(), "{:?}", seeded.err());
-        drop(connection);
-
-        let opened = Store::open(&path, "");
-        assert!(opened.is_ok(), "{:?}", opened.err());
-        let Ok(store) = opened else { return };
-        let rollups = store.rollups_for("os", "cpu_pct", 0).unwrap_or_default();
-        assert_eq!(
-            rollups.first().copied(),
-            Some((1, 50.0, 60.0, 2)),
-            "legacy rollup preserved under the empty node id"
-        );
-        let marks = store.high_water_marks().unwrap_or_default();
-        let cpu = marks.iter().find(|mark| mark.scope == "os" && mark.metric == "cpu_pct");
-        assert_eq!(cpu.map(|mark| mark.value), Some(60.0), "legacy high-water preserved");
-        assert_eq!(
-            cpu.map(|mark| mark.node_id.clone()),
-            Some(String::new()),
-            "legacy marks carry the empty node id"
-        );
-        let _ = std::fs::remove_file(&path);
     }
 }

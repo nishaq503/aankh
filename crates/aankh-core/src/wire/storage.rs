@@ -23,9 +23,10 @@ use rusqlite::params;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::{accept_async_with_config, connect_async_with_config};
 use tracing::debug;
 use tracing::error;
 use tracing::info;
@@ -45,6 +46,7 @@ use crate::wire::next_frame;
 use crate::wire::random_nonce_hex;
 use crate::wire::recv_envelope;
 use crate::wire::send_envelope;
+use crate::wire::tls;
 use crate::wire::verify_signature;
 use aankh_protocol::derive_node_id;
 
@@ -59,6 +61,7 @@ use aankh_protocol::HubRecordSwapped;
 use aankh_protocol::HubReplicate;
 use aankh_protocol::HubReplicated;
 use aankh_protocol::HubStateSnapshot;
+use aankh_protocol::MAX_EPOCH_JUMP;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::RefusalCode;
@@ -98,6 +101,12 @@ CREATE TABLE IF NOT EXISTS weight_uploads (
     next_seq INTEGER NOT NULL,
     chunks INTEGER NOT NULL,
     size_bytes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS weight_pins (
+    model TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    pins INTEGER NOT NULL,
+    PRIMARY KEY (model, node_id)
 );
 ";
 
@@ -145,6 +154,7 @@ pub struct StorageStore {
     runs_dir: PathBuf,
     floor_bytes: AtomicU64,
     pressure_bytes: AtomicU64,
+    hub_ids: Mutex<BTreeSet<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,7 +210,44 @@ impl StorageStore {
             runs_dir,
             floor_bytes: AtomicU64::new(floor_bytes),
             pressure_bytes: AtomicU64::new(pressure_bytes),
+            hub_ids: Mutex::new(BTreeSet::new()),
         })
+    }
+
+    pub fn set_hub_ids(&self, node_ids: impl IntoIterator<Item = String>) {
+        *self.hub_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = node_ids.into_iter().collect();
+    }
+
+    fn is_hub(&self, node_id: &str) -> bool {
+        self.hub_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(node_id)
+    }
+
+    fn replicate_state(&self, node_id: &str, request: &HubReplicate, registry: &[RosterEntry]) -> Result<bool> {
+        let mut conn = lock(&self.conn);
+        let transaction = conn.transaction().context("begin replication")?;
+        let current: Option<HubRecord> = read_json(&transaction, KEY_HUB_RECORD)?;
+        if let Some(record) = &current
+            && (record.epoch > request.epoch
+                || (record.epoch == request.epoch && record.node_id != node_id)
+                || request.epoch > record.epoch.saturating_add(MAX_EPOCH_JUMP))
+        {
+            return Ok(false);
+        }
+        write_json(&transaction, KEY_HUB_SNAPSHOT, &request.snapshot_json)?;
+        write_json(&transaction, KEY_ROSTER, registry)?;
+        if current.is_none_or(|record| record.epoch < request.epoch) {
+            write_json(
+                &transaction,
+                KEY_HUB_RECORD,
+                &HubRecord {
+                    node_id: node_id.to_owned(),
+                    address: request.address.clone(),
+                    epoch: request.epoch,
+                },
+            )?;
+        }
+        transaction.commit().context("commit replication")?;
+        Ok(true)
     }
 
     pub fn hub_record(&self) -> Result<Option<HubRecord>> {
@@ -437,15 +484,40 @@ impl StorageStore {
         Ok(Some((chunk, total, served >= total)))
     }
 
-    pub fn weight_use(&self, model: &str, in_use: bool) -> Result<()> {
-        let delta = if in_use { 1 } else { -1 };
-        let conn = lock(&self.conn);
-        conn.execute(
-            "UPDATE weight_registry SET in_use = MAX(0, in_use + ?2) WHERE model = ?1",
-            params![model, delta],
-        )
+    pub fn weight_use(&self, node_id: &str, model: &str, in_use: bool) -> Result<()> {
+        let mut conn = lock(&self.conn);
+        let transaction = conn.transaction().context("begin weight pin update")?;
+        let changed = if in_use {
+            transaction.execute(
+                "INSERT INTO weight_pins (model, node_id, pins)
+                 SELECT model, ?2, 1 FROM weight_registry WHERE model = ?1
+                 ON CONFLICT(model, node_id) DO UPDATE SET pins = pins + 1",
+                params![model, node_id],
+            )
+        } else {
+            transaction.execute(
+                "UPDATE weight_pins SET pins = pins - 1 WHERE model = ?1 AND node_id = ?2 AND pins > 0",
+                params![model, node_id],
+            )
+        }
         .with_context(|| format!("update weight pin for {model}"))?;
-        Ok(())
+        if changed > 0 {
+            transaction
+                .execute(
+                    "UPDATE weight_registry SET in_use = (SELECT COALESCE(SUM(pins), 0) FROM weight_pins WHERE model = ?1) WHERE model = ?1",
+                    params![model],
+                )
+                .with_context(|| format!("recount weight pins for {model}"))?;
+        }
+        transaction.commit().context("commit weight pin update")
+    }
+
+    fn has_weight(&self, model: &str) -> Result<bool> {
+        let conn = lock(&self.conn);
+        conn.prepare("SELECT 1 FROM weight_registry WHERE model = ?1")
+            .context("prepare weight lookup")?
+            .exists(params![model])
+            .with_context(|| format!("look up weight {model}"))
     }
 
     pub fn weight_list(&self) -> Result<Vec<WeightRow>> {
@@ -586,6 +658,8 @@ impl StorageStore {
             let conn = lock(&self.conn);
             conn.execute("DELETE FROM weight_registry WHERE model = ?1", params![model])
                 .with_context(|| format!("drop registry row for {model}"))?;
+            conn.execute("DELETE FROM weight_pins WHERE model = ?1", params![model])
+                .with_context(|| format!("drop weight pins for {model}"))?;
         }
         self.discard_upload(model)?;
         if existed {
@@ -642,20 +716,22 @@ fn walk_tree(path: &Path) -> Result<(usize, u64)> {
     Ok((files, bytes))
 }
 
-pub async fn serve(listener: TcpListener, store: Arc<StorageStore>) -> Result<()> {
+pub async fn serve(listener: TcpListener, store: Arc<StorageStore>, key: &NodeKey) -> Result<()> {
     let addr = listener.local_addr().context("storage wire local address")?;
+    let acceptor = tls::acceptor(key)?;
     info!(addr = %addr, "storage wire server listening");
-    serve_loop(listener, store).await;
+    serve_loop(listener, acceptor, store).await;
     Ok(())
 }
 
-async fn serve_loop(listener: TcpListener, store: Arc<StorageStore>) {
+async fn serve_loop(listener: TcpListener, acceptor: TlsAcceptor, store: Arc<StorageStore>) {
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 let store = Arc::clone(&store);
+                let acceptor = acceptor.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = session(stream, store, peer).await {
+                    if let Err(err) = session(stream, acceptor, store, peer).await {
                         warn!(%err, %peer, "storage wire connection ended");
                     }
                 });
@@ -669,27 +745,24 @@ fn storage_ws_config() -> WebSocketConfig {
     WebSocketConfig::default().max_frame_size(Some(WEIGHT_FRAME_LIMIT))
 }
 
-async fn session<S>(stream: S, store: Arc<StorageStore>, peer: SocketAddr) -> Result<()>
-where
-    S: AsyncRead + AsyncWrite + Unpin + 'static,
-{
-    let mut ws = accept_async_with_config(stream, Some(storage_ws_config())).await.context("websocket accept")?;
+async fn handshake(stream: TcpStream, acceptor: &TlsAcceptor) -> Result<Option<(tls::ServerStream, SeqState, String)>> {
+    let mut ws = tls::accept(acceptor, stream, Some(storage_ws_config())).await?;
     let mut seq = SeqState::default();
     let Some(hello_envelope) = recv_envelope(&mut ws).await.context("read hello")? else {
         refuse_frame(&mut ws, &mut seq, RefusalCode::ProtocolViolation).await;
-        return Ok(());
+        return Ok(None);
     };
     if !seq.observe(hello_envelope.seq) {
         refuse_frame(&mut ws, &mut seq, RefusalCode::ProtocolViolation).await;
-        return Ok(());
+        return Ok(None);
     }
     let Message::Hello(hello) = hello_envelope.payload else {
         refuse_frame(&mut ws, &mut seq, RefusalCode::ProtocolViolation).await;
-        return Ok(());
+        return Ok(None);
     };
     if let Err(code) = authenticate_hello(&hello) {
         refuse_frame(&mut ws, &mut seq, code).await;
-        return Ok(());
+        return Ok(None);
     }
     let nonce = random_nonce_hex();
     send_envelope(
@@ -699,30 +772,38 @@ where
     .await?;
     let Some(auth_envelope) = recv_envelope(&mut ws).await.context("read auth")? else {
         refuse_frame(&mut ws, &mut seq, RefusalCode::ProtocolViolation).await;
-        return Ok(());
+        return Ok(None);
     };
     if !seq.observe(auth_envelope.seq) {
         refuse_frame(&mut ws, &mut seq, RefusalCode::ProtocolViolation).await;
-        return Ok(());
+        return Ok(None);
     }
     let Message::Auth(auth) = auth_envelope.payload else {
         refuse_frame(&mut ws, &mut seq, RefusalCode::ProtocolViolation).await;
-        return Ok(());
+        return Ok(None);
     };
     let challenge_bytes = challenge_sign_bytes(&hello.node_id, &nonce);
     match verify_signature(&hello.public_key, &challenge_bytes, &auth.signature) {
-        Ok(true) => {}
+        Ok(true) => Ok(Some((ws, seq, hello.node_id))),
         Ok(false) => {
             refuse_frame(&mut ws, &mut seq, RefusalCode::AuthFailed).await;
-            return Ok(());
+            Ok(None)
         }
         Err(code) => {
             refuse_frame(&mut ws, &mut seq, code).await;
-            return Ok(());
+            Ok(None)
         }
     }
-    info!(node_id = %hello.node_id, %peer, "storage client authenticated");
-    let node_id = hello.node_id;
+}
+
+async fn session(stream: TcpStream, acceptor: TlsAcceptor, store: Arc<StorageStore>, peer: SocketAddr) -> Result<()> {
+    let authenticated = tokio::time::timeout(tls::HANDSHAKE_TIMEOUT, handshake(stream, &acceptor))
+        .await
+        .context("handshake timed out")??;
+    let Some((mut ws, mut seq, node_id)) = authenticated else {
+        return Ok(());
+    };
+    info!(node_id = %node_id, %peer, "storage client authenticated");
     loop {
         let Some(frame) = recv_envelope(&mut ws).await.context("read storage request")? else {
             break;
@@ -749,27 +830,29 @@ fn store_failed<T>(result: Result<T>) -> std::result::Result<T, RefusalCode> {
     })
 }
 
-fn snapshot_failed(result: Result<()>) -> std::result::Result<(), RefusalCode> {
-    result.map_err(|error| {
-        warn!(%error, "replicated hub snapshot rejected");
-        RefusalCode::Malformed
-    })
-}
-
 fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::result::Result<Message, RefusalCode> {
     match payload {
         Message::HubDiscover => {
+            if !store.is_hub(node_id) {
+                require_admitted(store, node_id)?;
+            }
             let record = store_failed(store.hub_record())?;
             Ok(Message::HubCurrentHub(HubCurrentHub { record }))
         }
         Message::HubStateRequest => {
-            require_member(store, node_id)?;
+            require_hub(store, node_id)?;
             let record = store_failed(store.hub_record())?;
             let snapshot_json = store_failed(store.hub_snapshot())?;
             Ok(Message::HubStateSnapshot(HubStateSnapshot { record, snapshot_json }))
         }
         Message::HubRecordCas(cas) => {
-            require_member(store, node_id)?;
+            require_hub(store, node_id)?;
+            if cas.record.node_id != node_id {
+                return Err(RefusalCode::NotAuthorized);
+            }
+            if cas.record.epoch <= cas.base_epoch || cas.record.epoch > cas.base_epoch.saturating_add(MAX_EPOCH_JUMP) {
+                return Err(RefusalCode::Malformed);
+            }
             if let Some(swapped) = store_failed(store.cas_hub_record(cas.base_epoch, &cas.record))? {
                 Ok(Message::HubRecordSwapped(HubRecordSwapped { epoch: swapped.epoch }))
             } else {
@@ -780,50 +863,18 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
             }
         }
         Message::HubReplicate(replicate) => {
-            require_member(store, node_id)?;
-            let current = store_failed(store.hub_record())?;
-            match current {
-                None => {
-                    snapshot_failed(ingest_snapshot(store, &replicate.snapshot_json))?;
-                    store_failed(store.set_hub_record(&HubRecord {
-                        node_id: node_id.to_owned(),
-                        address: replicate.address.clone(),
-                        epoch: replicate.epoch,
-                    }))?;
-                    info!(epoch = replicate.epoch, node_id, "hub record claimed by first replication");
-                    Ok(Message::HubReplicated(HubReplicated { epoch: replicate.epoch }))
-                }
-                Some(record) if record.epoch > replicate.epoch => {
-                    warn!(
-                        record_epoch = record.epoch,
-                        push_epoch = replicate.epoch,
-                        node_id,
-                        "replication refused: stale authority"
-                    );
-                    Ok(Message::Refused(Refused {
-                        code: RefusalCode::StaleAuthority,
-                    }))
-                }
-                Some(record) if record.epoch == replicate.epoch && record.node_id != node_id => {
-                    warn!(record_epoch = record.epoch, node_id, "replication refused: epoch held by another hub");
-                    Ok(Message::Refused(Refused {
-                        code: RefusalCode::StaleAuthority,
-                    }))
-                }
-                Some(record) if record.epoch < replicate.epoch => {
-                    snapshot_failed(ingest_snapshot(store, &replicate.snapshot_json))?;
-                    store_failed(store.set_hub_record(&HubRecord {
-                        node_id: node_id.to_owned(),
-                        address: replicate.address.clone(),
-                        epoch: replicate.epoch,
-                    }))?;
-                    info!(record_epoch = record.epoch, node_id, "hub record healed by a newer replication");
-                    Ok(Message::HubReplicated(HubReplicated { epoch: replicate.epoch }))
-                }
-                Some(_) => {
-                    snapshot_failed(ingest_snapshot(store, &replicate.snapshot_json))?;
-                    Ok(Message::HubReplicated(HubReplicated { epoch: replicate.epoch }))
-                }
+            require_hub(store, node_id)?;
+            let snapshot: HubSnapshot = serde_json::from_str(&replicate.snapshot_json).map_err(|error| {
+                warn!(%error, "replicated hub snapshot rejected");
+                RefusalCode::Malformed
+            })?;
+            if store_failed(store.replicate_state(node_id, &replicate, &snapshot.registry))? {
+                Ok(Message::HubReplicated(HubReplicated { epoch: replicate.epoch }))
+            } else {
+                warn!(push_epoch = replicate.epoch, node_id, "replication refused: stale or implausible authority");
+                Ok(Message::Refused(Refused {
+                    code: RefusalCode::StaleAuthority,
+                }))
             }
         }
         Message::WeightGet(get) => {
@@ -847,6 +898,12 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
                 warn!(model, "weight upload refused: the chunk hex is undecodable");
                 return Ok(Message::Refused(Refused { code: RefusalCode::Malformed }));
             };
+            if !store.is_hub(node_id) && store_failed(store.has_weight(&model))? {
+                return Ok(Message::Stored(Stored {
+                    kind: "weight".to_owned(),
+                    name: model,
+                }));
+            }
             match store_failed(store.weight_put_chunk(&model, put.seq, put.chunks, put.size_bytes, &bytes))? {
                 WeightUpload::Invalid => {
                     warn!(model, "weight upload refused: the chunks are gapped or corrupt");
@@ -860,14 +917,14 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
         }
         Message::WeightUse(use_request) => {
             require_admitted(store, node_id)?;
-            store_failed(store.weight_use(&use_request.model, use_request.in_use))?;
+            store_failed(store.weight_use(node_id, &use_request.model, use_request.in_use))?;
             Ok(Message::Stored(Stored {
                 kind: "weight_use".to_owned(),
                 name: use_request.model,
             }))
         }
         Message::RunProvenance(provenance) => {
-            require_admitted(store, node_id)?;
+            require_hub(store, node_id)?;
             store_failed(store.append_provenance(&provenance.run_id, &provenance.events))?;
             Ok(Message::Stored(Stored {
                 kind: "provenance".to_owned(),
@@ -875,7 +932,7 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
             }))
         }
         Message::RunTranscript(transcript) => {
-            require_admitted(store, node_id)?;
+            require_hub(store, node_id)?;
             store_failed(store.write_transcript(&transcript.run_id, &transcript.step_id, transcript.attempt, &transcript.content))?;
             Ok(Message::Stored(Stored {
                 kind: "transcript".to_owned(),
@@ -883,7 +940,7 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
             }))
         }
         Message::RunArtifact(artifact) => {
-            require_admitted(store, node_id)?;
+            require_hub(store, node_id)?;
             let bytes: Vec<u8> = aankh_protocol::hex::decode(&artifact.bytes).map_err(|_| RefusalCode::Malformed)?;
             store_failed(store.write_artifact(&artifact.run_id, &artifact.path, &bytes))?;
             Ok(Message::Stored(Stored {
@@ -900,19 +957,11 @@ fn dispatch(store: &StorageStore, node_id: &str, payload: Message) -> std::resul
     }
 }
 
-fn ingest_snapshot(store: &StorageStore, snapshot_json: &str) -> Result<()> {
-    store.set_hub_snapshot(snapshot_json)?;
-    let snapshot: HubSnapshot = serde_json::from_str(snapshot_json).context("parse replicated hub snapshot")?;
-    store.set_roster(&snapshot.registry)?;
-    Ok(())
-}
-
-fn require_member(store: &StorageStore, node_id: &str) -> std::result::Result<(), RefusalCode> {
-    let roster = store.roster().map_err(|_| RefusalCode::ProtocolViolation)?;
-    if roster.is_empty() || roster.iter().any(|entry| entry.node_id == node_id) {
+fn require_hub(store: &StorageStore, node_id: &str) -> std::result::Result<(), RefusalCode> {
+    if store.is_hub(node_id) {
         return Ok(());
     }
-    Err(RefusalCode::NotAdmitted)
+    Err(RefusalCode::NotAuthorized)
 }
 
 fn require_admitted(store: &StorageStore, node_id: &str) -> std::result::Result<(), RefusalCode> {
@@ -956,11 +1005,10 @@ async fn round_trip(address: &str, key: &NodeKey, request: Message, timeout: Dur
     }
 }
 
-type StorageStream = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-async fn authenticated_session(address: &str, key: &NodeKey) -> Result<(StorageStream, SeqState, String)> {
-    let (mut ws, _response) = connect_async_with_config::<&str>(address, Some(storage_ws_config()), false)
+async fn authenticated_session(address: &str, key: &NodeKey) -> Result<(tls::ClientStream, SeqState, String)> {
+    let mut ws = tokio::time::timeout(tls::HANDSHAKE_TIMEOUT, tls::connect(address, Some(storage_ws_config())))
         .await
+        .context("dial storage timed out")?
         .context("dial storage")?;
     let node_id = key.node_id();
     let mut seq = SeqState::default();

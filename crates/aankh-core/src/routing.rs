@@ -357,6 +357,7 @@ mod tests {
 
     fn node_entry(node_id: &str, name: Option<&str>) -> RosterEntry {
         RosterEntry {
+            role: aankh_protocol::Role::Node,
             node_id: node_id.to_owned(),
             public_key: "k".to_owned(),
             name: name.map(str::to_owned),

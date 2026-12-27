@@ -15,6 +15,8 @@ use aankh_core::identity::NodeKey;
 use aankh_core::run::DecisionKind;
 use aankh_core::run::DecisionState;
 use aankh_core::run::Resolution;
+use aankh_core::wire::tls;
+use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
 
 const AANKHD_BIN: &str = env!("CARGO_BIN_EXE_aankhd");
@@ -53,12 +55,13 @@ impl HubRig {
         let port = free_port()?;
         let claim = aankh_core::promotion::HubClaim {
             node_id: hub_key.node_id(),
-            address: format!("ws://127.0.0.1:{port}"),
+            address: tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex()),
             epoch: 1,
         };
         aankh_core::promotion::save_claim(&data_dir, &claim).context("write the hub claim")?;
         let config_path = root.join("aankh.toml");
-        let config = format!("[node]\nstorage = \"ws://storage.internal:8420\"\nname = \"hub-rig\"\n\n[hub]\nbind = \"127.0.0.1:{port}\"\n");
+        let storage = tls::format_address("storage.internal:8420", &NodeKey::generate().public_hex());
+        let config = format!("[node]\nstorage = \"{storage}\"\nname = \"hub-rig\"\n\n[hub]\nbind = \"127.0.0.1:{port}\"\n");
         std::fs::write(&config_path, config).context("write config")?;
         let daemon = Command::new(AANKHD_BIN)
             .args([
@@ -98,21 +101,22 @@ impl HubRig {
         anyhow::bail!("aankhd never listened on port {}", self.port)
     }
 
-    fn hub_address(&self) -> String {
-        format!("ws://127.0.0.1:{}", self.port)
+    fn hub_address(&self) -> Result<String> {
+        let key = NodeKey::load(&self.hub_key_path).context("load hub key")?;
+        Ok(tls::format_address(&format!("127.0.0.1:{}", self.port), &key.public_hex()))
     }
 
-    fn command(&self, args: &[&str]) -> Command {
+    fn command(&self, args: &[&str]) -> Result<Command> {
         let mut command = Command::new(AANKHD_BIN);
         command
             .args(args)
             .arg("--hub")
-            .arg(self.hub_address())
+            .arg(self.hub_address()?)
             .arg("--key-file")
             .arg(&self.hub_key_path)
             .arg("--config")
             .arg(&self.config_path);
-        command
+        Ok(command)
     }
 
     fn roster_output(&self) -> Result<String> {
@@ -159,15 +163,17 @@ fn admit_revoke_roster_roundtrip() -> Result<()> {
     let newcomer_id = newcomer.node_id();
 
     let status = rig
-        .command(&["admit", "--public-key", &newcomer.public_hex(), "--name", "rig-2", "--tags", "gpu,cuda"])
+        .command(&["admit", "--public-key", &newcomer.public_hex(), "--name", "rig-2", "--tags", "gpu,cuda", "--operator"])?
         .status()
         .context("run admit")?;
     ensure!(status.success(), "admit failed: {status}");
 
     let listing = rig.roster_output()?;
     ensure!(listing.contains(&newcomer_id), "roster missing the admitted node: {listing}");
+    let roster = aankh_core::roster::RosterStore::open(&aankh_core::roster::db_path(&rig.data_dir)).context("open roster")?;
+    ensure!(roster.role(&newcomer_id)? == Some(Role::Operator), "--operator must record the operator role");
 
-    let status = rig.command(&["revoke", "--node-id", &newcomer_id]).status().context("run revoke")?;
+    let status = rig.command(&["revoke", "--node-id", &newcomer_id])?.status().context("run revoke")?;
     ensure!(status.success(), "revoke failed: {status}");
 
     let listing = rig.roster_output()?;
@@ -188,7 +194,7 @@ fn admit_against_a_dead_hub_fails() -> Result<()> {
             "--public-key",
             &outsider.public_hex(),
             "--hub",
-            &format!("ws://127.0.0.1:{port}"),
+            &tls::format_address(&format!("127.0.0.1:{port}"), &outsider.public_hex()),
             "--key-file",
         ])
         .arg(&hub_key_path)
@@ -378,6 +384,7 @@ fn roster_entry(key: &NodeKey, name: &str) -> RosterEntry {
         public_key: key.public_hex(),
         name: Some(name.to_owned()),
         tags: vec![],
+        role: Role::Operator,
     }
 }
 
@@ -412,25 +419,29 @@ async fn promote_cli_moves_the_hub_capability() -> Result<()> {
     let candidate_key = NodeKey::generate();
     let old_port = free_port().context("free port for the old hub")?;
     let candidate_port = free_port().context("free port for the candidate")?;
+    let storage_key = NodeKey::generate();
     let (storage_port, storage_task) = {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("bind storage")?;
         let port = listener.local_addr().context("storage port")?.port();
         let store_task = {
             let store = Arc::clone(&store);
+            let key = storage_key.clone();
             tokio::spawn(async move {
-                let _ = storage::serve(listener, store).await;
+                let _ = storage::serve(listener, store, &key).await;
             })
         };
         (port, store_task)
     };
-    let storage_address = format!("ws://127.0.0.1:{storage_port}");
+    let storage_address = tls::format_address(&format!("127.0.0.1:{storage_port}"), &storage_key.public_hex());
+    let old_address = tls::format_address(&format!("127.0.0.1:{old_port}"), &old_key.public_hex());
+    store.set_hub_ids([old_key.node_id(), candidate_key.node_id()]);
     store
         .set_roster(&[roster_entry(&old_key, "old-hub"), roster_entry(&candidate_key, "candidate")])
         .context("seed roster")?;
     store
         .set_hub_record(&HubRecord {
             node_id: old_key.node_id(),
-            address: format!("ws://127.0.0.1:{old_port}"),
+            address: old_address.clone(),
             epoch: 1,
         })
         .context("seed hub record")?;
@@ -457,7 +468,7 @@ async fn promote_cli_moves_the_hub_capability() -> Result<()> {
         &old_data,
         &HubClaim {
             node_id: old_key.node_id(),
-            address: format!("ws://127.0.0.1:{old_port}"),
+            address: old_address.clone(),
             epoch: 1,
         },
     )
@@ -506,7 +517,7 @@ async fn promote_cli_moves_the_hub_capability() -> Result<()> {
         .args([
             "promote",
             "--old-hub",
-            &format!("ws://127.0.0.1:{old_port}"),
+            &old_address,
             "--storage",
             &storage_address,
             "--config",
@@ -532,7 +543,7 @@ async fn promote_cli_moves_the_hub_capability() -> Result<()> {
     );
     ensure!(claim.epoch == 2, "the direct handoff must bump the epoch: {}", claim.epoch);
     ensure!(
-        claim.address == format!("ws://127.0.0.1:{candidate_port}"),
+        claim.address == tls::format_address(&format!("127.0.0.1:{candidate_port}"), &candidate_key.public_hex()),
         "the claim must carry the wire address derived from the hub bind: {}",
         claim.address
     );

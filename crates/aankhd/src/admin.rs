@@ -19,6 +19,7 @@ use aankh_protocol::derive_node_id;
 use aankh_protocol::Admit;
 use aankh_protocol::Message;
 use aankh_protocol::Revoke;
+use aankh_protocol::Role;
 
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -30,6 +31,8 @@ pub struct AdmitOptions {
     pub name: Option<String>,
     #[arg(long, value_delimiter = ',')]
     pub tags: Vec<String>,
+    #[arg(long)]
+    pub operator: bool,
     #[arg(long)]
     pub hub: Option<String>,
     #[arg(long, default_value = "/etc/aankh/aankh.toml")]
@@ -57,13 +60,14 @@ pub struct RosterOptions {
 }
 
 pub async fn admit(opts: &AdmitOptions) -> Result<()> {
-    let hub_address = resolve_hub_address(opts.hub.as_deref(), &opts.config)?;
     let key = NodeKey::load(&opts.key_file).with_context(|| format!("load node key {}", opts.key_file.display()))?;
+    let hub_address = resolve_hub_address(opts.hub.as_deref(), &opts.config, &key)?;
     let node_id = derive_node_id(&decode_public_key(&opts.public_key)?);
     let command = Message::Admit(Admit {
         public_key: opts.public_key.clone(),
         name: opts.name.clone(),
         tags: opts.tags.clone(),
+        role: if opts.operator { Role::Operator } else { Role::Node },
     });
     match run_admin(&hub_address, &key, command, &node_id, CONFIRM_TIMEOUT).await? {
         AdminOutcome::Confirmed(id) => {
@@ -75,8 +79,8 @@ pub async fn admit(opts: &AdmitOptions) -> Result<()> {
 }
 
 pub async fn revoke(opts: &RevokeOptions) -> Result<()> {
-    let hub_address = resolve_hub_address(opts.hub.as_deref(), &opts.config)?;
     let key = NodeKey::load(&opts.key_file).with_context(|| format!("load node key {}", opts.key_file.display()))?;
+    let hub_address = resolve_hub_address(opts.hub.as_deref(), &opts.config, &key)?;
     let command = Message::Revoke(Revoke { node_id: opts.node_id.clone() });
     match run_admin(&hub_address, &key, command, &opts.node_id, CONFIRM_TIMEOUT).await? {
         AdminOutcome::Confirmed(id) => {
@@ -101,6 +105,7 @@ pub fn roster(opts: &RosterOptions) -> Result<()> {
             name = ?entry.name,
             tags = ?entry.tags,
             public_key = %entry.public_key,
+            role = entry.role.as_str(),
             "roster entry"
         );
     }
@@ -113,11 +118,11 @@ fn decode_public_key(text: &str) -> Result<[u8; 32]> {
     Ok(fixed)
 }
 
-fn resolve_hub_address(explicit: Option<&str>, config_path: &Path) -> Result<String> {
+fn resolve_hub_address(explicit: Option<&str>, config_path: &Path, key: &NodeKey) -> Result<String> {
     if let Some(address) = explicit {
         return Ok(address.to_owned());
     }
     let config = config::load(config_path).with_context(|| format!("load {}", config_path.display()))?;
     let bind = config.hub.bind.as_deref().context("pass --hub, or configure [hub] bind on the hub machine")?;
-    promotion::wire_address_for(bind)
+    promotion::local_wire_address_for(bind, &key.public_hex())
 }

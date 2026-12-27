@@ -348,6 +348,7 @@ mod tests {
             public_key: "ab".repeat(32),
             name: Some("rig-1".to_owned()),
             tags: vec!["gpu".to_owned()],
+            role: aankh_protocol::Role::Node,
         }
     }
 

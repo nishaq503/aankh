@@ -35,8 +35,13 @@ pub async fn cmd(opts: &PromoteOptions) -> Result<()> {
         address.to_owned()
     } else {
         let bind = config.hub.bind.as_deref().context("pass --address, or configure [hub] bind on this machine")?;
-        promotion::wire_address_for(bind)?
+        promotion::wire_address_for(bind, config.hub.advertise.as_deref(), &key.public_hex())?
     };
+    anyhow::ensure!(
+        aankh_core::wire::tls::parse_address(&hub_address)?.public_key == key.public_bytes(),
+        "--address must pin this machine's public key {}",
+        key.public_hex()
+    );
     let report = promotion::promote(PromoteRequest {
         old_hub: opts.old_hub.as_deref(),
         storage: &storage,

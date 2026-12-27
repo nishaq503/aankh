@@ -32,7 +32,7 @@ futures-core = { workspace = true }
 [dev-dependencies]
 tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "process", "time", "net"] }
 reqwest = { workspace = true }
-aankh-core = { workspace = true }
+aankh-core = { path = "../aankh-core" }
 
 [lints]
 workspace = true

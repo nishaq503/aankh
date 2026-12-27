@@ -1,13 +1,5 @@
 const labState = { tiers: [], mappings: [], migrations: [] };
 
-function esc(value) {
-  return String(value)
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
-}
-
 function labEntryHtml(entry) {
   const source = entry.source || {};
   const footprint =

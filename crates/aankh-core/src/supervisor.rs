@@ -106,6 +106,7 @@ struct EngineSlot {
     started_at: Option<Instant>,
     restarts_left: usize,
     down_alerted: bool,
+    down: bool,
     engine_pid: Option<u32>,
     port: Option<u16>,
     token: Option<String>,
@@ -134,6 +135,7 @@ impl Supervisor {
                     started_at: None,
                     restarts_left: MAX_ADAPTER_RESTARTS,
                     down_alerted: false,
+                    down: false,
                     engine_pid: None,
                     port: None,
                     token: None,
@@ -249,6 +251,9 @@ impl Drop for Supervisor {
 }
 
 async fn poll_slot(adapter_bin: &Path, slot: &mut EngineSlot, records: &mut Vec<aankh_protocol::telemetry::EngineRecord>) {
+    if slot.down {
+        return;
+    }
     if slot.started_at.is_some_and(|started| started.elapsed() >= STABLE_UPTIME) {
         slot.restarts_left = MAX_ADAPTER_RESTARTS;
         slot.started_at = None;
@@ -259,6 +264,7 @@ async fn poll_slot(adapter_bin: &Path, slot: &mut EngineSlot, records: &mut Vec<
                 let code = status.code();
                 slot.child = None;
                 slot.client = None;
+                slot.started_at = None;
                 slot.port = None;
                 slot.token = None;
                 slot.ready = false;
@@ -267,15 +273,19 @@ async fn poll_slot(adapter_bin: &Path, slot: &mut EngineSlot, records: &mut Vec<
                         slot.restarts_left -= 1;
                         tracing::warn!(engine = %slot.config.name, code, "adapter exited; restarting (credit {} left)", slot.restarts_left);
                         if let Err(error) = start_adapter(adapter_bin, slot).await {
-                            tracing::error!(engine = %slot.config.name, %error, "adapter restart failed");
+                            if slot.restarts_left == 0 {
+                                mark_down(slot, &format!("adapter restart failed with no credit left; engine marked down: {error}"));
+                            } else {
+                                tracing::error!(engine = %slot.config.name, %error, "adapter restart failed");
+                            }
                         }
                     }
                     RestartDecision::CleanExit => {
+                        slot.down = true;
                         tracing::info!(engine = %slot.config.name, "adapter exited cleanly; not restarted");
                     }
                     RestartDecision::PermanentDown => {
-                        slot.restarts_left = 0;
-                        alert_down(slot, "adapter exited permanently; engine marked down and will not be restarted");
+                        mark_down(slot, "adapter exited permanently; engine marked down and will not be restarted");
                     }
                 }
                 return;
@@ -289,7 +299,7 @@ async fn poll_slot(adapter_bin: &Path, slot: &mut EngineSlot, records: &mut Vec<
     } else if let Err(error) = start_adapter(adapter_bin, slot).await {
         slot.restarts_left = slot.restarts_left.saturating_sub(1);
         if slot.restarts_left == 0 {
-            alert_down(slot, &format!("adapter could not be started: {error}"));
+            mark_down(slot, &format!("adapter could not be started; engine marked down: {error}"));
         } else {
             tracing::warn!(engine = %slot.config.name, %error, "adapter start failed; will retry");
         }
@@ -367,6 +377,13 @@ async fn start_adapter(adapter_bin: &Path, slot: &mut EngineSlot) -> Result<()> 
     Ok(())
 }
 
+fn mark_down(slot: &mut EngineSlot, message: &str) {
+    slot.down = true;
+    slot.restarts_left = 0;
+    slot.down_alerted = true;
+    tracing::error!(engine = %slot.config.name, mode = ?slot.spec.mode, "{message}");
+}
+
 fn alert_down(slot: &mut EngineSlot, message: &str) {
     if !slot.down_alerted {
         slot.down_alerted = true;
@@ -412,6 +429,84 @@ mod tests {
         assert_eq!(token.len(), 64);
         assert!(token.chars().all(|ch| ch.is_ascii_hexdigit()), "token was {token}");
         assert_ne!(token, random_token(), "tokens differ");
+    }
+
+    async fn spawns_after_polling(name: &str, exit_code: i32, handshake: bool) -> Option<usize> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("aankh-supervisor-{name}-{}", std::process::id()));
+        let script = base.with_extension("sh");
+        let count = base.with_extension("count");
+        let _ = std::fs::remove_file(&count);
+
+        let config = EngineConfig {
+            name: name.to_owned(),
+            profile: "basalt".to_owned(),
+            mode: adapter::contract::EngineMode::Attach,
+            executable: None,
+            args: vec![],
+            address: Some("http://127.0.0.1:1".to_owned()),
+            ready_timeout_secs: None,
+            models: vec![],
+        };
+        let line = if handshake {
+            Handshake {
+                contract: adapter::contract::CONTRACT_VERSION,
+                profile: "basalt".to_owned(),
+                mode: adapter::contract::EngineMode::Attach,
+                engine: name.to_owned(),
+                pid: 1,
+                engine_pid: None,
+                port: 1,
+                engine_port: None,
+                models: vec![],
+                capabilities: vec![],
+            }
+            .to_line()
+            .ok()?
+        } else {
+            String::new()
+        };
+        let body = format!("#!/bin/sh\nread -r spec\necho x >> '{}'\nprintf '%s' '{line}'\nexit {exit_code}\n", count.display());
+        std::fs::write(&script, body).ok()?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).ok()?;
+
+        let mut slot = EngineSlot {
+            spec: config.to_spec(None),
+            config,
+            child: None,
+            client: None,
+            started_at: None,
+            restarts_left: MAX_ADAPTER_RESTARTS,
+            down_alerted: false,
+            down: false,
+            engine_pid: None,
+            port: None,
+            token: None,
+            ready: false,
+        };
+        let mut records = Vec::new();
+        for _ in 0..12 {
+            poll_slot(&script, &mut slot, &mut records).await;
+            if let Some(child) = slot.child.as_mut() {
+                child.wait().await.ok()?;
+            }
+        }
+        let spawns = std::fs::read_to_string(&count).ok()?.lines().count();
+        let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_file(&count);
+        Some(spawns)
+    }
+
+    #[tokio::test]
+    async fn permanently_down_engine_is_not_respawned() {
+        assert_eq!(spawns_after_polling("permanent", EXIT_PERMANENT, true).await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn engine_out_of_restart_credit_is_not_respawned() {
+        assert_eq!(spawns_after_polling("crashing", 1, true).await, Some(MAX_ADAPTER_RESTARTS + 1));
+        assert_eq!(spawns_after_polling("unstartable", 1, false).await, Some(MAX_ADAPTER_RESTARTS));
     }
 
     #[test]

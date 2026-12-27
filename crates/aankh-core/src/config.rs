@@ -43,6 +43,8 @@ pub struct Hub {
     #[serde(default)]
     pub bind: Option<String>,
     #[serde(default)]
+    pub advertise: Option<String>,
+    #[serde(default)]
     pub step_cap: Option<usize>,
 }
 
@@ -178,6 +180,8 @@ pub struct Storage {
     pub weight_floor_bytes: Option<u64>,
     #[serde(default)]
     pub pressure_bytes: Option<u64>,
+    #[serde(default)]
+    pub hub_keys: Vec<String>,
 }
 
 fn default_telemetry_interval_secs() -> u64 {
@@ -257,8 +261,8 @@ mod tests {
 bind = "0.0.0.0:8420"
 
 [node]
-storage = "ws://storage.internal:8420"
-hub = "ws://hub.internal:8420"
+storage = "wss://storage.internal:8420#aa"
+hub = "wss://hub.internal:8420#bb"
 name = "rig-1"
 tags = ["gpu", "cuda"]
 telemetry_interval_secs = 10
@@ -277,8 +281,8 @@ data_dir = "/var/lib/aankh/storage"
         assert!(loaded.is_ok(), "{loaded:?}");
         let Ok(config) = loaded else { return };
         assert_eq!(config.hub.bind.as_deref(), Some("0.0.0.0:8420"));
-        assert_eq!(config.node.storage, "ws://storage.internal:8420");
-        assert_eq!(config.node.hub.as_deref(), Some("ws://hub.internal:8420"));
+        assert_eq!(config.node.storage, "wss://storage.internal:8420#aa");
+        assert_eq!(config.node.hub.as_deref(), Some("wss://hub.internal:8420#bb"));
         assert_eq!(config.node.name.as_deref(), Some("rig-1"));
         assert_eq!(config.node.tags, ["gpu", "cuda"]);
         assert_eq!(config.node.telemetry_interval_secs, 10);

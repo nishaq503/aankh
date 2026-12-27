@@ -30,6 +30,10 @@ CREATE TABLE IF NOT EXISTS outbox (
     created_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS outbox_pending ON outbox (dest, kind, id);
+CREATE TABLE IF NOT EXISTS outbox_sequence (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 0),
+    next_id INTEGER NOT NULL
+);
 ";
 
 #[derive(Debug, Clone)]
@@ -83,8 +87,14 @@ impl Outbox {
     pub fn open(path: &Path, config: OutboxConfig) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open outbox db {}", path.display()))?;
         conn.execute_batch(SCHEMA).context("create outbox schema")?;
+        conn.execute("INSERT OR IGNORE INTO outbox_sequence (singleton, next_id) VALUES (0, 1)", [])
+            .context("seed outbox sequence")?;
         let next_id: i64 = conn
-            .query_row("SELECT COALESCE(MAX(id), 0) + 1 FROM outbox", [], |row| row.get(0))
+            .query_row(
+                "SELECT MAX(next_id, (SELECT COALESCE(MAX(id), 0) + 1 FROM outbox)) FROM outbox_sequence WHERE singleton = 0",
+                [],
+                |row| row.get(0),
+            )
             .context("read outbox next id")?;
         let next_id = u64::try_from(next_id).context("outbox next id out of range")?;
         Ok(Self {
@@ -146,6 +156,14 @@ impl Outbox {
                         ],
                     )
                     .context("insert outbox row")?;
+            }
+            if let Some(last) = rows.iter().map(|row| row.id).max() {
+                transaction
+                    .execute(
+                        "UPDATE outbox_sequence SET next_id = MAX(next_id, ?1) WHERE singleton = 0",
+                        params![i64::try_from(last + 1).context("outbox next id out of i64 range")?],
+                    )
+                    .context("persist outbox sequence")?;
             }
             transaction.commit().context("commit outbox group")?;
         }
@@ -264,6 +282,22 @@ mod tests {
         let pending = second.pending(DEST_HUB, KIND_TELEMETRY, 10);
         assert_eq!(pending.ok().map(|rows| rows.iter().map(|(id, _)| *id).collect::<Vec<_>>()), Some(vec![1, 2]));
         assert_eq!(second.push(DEST_HUB, KIND_TELEMETRY, sample(6)).ok(), Some(3), "ids continue past restart");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ids_stay_monotonic_after_reopening_a_drained_outbox() {
+        let path = scratch("drained");
+        let Ok(first) = Outbox::open(&path, config(1_000_000, 1_000_000)) else { return };
+        for _ in 0..3 {
+            assert!(first.push(DEST_HUB, KIND_TELEMETRY, sample(4)).is_ok());
+        }
+        assert!(first.commit().is_ok());
+        assert_eq!(first.acknowledge(DEST_HUB, KIND_TELEMETRY, 3).ok(), Some(3));
+        drop(first);
+
+        let Ok(second) = Outbox::open(&path, config(1_000_000, 1_000_000)) else { return };
+        assert_eq!(second.push(DEST_HUB, KIND_TELEMETRY, sample(4)).ok(), Some(4));
         let _ = std::fs::remove_file(&path);
     }
 

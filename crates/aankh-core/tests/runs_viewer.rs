@@ -10,11 +10,8 @@ use futures_util::StreamExt;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
-use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio_tungstenite::MaybeTlsStream;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use aankh_core::hub_state::HubState;
@@ -30,6 +27,7 @@ use aankh_core::run::StepOrigin;
 use aankh_core::run::StepRecord;
 use aankh_core::run::StepState;
 use aankh_core::wire::hub;
+use aankh_core::wire::tls;
 use aankh_core::workflow::StepDef;
 use aankh_core::workflow::StepKind;
 use aankh_core::workflow::Workflow;
@@ -40,6 +38,7 @@ use aankh_protocol::Hello;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::RefusalCode;
+use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::SeqState;
 use aankh_protocol::challenge_sign_bytes;
@@ -71,6 +70,14 @@ fn entry(key: &NodeKey, name: &str) -> RosterEntry {
         public_key: key.public_hex(),
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
+        role: Role::Node,
+    }
+}
+
+fn operator_entry(key: &NodeKey, name: &str) -> RosterEntry {
+    RosterEntry {
+        role: Role::Operator,
+        ..entry(key, name)
     }
 }
 
@@ -103,6 +110,7 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
     let identity = hub::HubIdentity {
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
+        key: hub_key.clone(),
     };
     let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
     let (event_tx, _event_rx) = mpsc::unbounded_channel();
@@ -112,7 +120,7 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
         let _shutdown_tx = shutdown_tx;
         let _ = hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx, shutdown_rx).await;
     });
-    Ok(format!("ws://127.0.0.1:{port}"))
+    Ok(tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex()))
 }
 
 async fn send_frame<S>(ws: &mut WebSocketStream<S>, seq: &mut SeqState, node_id: &str, payload: Message) -> Result<()>
@@ -149,8 +157,8 @@ where
     .context("viewer timed out waiting for a frame")?
 }
 
-async fn connect_node(hub_address: &str, key: &NodeKey, name: &str, viewer: bool) -> Result<(WebSocketStream<MaybeTlsStream<TcpStream>>, SeqState)> {
-    let (mut ws, _response) = connect_async::<&str>(hub_address).await.context("connect hub")?;
+async fn connect_node(hub_address: &str, key: &NodeKey, name: &str, viewer: bool) -> Result<(tls::ClientStream, SeqState)> {
+    let mut ws = tls::connect(hub_address, None).await.context("connect hub")?;
     let mut seq = SeqState::default();
     let node_id = key.node_id();
     let mut hello = Hello {
@@ -230,7 +238,7 @@ async fn runs_snapshot_surfaces_states_budgets_and_decisions() -> Result<()> {
     let cockpit_key = NodeKey::generate();
     let cockpit_id = cockpit_key.node_id();
     roster.admit(&entry(&hub_key, "hub-rig")).context("self-admit hub")?;
-    roster.admit(&entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
+    roster.admit(&operator_entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
     let hub_address = start_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
 
     let definition = serde_json::to_string(&gate_workflow()).context("serialize definition")?;
@@ -301,13 +309,14 @@ async fn hitl_resolve_and_reframe_round_trip_over_the_wire() -> Result<()> {
     let cockpit_key = NodeKey::generate();
     let cockpit_id = cockpit_key.node_id();
     roster.admit(&entry(&hub_key, "hub-rig")).context("self-admit hub")?;
-    roster.admit(&entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
+    roster.admit(&operator_entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
 
     let port = free_port()?;
     let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind hub listener")?;
     let identity = hub::HubIdentity {
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
+        key: hub_key.clone(),
     };
     let (dispatch_tx, dispatch_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -325,7 +334,7 @@ async fn hitl_resolve_and_reframe_round_trip_over_the_wire() -> Result<()> {
         let _shutdown_tx = shutdown_tx;
         let _ = hub::serve_with_listener(listener, roster, identity, hub_state_wire, dispatch_rx, event_tx, shutdown_rx).await;
     });
-    let hub_address = format!("ws://127.0.0.1:{port}");
+    let hub_address = tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex());
 
     let run_id = engine.submit(&gate_workflow()).context("submit gate run")?;
     let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;

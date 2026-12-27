@@ -24,8 +24,14 @@ pub fn version_major(version: u32) -> u32 {
     version >> 16
 }
 
+pub const MAX_EPOCH_JUMP: u64 = 1024;
+
 pub fn is_stale_epoch(envelope_epoch: u64, known_epoch: u64) -> bool {
     known_epoch > 0 && envelope_epoch < known_epoch
+}
+
+pub fn is_implausible_epoch(envelope_epoch: u64, known_epoch: u64) -> bool {
+    envelope_epoch > known_epoch.saturating_add(MAX_EPOCH_JUMP)
 }
 
 #[derive(Debug, Default)]
@@ -163,6 +169,27 @@ pub struct RosterEntry {
     pub name: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Node,
+    Operator,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Role::Node => "node",
+            Role::Operator => "operator",
+        }
+    }
+
+    pub fn parse(text: &str) -> Self {
+        if text == "operator" { Role::Operator } else { Role::Node }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +199,7 @@ pub struct Admit {
     pub name: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -384,6 +412,7 @@ pub struct StepDispatch {
     pub run_id: String,
     pub step_id: String,
     pub attempt: u32,
+    pub dispatch_id: String,
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
@@ -400,6 +429,7 @@ pub struct StepResult {
     pub run_id: String,
     pub step_id: String,
     pub attempt: u32,
+    pub dispatch_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -739,6 +769,7 @@ mod tests {
                         public_key: "cd".repeat(32),
                         name: Some("hub-rig".to_owned()),
                         tags: vec![],
+                        role: Role::Operator,
                     }],
                 }),
             },

@@ -313,7 +313,7 @@ async fn forward(shared: &Arc<Shared>, path: &str, body: Bytes, request_id: Stri
 
     let start = Instant::now();
     let request = shared
-        .engine_request(reqwest::Method::POST, path)
+        .engine_work_request(reqwest::Method::POST, path)
         .header(CONTENT_TYPE, "application/json")
         .body(body);
     let response = match request.send().await {

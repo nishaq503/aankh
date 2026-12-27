@@ -38,6 +38,7 @@ def parse_args():
     parser.add_argument("--router", action="store_true", help="llama.cpp router mode")
     parser.add_argument("--stream-chunks", type=int, default=5)
     parser.add_argument("--stream-delay", type=float, default=0.05)
+    parser.add_argument("--completion-delay", type=float, default=0.05)
     parser.add_argument("--load-delay", type=float, default=1.0)
     parser.add_argument("--kv-used", type=int, default=4096)
     parser.add_argument("--kv-capacity", type=int, default=8192)
@@ -490,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
             if streaming:
                 self._stream_completion()
             else:
-                time.sleep(0.05)
+                time.sleep(ARGS.completion_delay)
                 payload = {
                     "id": "chatcmpl-fake",
                     "object": "chat.completion",
@@ -591,6 +592,8 @@ def resolve_port():
 
 def main():
     global ARGS, PORT, ENGINE
+    if "AANKH_ADAPTER_TOKEN" in os.environ:
+        sys.exit("adapter token inherited by the engine")
     ARGS = parse_args()
     ENGINE = ARGS.engine
     signal.signal(signal.SIGTERM, handle_sigterm)

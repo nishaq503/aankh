@@ -18,21 +18,26 @@ use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use aankh_core::hub_state::HubSnapshot;
 use aankh_core::identity::NodeKey;
 use aankh_core::wire;
+use aankh_core::wire::storage::CasOutcome;
+use aankh_core::wire::storage::ReplicateOutcome;
+use aankh_core::wire::tls;
 use aankh_protocol::Auth;
 use aankh_protocol::Challenge;
 use aankh_protocol::Envelope;
 use aankh_protocol::Hello;
 use aankh_protocol::HubCurrentHub;
+use aankh_protocol::HubRecord;
 use aankh_protocol::HubReplicate;
+use aankh_protocol::MAX_EPOCH_JUMP;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::RefusalCode;
+use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::RunArtifact;
 use aankh_protocol::RunProvenance;
@@ -43,6 +48,8 @@ use aankh_protocol::WeightPut;
 use aankh_protocol::WeightUse;
 use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::hello_sign_bytes;
+
+const CLIENT_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn scratch_dir(name: &str) -> Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("aankh-storage-{name}-{}", std::process::id()));
@@ -57,7 +64,25 @@ fn entry(key: &NodeKey, name: &str) -> RosterEntry {
         public_key: key.public_hex(),
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
+        role: Role::Node,
     }
+}
+
+fn empty_snapshot(registry: Vec<RosterEntry>) -> Result<String> {
+    let snapshot = HubSnapshot {
+        registry,
+        tiers: Vec::new(),
+        role_mappings: Vec::new(),
+        role_migrations: Vec::new(),
+        runs: Vec::new(),
+        decisions: Vec::new(),
+        exchanges: Vec::new(),
+        high_water: Vec::new(),
+        rollups: Vec::new(),
+        telemetry_durable: Vec::new(),
+        workflow_defs: Vec::new(),
+    };
+    serde_json::to_string(&snapshot).context("serialize the snapshot")
 }
 
 struct StorageRig {
@@ -72,22 +97,23 @@ async fn start_storage(root: &Path, name: &str) -> Result<StorageRig> {
     let store = Arc::new(wire::storage::StorageStore::open(&wire::storage::db_path(&data_dir)).context("open the storage store")?);
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("bind the storage listener")?;
     let port = listener.local_addr().context("the storage address")?.port();
-    let address = format!("ws://127.0.0.1:{port}");
+    let storage_key = NodeKey::generate();
+    let address = tls::format_address(&format!("127.0.0.1:{port}"), &storage_key.public_hex());
     let store_task = Arc::clone(&store);
     let task = tokio::spawn(async move {
-        let _ = wire::storage::serve(listener, store_task).await;
+        let _ = wire::storage::serve(listener, store_task, &storage_key).await;
     });
     Ok(StorageRig { address, store, task })
 }
 
 struct RawClient {
-    ws: WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    ws: tls::ClientStream,
     seq: SeqState,
     node_id: String,
 }
 
 async fn raw_client(address: &str, key: &NodeKey) -> Result<RawClient> {
-    let (mut ws, _response) = connect_async::<&str>(address).await.context("dial storage")?;
+    let mut ws = tls::connect(address, None).await.context("dial storage")?;
     let node_id = key.node_id();
     let mut seq = SeqState::default();
     let mut hello = Hello {
@@ -157,123 +183,244 @@ async fn respond(client: &mut RawClient) -> Result<Message> {
 }
 
 #[tokio::test]
-async fn stray_machine_is_refused_on_the_data_plane_while_the_roster_is_empty() -> Result<()> {
+async fn stray_machine_is_refused_everywhere_until_a_hub_bootstraps_the_roster() -> Result<()> {
     let root = scratch_dir("gating")?;
     let storage = start_storage(&root, "gating").await?;
     let hub_key = NodeKey::generate();
     let peer_key = NodeKey::generate();
     let stray_key = NodeKey::generate();
+    storage.store.set_hub_ids([hub_key.node_id()]);
 
-    let data_plane_requests = [
-        Message::WeightGet(WeightGet {
-            model: "m".to_owned(),
-            offset: 0,
-        }),
-        Message::WeightPut(WeightPut {
-            model: "m".to_owned(),
-            bytes: String::new(),
-            size_bytes: 0,
-            seq: 0,
-            chunks: 1,
-        }),
-        Message::WeightUse(WeightUse {
-            model: "m".to_owned(),
-            in_use: true,
-        }),
-        Message::RunProvenance(RunProvenance {
-            run_id: "r".to_owned(),
-            events: Vec::new(),
-        }),
+    let requests = [
+        (
+            Message::WeightGet(WeightGet {
+                model: "m".to_owned(),
+                offset: 0,
+            }),
+            RefusalCode::NotAdmitted,
+        ),
+        (
+            Message::WeightPut(WeightPut {
+                model: "m".to_owned(),
+                bytes: String::new(),
+                size_bytes: 0,
+                seq: 0,
+                chunks: 1,
+            }),
+            RefusalCode::NotAdmitted,
+        ),
+        (
+            Message::WeightUse(WeightUse {
+                model: "m".to_owned(),
+                in_use: true,
+            }),
+            RefusalCode::NotAdmitted,
+        ),
+        (Message::HubDiscover, RefusalCode::NotAdmitted),
+        (Message::HubStateRequest, RefusalCode::NotAuthorized),
+        (
+            Message::HubReplicate(HubReplicate {
+                epoch: 1,
+                address: "wss://127.0.0.1:9".to_owned(),
+                snapshot_json: empty_snapshot(vec![entry(&stray_key, "stray")])?,
+            }),
+            RefusalCode::NotAuthorized,
+        ),
+        (
+            Message::RunProvenance(RunProvenance {
+                run_id: "r".to_owned(),
+                events: Vec::new(),
+            }),
+            RefusalCode::NotAuthorized,
+        ),
+        (
+            Message::RunTranscript(RunTranscript {
+                run_id: "r".to_owned(),
+                step_id: "s".to_owned(),
+                attempt: 1,
+                content: String::new(),
+            }),
+            RefusalCode::NotAuthorized,
+        ),
+        (
+            Message::RunArtifact(RunArtifact {
+                run_id: "r".to_owned(),
+                path: "f".to_owned(),
+                bytes: String::new(),
+            }),
+            RefusalCode::NotAuthorized,
+        ),
+    ];
+    for (payload, expected) in requests {
+        let mut stray = raw_client(&storage.address, &stray_key).await?;
+        let label = format!("{payload:?}");
+        request(&mut stray, payload).await?;
+        let Message::Refused(refused) = respond(&mut stray).await? else {
+            anyhow::bail!("{label} from a stray machine must be refused");
+        };
+        ensure!(refused.code == expected, "{label} refused with {}", refused.code);
+    }
+
+    let swap = wire::storage::cas_record(
+        &storage.address,
+        &stray_key,
+        0,
+        &HubRecord {
+            node_id: stray_key.node_id(),
+            address: "wss://127.0.0.1:9".to_owned(),
+            epoch: 1,
+        },
+        CLIENT_TIMEOUT,
+    )
+    .await?;
+    ensure!(swap == CasOutcome::Refused(RefusalCode::NotAuthorized), "stray CAS: {swap:?}");
+    ensure!(storage.store.hub_record()?.is_none(), "a stray must not claim the hub record");
+    ensure!(storage.store.roster()?.is_empty(), "a stray must not seed the roster");
+
+    let mut hub = raw_client(&storage.address, &hub_key).await?;
+    request(&mut hub, Message::HubDiscover).await?;
+    let Message::HubCurrentHub(HubCurrentHub { record }) = respond(&mut hub).await? else {
+        anyhow::bail!("discovery must answer a hub-eligible machine");
+    };
+    ensure!(record.is_none(), "fresh storage must hold no hub record: {record:?}");
+
+    let snapshot_json = empty_snapshot(vec![entry(&hub_key, "hub"), entry(&peer_key, "peer")])?;
+    let outcome = wire::storage::replicate(&storage.address, &hub_key, 1, "wss://127.0.0.1:9", &snapshot_json, CLIENT_TIMEOUT).await?;
+    ensure!(outcome == ReplicateOutcome::Replicated(1), "bootstrap replication: {outcome:?}");
+
+    let missing = wire::storage::weight_get(&storage.address, &peer_key, "missing", CLIENT_TIMEOUT).await?;
+    ensure!(missing.is_none(), "an admitted weight fetch must be answered after replication");
+    let stray = wire::storage::weight_get(&storage.address, &stray_key, "missing", CLIENT_TIMEOUT).await;
+    ensure!(stray.is_err(), "a stray stays out of a populated roster");
+
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn admitted_non_hub_member_cannot_touch_hub_state_or_runs() -> Result<()> {
+    let root = scratch_dir("member")?;
+    let storage = start_storage(&root, "member").await?;
+    let hub_key = NodeKey::generate();
+    let member_key = NodeKey::generate();
+    storage.store.set_hub_ids([hub_key.node_id()]);
+    let snapshot_json = empty_snapshot(vec![entry(&hub_key, "hub"), entry(&member_key, "member")])?;
+    let outcome = wire::storage::replicate(&storage.address, &hub_key, 1, "wss://127.0.0.1:9", &snapshot_json, CLIENT_TIMEOUT).await?;
+    ensure!(outcome == ReplicateOutcome::Replicated(1), "bootstrap replication: {outcome:?}");
+    let record = storage.store.hub_record()?;
+
+    let replicated = wire::storage::replicate(&storage.address, &member_key, 2, "wss://127.0.0.1:10", &snapshot_json, CLIENT_TIMEOUT).await?;
+    ensure!(
+        replicated == ReplicateOutcome::Refused(RefusalCode::NotAuthorized),
+        "member replication: {replicated:?}"
+    );
+    let swap = wire::storage::cas_record(
+        &storage.address,
+        &member_key,
+        1,
+        &HubRecord {
+            node_id: member_key.node_id(),
+            address: "wss://127.0.0.1:10".to_owned(),
+            epoch: 2,
+        },
+        CLIENT_TIMEOUT,
+    )
+    .await?;
+    ensure!(swap == CasOutcome::Refused(RefusalCode::NotAuthorized), "member CAS: {swap:?}");
+    let fetched = wire::storage::fetch_state(&storage.address, &member_key, CLIENT_TIMEOUT).await;
+    ensure!(fetched.is_err(), "a member must not fetch hub state");
+    let mut member = raw_client(&storage.address, &member_key).await?;
+    request(
+        &mut member,
         Message::RunTranscript(RunTranscript {
             run_id: "r".to_owned(),
             step_id: "s".to_owned(),
             attempt: 1,
-            content: String::new(),
-        }),
-        Message::RunArtifact(RunArtifact {
-            run_id: "r".to_owned(),
-            path: "f".to_owned(),
-            bytes: String::new(),
-        }),
-    ];
-    for payload in data_plane_requests {
-        let mut stray = raw_client(&storage.address, &stray_key).await?;
-        request(&mut stray, payload).await?;
-        let Message::Refused(refused) = respond(&mut stray).await? else {
-            anyhow::bail!("the data plane must answer a stray machine while the roster is empty");
-        };
-        ensure!(
-            refused.code == RefusalCode::NotAdmitted,
-            "stray data-plane refusal must be NotAdmitted, got {}",
-            refused.code
-        );
-    }
-
-    let mut stray = raw_client(&storage.address, &stray_key).await?;
-    request(&mut stray, Message::HubDiscover).await?;
-    let Message::HubCurrentHub(HubCurrentHub { record }) = respond(&mut stray).await? else {
-        anyhow::bail!("discovery must answer a stray machine");
-    };
-    ensure!(record.is_none(), "fresh storage must hold no hub record: {record:?}");
-
-    let bootstrap = HubSnapshot {
-        registry: vec![entry(&hub_key, "hub"), entry(&peer_key, "peer")],
-        tiers: Vec::new(),
-        role_mappings: Vec::new(),
-        role_migrations: Vec::new(),
-        runs: Vec::new(),
-        decisions: Vec::new(),
-        exchanges: Vec::new(),
-        high_water: Vec::new(),
-        rollups: Vec::new(),
-        telemetry_durable: Vec::new(),
-        workflow_defs: Vec::new(),
-    };
-    let snapshot_json = serde_json::to_string(&bootstrap).context("serialize the bootstrap snapshot")?;
-    request(
-        &mut stray,
-        Message::HubReplicate(HubReplicate {
-            epoch: 1,
-            address: "ws://127.0.0.1:9".to_owned(),
-            snapshot_json,
-        }),
-    )
-    .await?;
-    let Message::HubReplicated(ack) = respond(&mut stray).await? else {
-        anyhow::bail!("the bootstrap replication must pass while the roster is empty");
-    };
-    ensure!(ack.epoch == 1, "bootstrap epoch {}", ack.epoch);
-
-    let mut member = raw_client(&storage.address, &peer_key).await?;
-    request(
-        &mut member,
-        Message::WeightGet(WeightGet {
-            model: "missing".to_owned(),
-            offset: 0,
+            content: "forged".to_owned(),
         }),
     )
     .await?;
     let Message::Refused(refused) = respond(&mut member).await? else {
-        anyhow::bail!("an admitted weight fetch must be answered after replication");
+        anyhow::bail!("a member run write must be refused");
     };
-    ensure!(refused.code == RefusalCode::WeightNotFound, "admitted weight fetch refusal: {}", refused.code);
+    ensure!(refused.code == RefusalCode::NotAuthorized, "member run write: {}", refused.code);
+    ensure!(storage.store.list_runs()?.is_empty(), "a refused run write must not land");
+    ensure!(storage.store.hub_record()? == record, "a member must not move the hub record");
 
-    request(
-        &mut stray,
-        Message::WeightGet(WeightGet {
-            model: "missing".to_owned(),
-            offset: 0,
-        }),
-    )
-    .await?;
-    let Message::Refused(refused) = respond(&mut stray).await? else {
-        anyhow::bail!("a stray weight fetch must be answered");
-    };
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn junk_snapshots_and_implausible_epochs_leave_storage_intact() -> Result<()> {
+    let root = scratch_dir("junk")?;
+    let storage = start_storage(&root, "junk").await?;
+    let hub_key = NodeKey::generate();
+    let other_key = NodeKey::generate();
+    storage.store.set_hub_ids([hub_key.node_id(), other_key.node_id()]);
+    let snapshot_json = empty_snapshot(vec![entry(&hub_key, "hub")])?;
+    let outcome = wire::storage::replicate(&storage.address, &hub_key, 1, "wss://127.0.0.1:9", &snapshot_json, CLIENT_TIMEOUT).await?;
+    ensure!(outcome == ReplicateOutcome::Replicated(1), "bootstrap replication: {outcome:?}");
+    let record = storage.store.hub_record()?;
+    let roster = storage.store.roster()?;
+
+    let junk = wire::storage::replicate(&storage.address, &hub_key, 1, "wss://127.0.0.1:9", "junk", CLIENT_TIMEOUT).await?;
     ensure!(
-        refused.code == RefusalCode::NotAdmitted,
-        "a stray stays out of a populated roster: {}",
-        refused.code
+        junk == ReplicateOutcome::Refused(RefusalCode::Malformed),
+        "a junk snapshot must be refused: {junk:?}"
     );
+    let jump = 1 + MAX_EPOCH_JUMP + 1;
+    let replicated = wire::storage::replicate(&storage.address, &hub_key, jump, "wss://127.0.0.1:9", &snapshot_json, CLIENT_TIMEOUT).await?;
+    ensure!(
+        replicated == ReplicateOutcome::Refused(RefusalCode::StaleAuthority),
+        "implausible replication epoch: {replicated:?}"
+    );
+    let mut next = HubRecord {
+        node_id: hub_key.node_id(),
+        address: "wss://127.0.0.1:9".to_owned(),
+        epoch: jump,
+    };
+    let swap = wire::storage::cas_record(&storage.address, &hub_key, 1, &next, CLIENT_TIMEOUT).await?;
+    ensure!(swap == CasOutcome::Refused(RefusalCode::Malformed), "implausible CAS epoch: {swap:?}");
+    next.epoch = 2;
+    let swap = wire::storage::cas_record(&storage.address, &other_key, 1, &next, CLIENT_TIMEOUT).await?;
+    ensure!(swap == CasOutcome::Refused(RefusalCode::NotAuthorized), "CAS naming another node: {swap:?}");
+
+    ensure!(storage.store.hub_snapshot()? == Some(snapshot_json), "the stored snapshot must be intact");
+    ensure!(storage.store.roster()? == roster, "the stored roster must be intact");
+    ensure!(storage.store.hub_record()? == record, "the hub record must be intact");
+
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_node_cannot_release_another_nodes_pin_or_overwrite_a_weight() -> Result<()> {
+    let root = scratch_dir("pins")?;
+    let storage = start_storage(&root, "pins").await?;
+    let owner = NodeKey::generate();
+    let other = NodeKey::generate();
+    storage.store.set_roster(&[entry(&owner, "owner"), entry(&other, "other")])?;
+    let outbox = Outbox::open(
+        Path::new(":memory:"),
+        OutboxConfig {
+            ram_bytes: 1 << 20,
+            disk_bytes: 1 << 20,
+        },
+    )?;
+    weights::queue_weight_upload(&outbox, "m", b"original", 64)?;
+    ensure!(wire::storage::push_once(&storage.address, &owner, &outbox).await?, "upload failed");
+    wire::storage::weight_use(&storage.address, &owner, "m", true, CLIENT_TIMEOUT).await?;
+    wire::storage::weight_use(&storage.address, &other, "m", false, CLIENT_TIMEOUT).await?;
+    storage.store.set_eviction_floor(1u64 << 62)?;
+    let evicted = storage.store.evict_weights_with(0)?;
+    ensure!(evicted.is_empty(), "another node must not release the pin: {evicted:?}");
+
+    storage.store.set_eviction_floor(0)?;
+    weights::queue_weight_upload(&outbox, "m", b"poisoned", 64)?;
+    wire::storage::push_once(&storage.address, &other, &outbox).await?;
+    let got = wire::storage::weight_get(&storage.address, &owner, "m", CLIENT_TIMEOUT).await?;
+    ensure!(got.as_deref() == Some(&b"original"[..]), "a non-hub upload must not overwrite: {got:?}");
 
     storage.task.abort();
     Ok(())
@@ -404,6 +551,7 @@ async fn run_provenance_flushes_to_the_storage_run_tree() -> Result<()> {
     let storage = start_storage(&root, "provenance").await?;
     let key = NodeKey::generate();
     storage.store.set_roster(&[entry(&key, "up")])?;
+    storage.store.set_hub_ids([key.node_id()]);
     let data_dir = root.join("storage-provenance");
     let outbox = Outbox::open(
         Path::new(":memory:"),
@@ -484,6 +632,7 @@ async fn human_decided_purge_reclaims_storage_and_spares_in_use_pins() -> Result
     let data_dir = root.join("storage-purge");
     let key = NodeKey::generate();
     storage.store.set_roster(&[entry(&key, "up")])?;
+    storage.store.set_hub_ids([key.node_id()]);
     let outbox = Outbox::open(
         Path::new(":memory:"),
         OutboxConfig {
@@ -551,6 +700,12 @@ async fn human_decided_purge_reclaims_storage_and_spares_in_use_pins() -> Result
         !storage.store.purge_run("ghost-run").context("purge unknown run")?,
         "purging an unknown run must report nothing"
     );
+    for reserved in ["", ".", ".."] {
+        ensure!(
+            !storage.store.purge_run(reserved).context("purge reserved run id")?,
+            "run id {reserved:?} must not name a directory outside one run"
+        );
+    }
     ensure!(
         storage.store.purge_weight("in-use-model").context("purge weight")?,
         "an operator purge must override the in-use pin"

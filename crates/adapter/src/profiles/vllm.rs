@@ -25,7 +25,7 @@ fn build_command(spec: &EngineSpec, engine_port: u16) -> std::process::Command {
     if let Some(path) = shared::first_model_path(spec) {
         command.arg("--model").arg(path);
     }
-    command.arg("--port").arg(engine_port.to_string());
+    command.arg("--host").arg(shared::LOOPBACK).arg("--port").arg(engine_port.to_string());
     if let Some(key) = &spec.api_key {
         command.arg("--api-key").arg(key);
     }
@@ -125,6 +125,7 @@ mod tests {
     fn spawn_uses_the_serve_subcommand_with_model_and_port() {
         let command = build_command(&test_spec(), 8000);
         let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|window| window == ["--host", "127.0.0.1"]), "loopback host: {args:?}");
         assert_eq!(command.get_program(), std::path::Path::new("vllm"));
         let serve = args.iter().position(|arg| arg == "serve");
         assert!(serve.is_some(), "serve subcommand injected: {args:?}");

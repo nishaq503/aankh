@@ -99,7 +99,7 @@ async fn generate(shared: &Shared, model: &str, keep_alive: serde_json::Value) -
         "keep_alive": keep_alive,
     });
     let response = shared
-        .engine_request(reqwest::Method::POST, "/api/generate")
+        .engine_work_request(reqwest::Method::POST, "/api/generate")
         .json(&body)
         .send()
         .await

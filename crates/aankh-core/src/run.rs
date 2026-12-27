@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -355,6 +356,9 @@ pub struct StepRecord {
     pub output: Option<String>,
     pub injected: Option<String>,
     pub queued_reason: Option<String>,
+    pub dispatch_id: Option<String>,
+    pub awaiting_refire: bool,
+    pub pending_refire: Option<String>,
 }
 
 impl StepRecord {
@@ -371,6 +375,9 @@ impl StepRecord {
             output: None,
             injected: None,
             queued_reason: None,
+            dispatch_id: None,
+            awaiting_refire: false,
+            pending_refire: None,
         }
     }
 }
@@ -490,8 +497,6 @@ pub fn new_decision_id() -> String {
 
 struct StepRuntime {
     record: StepRecord,
-    awaiting_refire: bool,
-    pending_refire: Option<String>,
     retry_at: Option<SystemTime>,
     orphan_deadline: Option<SystemTime>,
     in_flight: bool,
@@ -503,13 +508,26 @@ impl StepRuntime {
         let in_flight = record.state == StepState::Running && record.node_id.is_some();
         Self {
             record,
-            awaiting_refire: false,
-            pending_refire: None,
             retry_at: None,
             orphan_deadline: None,
             in_flight,
             last_prompt: None,
         }
+    }
+
+    fn requeue(&mut self, injected: Option<String>) {
+        self.record.state = StepState::Queued;
+        self.record.attempts = 0;
+        self.record.iterations += 1;
+        self.record.node_id = None;
+        self.record.port = None;
+        self.record.output = None;
+        self.record.injected = injected;
+        self.record.awaiting_refire = false;
+        self.record.pending_refire = None;
+        self.retry_at = None;
+        self.orphan_deadline = None;
+        self.in_flight = false;
     }
 }
 
@@ -643,7 +661,7 @@ impl RunEngine {
             tokio::select! {
                 event = events.recv() => {
                     match event {
-                        Some(crate::wire::hub::HubEvent::StepResult(result)) => self.apply_result(&result),
+                        Some(crate::wire::hub::HubEvent::StepResult(sender, result)) => self.apply_result(&sender, &result),
                         Some(crate::wire::hub::HubEvent::NodeConnected(node_id)) => self.node_connected(&node_id),
                         Some(crate::wire::hub::HubEvent::NodeDisconnected(node_id)) => self.node_disconnected(&node_id),
                         Some(crate::wire::hub::HubEvent::WeightFetchResult(result)) => {
@@ -709,7 +727,8 @@ impl RunEngine {
                     continue;
                 }
                 for (step_id, step) in &run.steps {
-                    if step.record.state == StepState::Queued && !step.in_flight && step.retry_at.is_none() {
+                    let runnable = step.record.state == StepState::Queued && !step.in_flight && step.retry_at.is_none();
+                    if runnable || step.record.awaiting_refire {
                         queued.push((run_id.clone(), step_id.clone()));
                     }
                 }
@@ -805,7 +824,7 @@ impl RunEngine {
         self.record_retryable_failure(inner, run_id, step_id);
     }
 
-    fn apply_result(&self, result: &StepResult) {
+    fn apply_result(&self, sender: &str, result: &StepResult) {
         let mut inner = lock(&self.inner);
         let known = {
             let Some(run) = inner.runs.get(&result.run_id) else {
@@ -819,9 +838,12 @@ impl RunEngine {
                 warn!(run_id = %result.run_id, step_id = %result.step_id, "step result for unknown step; swallowed");
                 return;
             };
-            step.in_flight && result.attempt == step.record.attempts
+            step.in_flight
+                && step.record.node_id.as_deref() == Some(sender)
+                && step.record.dispatch_id.as_deref() == Some(result.dispatch_id.as_str())
         };
         if !known {
+            warn!(run_id = %result.run_id, step_id = %result.step_id, node_id = %sender, "step result does not match the current dispatch; swallowed");
             return;
         }
         let step_id = result.step_id.clone();
@@ -863,15 +885,9 @@ impl RunEngine {
             let Some(step) = run.steps.get_mut(&step_id) else { return };
             if step.record.state.is_terminal() {
                 false
-            } else if let Some(output) = step.pending_refire.take() {
-                step.record.state = StepState::Queued;
-                step.record.attempts = 0;
-                step.record.iterations += 1;
+            } else if let Some(output) = step.record.pending_refire.take() {
                 run.retry_overrides.remove(&step_id);
-                step.record.injected = Some(output);
-                step.record.port = None;
-                step.record.output = None;
-                step.retry_at = None;
+                step.requeue(Some(output));
                 let _ = self.hub_state.upsert_step(&run_id, &step.record);
                 true
             } else {
@@ -928,6 +944,17 @@ impl RunEngine {
         self.emit_artifact(run_id, step_id, output);
         {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
+            let Some(step) = run.steps.get_mut(step_id) else { return };
+            if let Some(injected) = step.record.pending_refire.take() {
+                run.retry_overrides.remove(step_id);
+                step.requeue(Some(injected));
+                let _ = self.hub_state.upsert_step(run_id, &step.record);
+                self.run_step(inner, run_id, step_id);
+                return;
+            }
+        }
+        {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
             for (index, edge) in run.workflow.edges.iter().enumerate() {
                 if edge.from == step_id
                     && let EdgeKind::Loopback { budget, .. } = &edge.kind
@@ -981,7 +1008,7 @@ impl RunEngine {
             let Some(remaining_after) = remaining_after else { continue };
             fired = true;
             let target_id = target_id.clone();
-            self.fire_loopback_target(inner, run_id, &target_id, output);
+            self.fire_loopback_target(inner, run_id, &target_id, step_id, output);
             if remaining_after == 0 {
                 exhausted = true;
             }
@@ -997,7 +1024,7 @@ impl RunEngine {
         }
         let Some(run) = inner.runs.get_mut(run_id) else { return };
         let Some(step) = run.steps.get_mut(step_id) else { return };
-        step.awaiting_refire = true;
+        step.record.awaiting_refire = true;
         step.record.state = StepState::Running;
         let _ = self.hub_state.upsert_step(run_id, &step.record);
     }
@@ -1008,8 +1035,8 @@ impl RunEngine {
             let Some(step) = run.steps.get_mut(step_id) else { return };
             step.record.state = StepState::Failed;
             step.record.node_id = None;
-            step.awaiting_refire = false;
-            step.pending_refire = None;
+            step.record.awaiting_refire = false;
+            step.record.pending_refire = None;
             step.retry_at = None;
             step.orphan_deadline = None;
             step.record.port = port.map(str::to_owned);
@@ -1050,32 +1077,36 @@ impl RunEngine {
         self.evaluate_outgoing(inner, run_id, step_id);
     }
 
-    fn fire_loopback_target(&self, inner: &mut EngineInner, run_id: &str, target_id: &str, output: &str) {
+    fn fire_loopback_target(&self, inner: &mut EngineInner, run_id: &str, target_id: &str, source_id: &str, output: &str) {
+        let path = {
+            let Some(run) = inner.runs.get(run_id) else { return };
+            let Some(step) = run.steps.get(target_id) else { return };
+            if !matches!(step.record.state, StepState::Completed | StepState::Running | StepState::Queued) {
+                return;
+            }
+            steps_between(&run.workflow, target_id, source_id)
+        };
+        for step_id in path {
+            self.reset_path_step(inner, run_id, &step_id);
+        }
         let requeue = {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
             let Some(step) = run.steps.get_mut(target_id) else { return };
             match step.record.state {
                 StepState::Completed => {
-                    step.record.state = StepState::Queued;
-                    step.record.attempts = 0;
-                    step.record.iterations += 1;
                     run.retry_overrides.remove(target_id);
-                    step.record.injected = Some(output.to_owned());
-                    step.record.port = None;
-                    step.record.output = None;
-                    step.awaiting_refire = false;
-                    step.pending_refire = None;
-                    step.retry_at = None;
+                    step.requeue(Some(output.to_owned()));
                     let _ = self.hub_state.upsert_step(run_id, &step.record);
                     true
                 }
-                StepState::Running if step.awaiting_refire => {
+                StepState::Running if step.record.awaiting_refire => {
                     step.record.injected = Some(output.to_owned());
                     let _ = self.hub_state.upsert_step(run_id, &step.record);
                     false
                 }
                 StepState::Running => {
-                    step.pending_refire = Some(output.to_owned());
+                    step.record.pending_refire = Some(output.to_owned());
+                    let _ = self.hub_state.upsert_step(run_id, &step.record);
                     false
                 }
                 StepState::Queued => {
@@ -1089,6 +1120,41 @@ impl RunEngine {
         if requeue {
             let target_id = target_id.to_owned();
             self.run_step(inner, run_id, &target_id);
+        }
+    }
+
+    fn reset_path_step(&self, inner: &mut EngineInner, run_id: &str, step_id: &str) {
+        let Some(run) = inner.runs.get_mut(run_id) else { return };
+        let workers: Vec<String> = run
+            .steps
+            .iter()
+            .filter(|(_, step)| step.record.pool_id.as_deref() == Some(step_id))
+            .map(|(worker_id, _)| worker_id.clone())
+            .collect();
+        for worker_id in &workers {
+            run.steps.remove(worker_id);
+            if let Err(error) = self.hub_state.delete_step(run_id, worker_id) {
+                warn!(run_id = %run_id, step_id = %worker_id, %error, "step row delete failed");
+            }
+        }
+        let Some(step) = run.steps.get_mut(step_id) else { return };
+        if step.record.state == StepState::Queued {
+            return;
+        }
+        run.retry_overrides.remove(step_id);
+        step.requeue(None);
+        let _ = self.hub_state.upsert_step(run_id, &step.record);
+        run.decisions.retain(|decision_id, tracked| {
+            if tracked.step_id.as_deref() != Some(step_id) {
+                return true;
+            }
+            if let Err(error) = self.hub_state.close_decision(decision_id, Resolution::Superseded) {
+                warn!(decision_id = %decision_id, %error, "loopback decision close failed");
+            }
+            false
+        });
+        for assignments in inner.in_flight_by_node.values_mut() {
+            assignments.retain(|(rid, sid)| !(rid == run_id && (sid == step_id || workers.contains(sid))));
         }
     }
 
@@ -1147,8 +1213,8 @@ impl RunEngine {
             } else {
                 step.record.state = StepState::Skipped;
                 step.record.node_id = None;
-                step.awaiting_refire = false;
-                step.pending_refire = None;
+                step.record.awaiting_refire = false;
+                step.record.pending_refire = None;
                 step.retry_at = None;
                 step.orphan_deadline = None;
                 let _ = self.hub_state.upsert_step(run_id, &step.record);
@@ -1183,20 +1249,14 @@ impl RunEngine {
         let refire = {
             let Some(run) = inner.runs.get(run_id) else { return };
             let Some(step) = run.steps.get(step_id) else { return };
-            step.awaiting_refire && !step.record.state.is_terminal() && !step.in_flight && Self::deps_satisfied(run, step_id)
+            step.record.awaiting_refire && !step.record.state.is_terminal() && !step.in_flight && Self::deps_satisfied(run, step_id)
         };
         if refire {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
             let Some(step) = run.steps.get_mut(step_id) else { return };
-            step.awaiting_refire = false;
-            step.record.state = StepState::Queued;
-            step.record.attempts = 0;
-            step.record.iterations += 1;
             run.retry_overrides.remove(step_id);
-            step.record.port = None;
-            step.record.output = None;
-            step.retry_at = None;
-            step.orphan_deadline = None;
+            let injected = step.record.injected.take();
+            step.requeue(injected);
             let _ = self.hub_state.upsert_step(run_id, &step.record);
         }
         let actionable = {
@@ -1328,10 +1388,12 @@ impl RunEngine {
             return;
         };
         let (placement, model, source) = routed;
+        let dispatch_id = random_hex();
         let attempt = {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
             let Some(step) = run.steps.get_mut(step_id) else { return };
             step.record.attempts += 1;
+            step.record.dispatch_id = Some(dispatch_id.clone());
             step.record.state = StepState::Running;
             step.record.node_id = Some(placement.node_id.clone());
             step.record.queued_reason = None;
@@ -1388,6 +1450,7 @@ impl RunEngine {
             run_id: run_id.to_owned(),
             step_id: step_id.to_owned(),
             attempt,
+            dispatch_id,
             prompt,
             context,
             model,
@@ -1501,7 +1564,7 @@ impl RunEngine {
             .steps
             .iter()
             .filter(|(step_id, step)| {
-                if step.record.state != StepState::Queued {
+                if step.record.state != StepState::Queued && !step.record.awaiting_refire {
                     return false;
                 }
                 let branches = run.workflow.incoming_branches(step_id);
@@ -1519,6 +1582,7 @@ impl RunEngine {
         for step_id in inactive {
             if let Some(step) = run.steps.get_mut(&step_id) {
                 step.record.state = StepState::Inactive;
+                step.record.awaiting_refire = false;
                 info!(run_id = %run_id, step_id = %step_id, "branch target inactive: condition never met");
                 let _ = self.hub_state.upsert_step(run_id, &step.record);
             }
@@ -1624,7 +1688,7 @@ impl RunEngine {
             step.record.node_id = None;
             step.retry_at = None;
             step.orphan_deadline = None;
-            step.awaiting_refire = false;
+            step.record.awaiting_refire = false;
             let _ = self.hub_state.upsert_step(run_id, &step.record);
             if run.state == RunState::Running || run.state == RunState::Queued {
                 run.state = RunState::AwaitingDecision;
@@ -1820,8 +1884,8 @@ impl RunEngine {
                 if let Some(step) = run.steps.get_mut(&step_id) {
                     step.record.state = StepState::Cancelled;
                     step.in_flight = false;
-                    step.awaiting_refire = false;
-                    step.pending_refire = None;
+                    step.record.awaiting_refire = false;
+                    step.record.pending_refire = None;
                     step.retry_at = None;
                     step.orphan_deadline = None;
                     let _ = self.hub_state.upsert_step(run_id, &step.record);
@@ -1867,8 +1931,8 @@ impl RunEngine {
                     step.record.output = None;
                     step.record.injected = None;
                     step.record.node_id = None;
-                    step.awaiting_refire = false;
-                    step.pending_refire = None;
+                    step.record.awaiting_refire = false;
+                    step.record.pending_refire = None;
                     step.retry_at = None;
                     step.orphan_deadline = None;
                     let _ = self.hub_state.upsert_step(run_id, &step.record);
@@ -1983,8 +2047,8 @@ impl RunEngine {
                     step.record.injected = None;
                     step.record.node_id = None;
                     step.in_flight = false;
-                    step.awaiting_refire = false;
-                    step.pending_refire = None;
+                    step.record.awaiting_refire = false;
+                    step.record.pending_refire = None;
                     step.retry_at = None;
                     step.orphan_deadline = None;
                     let _ = self.hub_state.upsert_step(run_id, &step.record);
@@ -2064,7 +2128,7 @@ impl RunEngine {
                 step.record.injected = Some(context);
                 step.retry_at = None;
                 step.orphan_deadline = None;
-                step.awaiting_refire = false;
+                step.record.awaiting_refire = false;
                 let _ = self.hub_state.upsert_step(run_id, &step.record);
                 true
             } else {
@@ -2237,6 +2301,32 @@ pub fn initial_budgets(classified: &ClassifiedWorkflow) -> Vec<(usize, u32)> {
             _ => None,
         })
         .collect()
+}
+
+fn steps_between(workflow: &ClassifiedWorkflow, target: &str, source: &str) -> Vec<String> {
+    let downstream = reachable(workflow, target, |edge| (&edge.from, &edge.to));
+    let upstream = reachable(workflow, source, |edge| (&edge.to, &edge.from));
+    workflow
+        .steps
+        .iter()
+        .map(|step| step.id.as_str())
+        .filter(|id| *id != target && *id != source && downstream.contains(id) && upstream.contains(id))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn reachable<'a>(workflow: &'a ClassifiedWorkflow, start: &'a str, ends: fn(&'a ClassifiedEdge) -> (&'a str, &'a str)) -> HashSet<&'a str> {
+    let mut seen = HashSet::new();
+    let mut frontier = vec![start];
+    while let Some(id) = frontier.pop() {
+        for edge in workflow.edges.iter().filter(|edge| !matches!(edge.kind, EdgeKind::Loopback { .. })) {
+            let (near, far) = ends(edge);
+            if near == id && seen.insert(far) {
+                frontier.push(far);
+            }
+        }
+    }
+    seen
 }
 
 fn load_runtime(loaded: &LoadedRun) -> Result<RunRuntime> {

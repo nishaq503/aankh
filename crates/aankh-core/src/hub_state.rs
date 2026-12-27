@@ -33,6 +33,7 @@ use crate::telemetry::RollupRow;
 use crate::telemetry::SampleRow;
 use crate::telemetry::SeriesRow;
 use aankh_protocol::RosterEntry;
+use aankh_protocol::Role;
 use aankh_protocol::SourceSpec;
 use aankh_protocol::telemetry::HighWaterMark;
 use aankh_protocol::telemetry::SamplePayload;
@@ -49,7 +50,8 @@ CREATE TABLE IF NOT EXISTS registry (
     public_key TEXT NOT NULL,
     name TEXT,
     tags TEXT NOT NULL,
-    admitted_ms INTEGER NOT NULL
+    admitted_ms INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'node'
 );
 CREATE TABLE IF NOT EXISTS lab_tiers (
     tier TEXT PRIMARY KEY
@@ -86,6 +88,9 @@ CREATE TABLE IF NOT EXISTS run_steps (
     output TEXT,
     injected TEXT,
     queued_reason TEXT,
+    dispatch_id TEXT,
+    awaiting_refire INTEGER NOT NULL DEFAULT 0,
+    pending_refire TEXT,
     PRIMARY KEY (run_id, step_id)
 );
 CREATE TABLE IF NOT EXISTS run_loop_budgets (
@@ -236,7 +241,6 @@ impl HubState {
         let conn = Connection::open(path).with_context(|| format!("open hub state db {}", path.display()))?;
         conn.execute_batch(SCHEMA).context("create hub state schema")?;
         crate::telemetry::apply_schema(&conn)?;
-        migrate_columns(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -245,13 +249,14 @@ impl HubState {
         let tags_json = serde_json::to_string(&entry.tags).context("serialize registry tags")?;
         let admitted_ms = i64::try_from(now_ms()).context("now out of i64 range")?;
         conn.execute(
-            "INSERT INTO registry (node_id, public_key, name, tags, admitted_ms) VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO registry (node_id, public_key, name, tags, admitted_ms, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(node_id) DO UPDATE SET
                 public_key = excluded.public_key,
                 name = excluded.name,
                 tags = excluded.tags,
-                admitted_ms = excluded.admitted_ms",
-            params![entry.node_id, entry.public_key, entry.name, tags_json, admitted_ms],
+                admitted_ms = excluded.admitted_ms,
+                role = excluded.role",
+            params![entry.node_id, entry.public_key, entry.name, tags_json, admitted_ms, entry.role.as_str()],
         )
         .with_context(|| format!("record admission for {}", entry.node_id))?;
         Ok(())
@@ -265,27 +270,7 @@ impl HubState {
     }
 
     pub fn registry_entries(&self) -> Result<Vec<RosterEntry>> {
-        let conn = lock(&self.conn);
-        let mut stmt = conn
-            .prepare("SELECT node_id, public_key, name, tags FROM registry ORDER BY node_id")
-            .context("prepare registry scan")?;
-        let rows = stmt
-            .query_map([], |row| {
-                let tags_json: String = row.get(3)?;
-                let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
-                Ok(RosterEntry {
-                    node_id: row.get(0)?,
-                    public_key: row.get(1)?,
-                    name: row.get(2)?,
-                    tags,
-                })
-            })
-            .context("scan registry")?;
-        let mut entries = Vec::new();
-        for entry in rows {
-            entries.push(entry.context("read registry entry")?);
-        }
-        Ok(entries)
+        read_registry(&lock(&self.conn))
     }
 
     pub fn record_telemetry_batch(&self, node_id: &str, samples: &[(u64, SamplePayload)]) -> Result<u64> {
@@ -842,7 +827,7 @@ impl HubState {
     pub fn snapshot(&self) -> Result<HubSnapshot> {
         let conn = lock(&self.conn);
         Ok(HubSnapshot {
-            registry: snapshot_registry(&conn)?,
+            registry: read_registry(&conn)?,
             tiers: snapshot_tiers(&conn)?,
             role_mappings: snapshot_role_mappings(&conn)?,
             role_migrations: snapshot_role_migrations(&conn)?,
@@ -883,8 +868,8 @@ impl HubState {
             let tags_json = serde_json::to_string(&entry.tags).context("serialize registry tags")?;
             transaction
                 .execute(
-                    "INSERT INTO registry (node_id, public_key, name, tags, admitted_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![entry.node_id, entry.public_key, entry.name, tags_json, now],
+                    "INSERT INTO registry (node_id, public_key, name, tags, admitted_ms, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![entry.node_id, entry.public_key, entry.name, tags_json, now, entry.role.as_str()],
                 )
                 .with_context(|| format!("restore registry entry {}", entry.node_id))?;
         }
@@ -1085,31 +1070,12 @@ fn read_mapping(conn: &Connection, role: &str) -> Result<Vec<RoleMappingEntry>> 
     Ok(entries)
 }
 
-fn migrate_columns(conn: &Connection) -> Result<()> {
-    let has_queued_reason = conn.prepare("SELECT queued_reason FROM run_steps LIMIT 0").is_ok();
-    if !has_queued_reason {
-        conn.execute("ALTER TABLE run_steps ADD COLUMN queued_reason TEXT", [])
-            .context("migrate run_steps queued_reason")?;
-    }
-    let has_role = conn.prepare("SELECT role FROM hitl_decisions LIMIT 0").is_ok();
-    if !has_role {
-        conn.execute("ALTER TABLE hitl_decisions ADD COLUMN role TEXT", [])
-            .context("migrate hitl_decisions role")?;
-    }
-    let has_source_json = conn.prepare("SELECT source_json FROM lab_role_mappings LIMIT 0").is_ok();
-    if !has_source_json {
-        conn.execute("ALTER TABLE lab_role_mappings ADD COLUMN source_json TEXT", [])
-            .context("migrate lab_role_mappings source_json")?;
-    }
-    Ok(())
-}
-
 fn write_step(conn: &Connection, run_id: &str, record: &StepRecord) -> Result<()> {
     let attempts = i64::from(record.attempts);
     let iterations = i64::from(record.iterations);
     conn.execute(
-        "INSERT INTO run_steps (run_id, step_id, origin, pool_id, state, attempts, iterations, node_id, port, output, injected, queued_reason)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        "INSERT INTO run_steps (run_id, step_id, origin, pool_id, state, attempts, iterations, node_id, port, output, injected, queued_reason, dispatch_id, awaiting_refire, pending_refire)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(run_id, step_id) DO UPDATE SET
             origin = excluded.origin,
             pool_id = excluded.pool_id,
@@ -1120,7 +1086,10 @@ fn write_step(conn: &Connection, run_id: &str, record: &StepRecord) -> Result<()
             port = excluded.port,
             output = excluded.output,
             injected = excluded.injected,
-            queued_reason = excluded.queued_reason",
+            queued_reason = excluded.queued_reason,
+            dispatch_id = excluded.dispatch_id,
+            awaiting_refire = excluded.awaiting_refire,
+            pending_refire = excluded.pending_refire",
         params![
             run_id,
             record.step_id,
@@ -1134,6 +1103,9 @@ fn write_step(conn: &Connection, run_id: &str, record: &StepRecord) -> Result<()
             record.output,
             record.injected,
             record.queued_reason,
+            record.dispatch_id,
+            record.awaiting_refire,
+            record.pending_refire,
         ],
     )
     .with_context(|| format!("write step {} of run {run_id}", record.step_id))?;
@@ -1143,7 +1115,7 @@ fn write_step(conn: &Connection, run_id: &str, record: &StepRecord) -> Result<()
 fn read_steps(conn: &Connection, run_id: &str) -> Result<Vec<StepRecord>> {
     let mut stmt = conn
         .prepare(
-            "SELECT step_id, origin, pool_id, state, attempts, iterations, node_id, port, output, injected, queued_reason FROM run_steps WHERE run_id = ?1",
+            "SELECT step_id, origin, pool_id, state, attempts, iterations, node_id, port, output, injected, queued_reason, dispatch_id, awaiting_refire, pending_refire FROM run_steps WHERE run_id = ?1",
         )
         .with_context(|| format!("prepare step scan for {run_id}"))?;
     let rows = stmt
@@ -1160,12 +1132,15 @@ fn read_steps(conn: &Connection, run_id: &str) -> Result<Vec<StepRecord>> {
                 row.get::<_, Option<String>>(8)?,
                 row.get::<_, Option<String>>(9)?,
                 row.get::<_, Option<String>>(10)?,
+                row.get::<_, Option<String>>(11)?,
+                row.get::<_, bool>(12)?,
+                row.get::<_, Option<String>>(13)?,
             ))
         })
         .with_context(|| format!("scan steps for {run_id}"))?;
     let mut records = Vec::new();
     for row in rows {
-        let (step_id, origin_text, pool_id, state_text, attempts, iterations, node_id, port, output, injected, queued_reason) =
+        let (step_id, origin_text, pool_id, state_text, attempts, iterations, node_id, port, output, injected, queued_reason, dispatch_id, awaiting_refire, pending_refire) =
             row.with_context(|| format!("read step row for {run_id}"))?;
         let origin = StepOrigin::parse(&origin_text).with_context(|| format!("unknown step origin {origin_text} for {step_id}"))?;
         let state = StepState::parse(&state_text).with_context(|| format!("unknown step state {state_text} for {step_id}"))?;
@@ -1183,6 +1158,9 @@ fn read_steps(conn: &Connection, run_id: &str) -> Result<Vec<StepRecord>> {
             output,
             injected,
             queued_reason,
+            dispatch_id,
+            awaiting_refire,
+            pending_refire,
         });
     }
     Ok(records)
@@ -1285,22 +1263,24 @@ fn append_exchange(conn: &Connection, decision_id: &str, author: ExchangeAuthor,
     Ok(())
 }
 
-fn snapshot_registry(conn: &Connection) -> Result<Vec<RosterEntry>> {
+fn read_registry(conn: &Connection) -> Result<Vec<RosterEntry>> {
     let mut stmt = conn
-        .prepare("SELECT node_id, public_key, name, tags FROM registry ORDER BY node_id")
-        .context("prepare registry snapshot scan")?;
+        .prepare("SELECT node_id, public_key, name, tags, role FROM registry ORDER BY node_id")
+        .context("prepare registry scan")?;
     let rows = stmt
         .query_map([], |row| {
             let tags_json: String = row.get(3)?;
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let role: String = row.get(4)?;
             Ok(RosterEntry {
                 node_id: row.get(0)?,
                 public_key: row.get(1)?,
                 name: row.get(2)?,
                 tags,
+                role: Role::parse(&role),
             })
         })
-        .context("scan registry for snapshot")?;
+        .context("scan registry")?;
     let mut entries = Vec::new();
     for entry in rows {
         entries.push(entry.context("read registry entry")?);

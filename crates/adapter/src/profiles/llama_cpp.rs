@@ -23,7 +23,7 @@ fn build_command(spec: &EngineSpec, engine_port: u16) -> std::process::Command {
     if let Some(path) = shared::first_model_path(spec) {
         command.arg("-m").arg(path);
     }
-    command.arg("--port").arg(engine_port.to_string());
+    command.arg("--host").arg(shared::LOOPBACK).arg("--port").arg(engine_port.to_string());
     if let Some(key) = &spec.api_key {
         command.arg("--api-key").arg(key);
     }
@@ -212,6 +212,7 @@ mod tests {
     fn spawn_injects_model_port_and_api_key_flags() {
         let command = build_command(&test_spec(vec![model("/models/qwen.gguf")], Some("sekret")), 8080);
         let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert!(args.windows(2).any(|window| window == ["--host", "127.0.0.1"]), "loopback host: {args:?}");
         assert_eq!(command.get_program(), std::path::Path::new("llama-server"));
         assert!(args.windows(2).any(|window| window == ["-m", "/models/qwen.gguf"]), "model flag: {args:?}");
         assert!(args.windows(2).any(|window| window == ["--port", "8080"]), "port flag: {args:?}");

@@ -89,7 +89,9 @@ async fn serving_hub_daemon_exits_on_sigterm() -> Result<()> {
     use aankh_core::promotion::save_claim;
     use aankh_core::roster::RosterStore;
     use aankh_core::wire::storage;
+    use aankh_core::wire::tls;
     use aankh_protocol::HubRecord;
+    use aankh_protocol::Role;
     use aankh_protocol::RosterEntry;
     use tokio::net::TcpListener;
 
@@ -99,13 +101,17 @@ async fn serving_hub_daemon_exits_on_sigterm() -> Result<()> {
     let store = std::sync::Arc::new(storage::StorageStore::open(&storage::db_path(&storage_dir)).context("open storage")?);
     let key = NodeKey::generate();
     let hub_port = free_port().context("free port for the hub")?;
+    let hub_address = tls::format_address(&format!("127.0.0.1:{hub_port}"), &key.public_hex());
+    let storage_key = NodeKey::generate();
+    store.set_hub_ids([key.node_id()]);
     let (storage_port, storage_task) = {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("bind storage")?;
         let port = listener.local_addr().context("storage port")?.port();
         let store_task = {
             let store = std::sync::Arc::clone(&store);
+            let serve_key = storage_key.clone();
             tokio::spawn(async move {
-                let _ = storage::serve(listener, store).await;
+                let _ = storage::serve(listener, store, &serve_key).await;
             })
         };
         (port, store_task)
@@ -115,12 +121,13 @@ async fn serving_hub_daemon_exits_on_sigterm() -> Result<()> {
         public_key: key.public_hex(),
         name: Some("serving-hub".to_owned()),
         tags: Vec::new(),
+        role: Role::Operator,
     };
     store.set_roster(std::slice::from_ref(&entry)).context("seed roster")?;
     store
         .set_hub_record(&HubRecord {
             node_id: key.node_id(),
-            address: format!("ws://127.0.0.1:{hub_port}"),
+            address: hub_address.clone(),
             epoch: 1,
         })
         .context("seed hub record")?;
@@ -137,15 +144,16 @@ async fn serving_hub_daemon_exits_on_sigterm() -> Result<()> {
         &data_dir,
         &HubClaim {
             node_id: key.node_id(),
-            address: format!("ws://127.0.0.1:{hub_port}"),
+            address: hub_address,
             epoch: 1,
         },
     )
     .context("save claim")?;
     let config_path = root.join("aankh.toml");
+    let storage_address = tls::format_address(&format!("127.0.0.1:{storage_port}"), &storage_key.public_hex());
     std::fs::write(
         &config_path,
-        format!("[node]\nstorage = \"ws://127.0.0.1:{storage_port}\"\nname = \"serving-hub\"\n\n[hub]\nbind = \"127.0.0.1:{hub_port}\"\n"),
+        format!("[node]\nstorage = \"{storage_address}\"\nname = \"serving-hub\"\n\n[hub]\nbind = \"127.0.0.1:{hub_port}\"\n"),
     )
     .context("write config")?;
 
@@ -178,7 +186,8 @@ fn daemon_exits_on_sigterm_while_gpu_probe_hangs() -> Result<()> {
     let key_path = root.join("node-key");
     NodeKey::generate().save(&key_path).context("save key")?;
     let config_path = root.join("aankh.toml");
-    std::fs::write(&config_path, "[node]\nstorage = \"ws://127.0.0.1:1\"\nname = \"hung-probe\"\n").context("write config")?;
+    let storage_address = aankh_core::wire::tls::format_address("127.0.0.1:1", &NodeKey::generate().public_hex());
+    std::fs::write(&config_path, format!("[node]\nstorage = \"{storage_address}\"\nname = \"hung-probe\"\n")).context("write config")?;
 
     let path = std::env::var("PATH").context("read PATH")?;
     let daemon = Command::new(AANKHD_BIN)

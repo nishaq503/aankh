@@ -29,6 +29,7 @@ use aankh_protocol::telemetry::OsSnapshot;
 use aankh_protocol::telemetry::SamplePayload;
 
 use aankh_protocol::Message;
+use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::StepDispatch;
 use aankh_protocol::StepResult;
@@ -102,6 +103,7 @@ fn register_node(hub_state: &HubState, node_id: &str, name: Option<&str>, tags: 
             public_key: "k".to_owned(),
             name: name.map(str::to_owned),
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
+            role: Role::Node,
         })
         .context("record admission")?;
     Ok(())
@@ -214,7 +216,11 @@ fn connect_node(event_tx: &mpsc::UnboundedSender<HubEvent>, node_id: &str) -> Re
 }
 
 fn send(event_tx: &mpsc::UnboundedSender<HubEvent>, result: StepResult) -> Result<()> {
-    event_tx.send(HubEvent::StepResult(result)).context("send step result")
+    send_from(event_tx, NODE, result)
+}
+
+fn send_from(event_tx: &mpsc::UnboundedSender<HubEvent>, node_id: &str, result: StepResult) -> Result<()> {
+    event_tx.send(HubEvent::StepResult(node_id.to_owned(), result)).context("send step result")
 }
 
 fn ok(dispatch: &StepDispatch, output: &str) -> StepResult {
@@ -222,6 +228,7 @@ fn ok(dispatch: &StepDispatch, output: &str) -> StepResult {
         run_id: dispatch.run_id.clone(),
         step_id: dispatch.step_id.clone(),
         attempt: dispatch.attempt,
+        dispatch_id: dispatch.dispatch_id.clone(),
         output: Some(output.to_owned()),
         port: None,
         error: None,
@@ -235,6 +242,7 @@ fn crash(dispatch: &StepDispatch, error: &str) -> StepResult {
         run_id: dispatch.run_id.clone(),
         step_id: dispatch.step_id.clone(),
         attempt: dispatch.attempt,
+        dispatch_id: dispatch.dispatch_id.clone(),
         output: None,
         port: None,
         error: Some(error.to_owned()),
@@ -592,7 +600,7 @@ async fn hard_pin_forces_node_and_survives_retry() -> Result<()> {
     })?;
     let (node_id, first) = harness.next_dispatch_any().await?;
     ensure!(node_id == NODE_B, "pin ignored: routed to {node_id}");
-    send(&event_tx, crash(&first, "boom"))?;
+    send_from(&event_tx, NODE_B, crash(&first, "boom"))?;
     let (node_id, retry) = harness.next_dispatch_any().await?;
     ensure!(node_id == NODE_B, "retry escaped the pin: routed to {node_id}");
     ensure!(retry.attempt == 2, "retry attempt was {}", retry.attempt);

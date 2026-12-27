@@ -66,12 +66,16 @@ fn write_private_json(path: &Path, value: &serde_json::Value) -> std::io::Result
 
 pub(crate) fn spawn_command(spec: &EngineSpec, config_path: Option<&Path>) -> Result<tokio::process::Child> {
     let config_path = config_path.context("basalt spawn requires the generated config")?;
+    shared::spawn_engine(build_command(spec, config_path), &spec.engine)
+}
+
+fn build_command(spec: &EngineSpec, config_path: &Path) -> std::process::Command {
     let mut command = shared::engine_command(spec.executable.as_deref().unwrap_or(DEFAULT_EXECUTABLE));
-    command.args(&spec.args).arg("--config").arg(config_path);
+    command.args(&spec.args).arg("--config").arg(config_path).arg("--host").arg(shared::LOOPBACK);
     if let Some(key) = &spec.api_key {
         command.arg("--api-key").arg(key);
     }
-    shared::spawn_engine(command, &spec.engine)
+    command
 }
 
 pub(crate) async fn health_probe(shared: &Shared) -> EngineHealth {
@@ -202,6 +206,25 @@ pub(crate) fn extract_timing(value: &serde_json::Value, now_ms: u64) -> Option<R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spawn_binds_loopback_after_operator_args() {
+        let spec = EngineSpec {
+            contract: crate::contract::CONTRACT_VERSION,
+            profile: "basalt".to_owned(),
+            mode: crate::contract::EngineMode::Spawn,
+            engine: "basalt-test".to_owned(),
+            executable: None,
+            args: vec!["--lazy".to_owned()],
+            models: Vec::new(),
+            address: None,
+            api_key: None,
+            ready_timeout_secs: None,
+        };
+        let command = build_command(&spec, Path::new("/tmp/basalt.json"));
+        let args: Vec<String> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args, ["--lazy", "--config", "/tmp/basalt.json", "--host", "127.0.0.1"]);
+    }
 
     #[test]
     fn generated_config_is_version_2_with_hyphenated_max_context() {

@@ -22,12 +22,14 @@ use aankh_core::telemetry::RAW_RETENTION_MS;
 use aankh_core::telemetry::ROLLUP_RETENTION_MS;
 use aankh_core::wire::admin;
 use aankh_core::wire::hub;
+use aankh_core::wire::tls;
 use aankh_protocol::telemetry::OsSnapshot;
 use aankh_protocol::telemetry::SamplePayload;
 
 use aankh_protocol::Admit;
 use aankh_protocol::Message;
 use aankh_protocol::Revoke;
+use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -53,6 +55,7 @@ fn entry(key: &NodeKey, name: &str) -> RosterEntry {
         public_key: key.public_hex(),
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
+        role: Role::Node,
     }
 }
 
@@ -101,6 +104,7 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
     let identity = hub::HubIdentity {
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
+        key: hub_key.clone(),
     };
     let (dispatch_tx, dispatch_rx) = tokio::sync::mpsc::unbounded_channel();
     let (event_tx, _event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -110,7 +114,7 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
         let _shutdown_tx = shutdown_tx;
         let _ = hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx, shutdown_rx).await;
     });
-    Ok(format!("ws://127.0.0.1:{port}"))
+    Ok(tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex()))
 }
 
 #[tokio::test]
@@ -119,7 +123,11 @@ async fn registry_reflects_admissions_and_revocations() -> Result<()> {
     let roster = open_roster(&root)?;
     let hub_state = open_hub_state(&root)?;
     let hub_key = NodeKey::generate();
-    roster.admit(&entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    let operator = RosterEntry {
+        role: Role::Operator,
+        ..entry(&hub_key, "hub-rig")
+    };
+    roster.admit(&operator).context("self-admit hub")?;
     let hub_address = start_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
 
     let newcomer = NodeKey::generate();
@@ -128,6 +136,7 @@ async fn registry_reflects_admissions_and_revocations() -> Result<()> {
         public_key: newcomer.public_hex(),
         name: Some("rig-2".to_owned()),
         tags: vec!["gpu".to_owned()],
+        role: Role::Node,
     });
     let outcome = admin::run_admin(&hub_address, &hub_key, admit, &newcomer_id, TEST_TIMEOUT)
         .await
@@ -307,6 +316,9 @@ async fn snapshot_restore_round_trips_hub_state() -> Result<()> {
     let mut step = StepRecord::new("step-1", StepOrigin::Authored);
     step.state = StepState::Completed;
     step.output = Some("done".to_owned());
+    step.dispatch_id = Some("dispatch-1".to_owned());
+    step.awaiting_refire = true;
+    step.pending_refire = Some("again".to_owned());
     source.insert_step("run-1", &step).context("insert step")?;
     source.save_budgets("run-1", &[(0, 3)]).context("save budgets")?;
     let decision_id = source
