@@ -1,27 +1,4 @@
 #!/usr/bin/env python3
-"""Fake engine for the adapter contract conformance harness.
-
-Presents the control/telemetry shape of one engine profile (--engine) so each of the seven
-v0.1 profiles plus the generic fallback can pass the per-engine acceptance checklist from
-docs/research/engine-control-telemetry-apis.md. Also serves `/__harness/*` endpoints the
-tests drive directly. Stdlib only — no packaging impact, runs under plain `cargo nextest`.
-This is a test double, never a product artifact.
-
-Determinism knobs (all CLI):
-  --engine NAME           engine shape to present (basalt, ollama, llama.cpp, vllm, sglang,
-                          lmstudio, mlx, generic); unknown flags are ignored so the adapter's
-                          per-profile spawn injection (--port, -m, serve, --model, ...) passes through
-  --router                llama.cpp router mode (/models control plane, /v1/models = loaded only)
-  --models alpha,beta     model ids to list (merged with the generated config's models)
-  --load-delay SECONDS    how long a load takes before the model is loaded
-  --stream-chunks N       SSE chunks per streaming completion
-  --stream-delay SECONDS  pause between chunks (gives mid-stream aborts a window)
-  --kv-used / --kv-capacity   canned KV values (basalt token gauges; ratio for vllm/sglang)
-  --slots N               slot row count (drives basalt/llama.cpp request state)
-  --waiting N             vllm:num_requests_waiting gauge value
-  --api-key KEY           require `Authorization: Bearer KEY` on engine APIs
-  --state FILE            JSON written at boot: pid, engines_started (restart counting)
-"""
 
 import argparse
 import json
