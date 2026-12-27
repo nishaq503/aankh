@@ -4,6 +4,11 @@
 
 # aankh
 
+[![CI](https://github.com/nishaq503/aankh/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nishaq503/aankh/actions/workflows/ci.yml)
+[![Rust edition 2024](https://img.shields.io/badge/Rust-2024%20edition-orange?logo=rust)](https://doc.rust-lang.org/edition-guide/rust-2024/index.html)
+[![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri)](https://v2.tauri.app/)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](Cargo.toml)
+
 aankh is a homelab control plane for local LLM inference. It monitors compute nodes and runs multi-agent workflows across the inference engines on those nodes. A headless daemon runs on each machine; a desktop cockpit connects to the hub for monitoring and operations.
 
 The name means "eye" in Urdu and Hindi. The project is implemented in Rust, with a Tauri desktop application and a static HTML, CSS, and JavaScript frontend.
