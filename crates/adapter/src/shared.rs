@@ -44,6 +44,9 @@ const STABLE_UPTIME: Duration = Duration::from_secs(60);
 
 const READY_POLL: Duration = Duration::from_millis(500);
 
+const WATCHDOG_POLL: Duration = Duration::from_secs(2);
+const WATCHDOG_FAILURES: u8 = 3;
+
 const GRACEFUL_SHUTDOWN: Duration = Duration::from_secs(15);
 
 const ENGINE_CALL_TIMEOUT: Duration = Duration::from_secs(2);
@@ -567,7 +570,7 @@ async fn supervise_engine(
                     state.child_running = true;
                     state.ready_since = Some(Instant::now());
                 }
-                match wait_for_exit_or_shutdown(&mut child, &mut shutdown).await {
+                match wait_for_exit_or_shutdown(&shared, &mut child, &mut shutdown).await {
                     ExitOrShutdown::Shutdown => {
                         graceful_stop(&mut child).await;
                         return;
@@ -576,6 +579,10 @@ async fn supervise_engine(
                         let code = status.code();
                         shared.diag.record_exit(exit_info(status));
                         tracing::warn!(engine = %shared.spec.engine, code, "engine exited");
+                    }
+                    ExitOrShutdown::Unresponsive => {
+                        tracing::warn!(engine = %shared.spec.engine, "engine watchdog detected an unresponsive process");
+                        graceful_stop(&mut child).await;
                     }
                 }
                 let mut state = lock(&shared.state);
@@ -683,17 +690,26 @@ async fn wait_ready(shared: &Shared, child: &mut tokio::process::Child, shutdown
 
 enum ExitOrShutdown {
     Exited(ExitStatus),
+    Unresponsive,
     Shutdown,
 }
 
-async fn wait_for_exit_or_shutdown(child: &mut tokio::process::Child, shutdown: &mut watch::Receiver<bool>) -> ExitOrShutdown {
-    let mut interval = tokio::time::interval(Duration::from_millis(250));
+async fn wait_for_exit_or_shutdown(shared: &Shared, child: &mut tokio::process::Child, shutdown: &mut watch::Receiver<bool>) -> ExitOrShutdown {
+    let mut interval = tokio::time::interval(WATCHDOG_POLL);
+    let mut failures = 0u8;
     loop {
         tokio::select! {
             _ = shutdown.changed() => return ExitOrShutdown::Shutdown,
             _ = interval.tick() => {
                 if let Ok(Some(status)) = child.try_wait() {
                     return ExitOrShutdown::Exited(status);
+                }
+                match query_engine_health(shared).await {
+                    EngineHealth::Unreachable => {
+                        failures += 1;
+                        if failures >= WATCHDOG_FAILURES { return ExitOrShutdown::Unresponsive; }
+                    }
+                    EngineHealth::Ready | EngineHealth::Loading(_) => failures = 0,
                 }
             }
         }

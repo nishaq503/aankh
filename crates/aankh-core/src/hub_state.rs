@@ -674,6 +674,56 @@ impl HubState {
         }
     }
 
+    pub fn pending_decisions(&self, run_id: &str) -> Result<Vec<HitlDecision>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare(&format!(
+                "{DECISION_COLS} WHERE run_id = ?1 AND state IN ('open', 'resolved') ORDER BY created_ms"
+            ))
+            .with_context(|| format!("prepare pending decision scan for {run_id}"))?;
+        let rows = stmt.query_map(params![run_id], read_decision_row).context("scan pending decisions")?;
+        let mut decisions = Vec::new();
+        for row in rows {
+            decisions.push(build_decision(row.with_context(|| format!("read pending decision for {run_id}"))?)?);
+        }
+        Ok(decisions)
+    }
+
+    pub fn replace_run_definition(&self, run_id: &str, definition: &str, records: &[StepRecord], budgets: &[(usize, u32)], decision_id: &str) -> Result<()> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction().context("begin recovery edit")?;
+        let updated = tx
+            .execute(
+                "UPDATE runs SET definition_json = ?2, state = 'running', updated_ms = ?3 WHERE run_id = ?1",
+                params![run_id, definition, i64::try_from(now_ms()).context("now out of range")?],
+            )
+            .context("update recovery definition")?;
+        ensure!(updated == 1, "recovery run not found: {run_id}");
+        tx.execute("DELETE FROM run_steps WHERE run_id = ?1", params![run_id])
+            .context("clear recovery steps")?;
+        for record in records {
+            write_step(&tx, run_id, record)?;
+        }
+        tx.execute("DELETE FROM run_loop_budgets WHERE run_id = ?1", params![run_id])
+            .context("clear recovery budgets")?;
+        for (index, remaining) in budgets {
+            tx.execute(
+                "INSERT INTO run_loop_budgets (run_id, edge_index, remaining) VALUES (?1, ?2, ?3)",
+                params![run_id, i64::try_from(*index).context("edge index out of range")?, i64::from(*remaining)],
+            )
+            .context("write recovery budget")?;
+        }
+        let applied = tx
+            .execute(
+                "UPDATE hitl_decisions SET state = 'applied' WHERE decision_id = ?1 AND run_id = ?2 AND state = 'resolved'",
+                params![decision_id, run_id],
+            )
+            .context("mark recovery edit applied")?;
+        ensure!(applied == 1, "resolved recovery decision not found: {decision_id}");
+        tx.commit().context("commit recovery edit")?;
+        Ok(())
+    }
+
     pub fn open_decisions(&self, run_id: &str) -> Result<Vec<HitlDecision>> {
         let conn = lock(&self.conn);
         let mut stmt = conn

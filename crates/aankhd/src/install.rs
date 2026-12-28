@@ -31,6 +31,8 @@ const ID_BINARIES: &[&str] = &["/usr/bin/id", "/bin/id"];
 #[cfg(target_os = "linux")]
 const USERADD_BINARIES: &[&str] = &["/usr/sbin/useradd", "/sbin/useradd", "/usr/bin/useradd"];
 #[cfg(target_os = "linux")]
+const USERMOD_BINARIES: &[&str] = &["/usr/sbin/usermod", "/sbin/usermod", "/usr/bin/usermod"];
+#[cfg(target_os = "linux")]
 const SYSTEMCTL_BINARIES: &[&str] = &["/usr/bin/systemctl", "/bin/systemctl"];
 
 #[cfg(target_os = "macos")]
@@ -78,15 +80,37 @@ impl Layout {
 }
 
 pub fn cmd(args: &Options) -> Result<()> {
-    let exe = std::env::current_exe().context("locate the aankhd executable")?;
-    let layout = Layout::system(exe);
-    ensure_system_user()?;
-    ensure_dirs()?;
-    write_service_files(&layout, &args.storage, args.import_key.as_deref())?;
-    chown_service_files()?;
-    activate()?;
-    info!(storage = %args.storage, "aankhd service installed and started");
-    Ok(())
+    install_with(&args.storage, || {
+        let exe = std::env::current_exe().context("locate the aankhd executable")?;
+        let layout = Layout::system(exe);
+        ensure_system_user()?;
+        #[cfg(target_os = "linux")]
+        ensure_gpu_groups()?;
+        ensure_dirs()?;
+        write_service_files(&layout, &args.storage, args.import_key.as_deref())?;
+        chown_service_files()?;
+        activate()?;
+        info!(storage = %args.storage, "aankhd service installed and started");
+        Ok(())
+    })
+}
+
+fn install_with(storage: &str, install: impl FnOnce() -> Result<()>) -> Result<()> {
+    validate_storage(storage)?;
+    install()
+}
+
+fn validate_storage(address: &str) -> Result<()> {
+    let target = aankh_core::wire::tls::parse_address(address).context("invalid storage address")?;
+    let (authority, _) = address
+        .strip_prefix("wss://")
+        .context("storage address must use wss")?
+        .split_once('#')
+        .context("storage address has no pinned key")?;
+    if authority != target.authority {
+        bail!("storage address must not contain a path");
+    }
+    aankh_core::wire::tls::validate_authority(target.authority).context("invalid storage address")
 }
 
 fn user_exists() -> Result<bool> {
@@ -117,6 +141,21 @@ fn ensure_system_user() -> Result<()> {
         ],
     )
     .context("create the aankh system user (service install requires root)")
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_gpu_groups() -> Result<()> {
+    let mut groups = Vec::new();
+    for name in ["video", "render"] {
+        if nix::unistd::Group::from_name(name).with_context(|| format!("look up {name} group"))?.is_some() {
+            groups.push(name);
+        }
+    }
+    if !groups.is_empty() {
+        run_command(command_path(USERMOD_BINARIES)?, &["--append", "--groups", &groups.join(","), SERVICE_USER])
+            .context("grant the aankh user GPU group access")?;
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -488,6 +527,44 @@ mod tests {
             _ => None,
         };
         assert_eq!(selected.as_deref(), Some("ws://hub.internal:8420"));
+    }
+
+    #[test]
+    fn invalid_storage_is_rejected_before_service_changes() {
+        let key = "a".repeat(64);
+        for address in [
+            "ws://storage:8420".to_owned(),
+            "wss://storage:8420".to_owned(),
+            "wss://storage:8420#bad-key".to_owned(),
+            format!("wss://storage:0#{key}"),
+            format!("wss://storage:65536#{key}"),
+            format!("wss://storage:+8420#{key}"),
+            format!("wss://:8420#{key}"),
+            format!("wss://user@storage:8420#{key}"),
+            format!("wss://storage/path:8420#{key}"),
+            format!("wss://storage:8420/path#{key}"),
+            format!("wss://storage:8420?query#{key}"),
+            format!("wss://[not-ip]:8420#{key}"),
+            format!("wss://999.999.999.999:8420#{key}"),
+            format!("wss://::1:8420#{key}"),
+        ] {
+            let changed = std::cell::Cell::new(false);
+            let result = install_with(&address, || {
+                changed.set(true);
+                Ok(())
+            });
+            assert!(result.is_err(), "accepted {address}");
+            assert!(!changed.get(), "changed the machine for {address}");
+        }
+    }
+
+    #[test]
+    fn storage_accepts_pinned_dns_and_ip_addresses() {
+        let key = "a".repeat(64);
+        for host in ["storage.internal", "node_name.local", "127.0.0.1", "[::1]"] {
+            let address = format!("wss://{host}:8420#{key}");
+            assert!(validate_storage(&address).is_ok(), "rejected {address}");
+        }
     }
 
     #[test]

@@ -28,11 +28,22 @@ pub struct ResolvedModel {
 
 pub fn resolve_model(lab: &LabConfig, requirement: &Requirement) -> Result<ResolvedModel, String> {
     match requirement {
-        Requirement::Model(model) => Ok(ResolvedModel {
-            model: Some(model.clone()),
-            footprint_bytes: None,
-            source: None,
-        }),
+        Requirement::Model(model) => {
+            let mut candidates = lab
+                .mappings
+                .values()
+                .flatten()
+                .filter(|entry| entry.model == *model && entry.source.as_ref().and_then(SourceSpec::content_id).is_some());
+            let first = candidates.next().ok_or_else(|| format!("model '{model}' has no approved source"))?;
+            if candidates.any(|entry| entry.source != first.source) {
+                return Err(format!("model '{model}' has conflicting approved sources"));
+            }
+            Ok(ResolvedModel {
+                model: Some(model.clone()),
+                footprint_bytes: first.footprint_bytes,
+                source: first.source.clone(),
+            })
+        }
         Requirement::Role(role) => {
             let migrated = migrate_role(lab, role)?;
             if !lab.tiers.contains(&migrated) {
@@ -395,11 +406,31 @@ mod tests {
     }
 
     #[test]
-    fn explicit_model_passes_through() -> Result<()> {
-        let lab = lab(&[], &[], &[]);
-        let resolved: ResolvedModel = resolve(&lab, &Requirement::Model("direct".to_owned()))?;
-        ensure!(resolved.model.as_deref() == Some("direct"), "assertion failed");
-        ensure!(resolved.footprint_bytes.is_none(), "assertion failed");
+    fn explicit_model_requires_an_unambiguous_approved_source() -> Result<()> {
+        let mut lab = lab(&["heavy"], &[("heavy", &[("direct", Some(100))])], &[]);
+        let requirement = Requirement::Model("direct".to_owned());
+        ensure!(resolve(&lab, &requirement).is_err());
+        let source = aankh_protocol::SourceSpec {
+            registry: "https://huggingface.co".to_owned(),
+            repo: "owner/repo".to_owned(),
+            sha256: "a".repeat(64),
+            tag: None,
+            quant: None,
+        };
+        lab.mappings.get_mut("heavy").ok_or_else(|| anyhow::anyhow!("missing test mapping"))?[0].source = Some(source.clone());
+        let resolved = resolve(&lab, &requirement)?;
+        ensure!(resolved.source == Some(source.clone()) && resolved.footprint_bytes == Some(100));
+        let mut conflicting = source;
+        conflicting.sha256 = "b".repeat(64);
+        lab.mappings
+            .get_mut("heavy")
+            .ok_or_else(|| anyhow::anyhow!("missing test mapping"))?
+            .push(RoleMappingEntry {
+                model: "direct".to_owned(),
+                footprint_bytes: None,
+                source: Some(conflicting),
+            });
+        ensure!(resolve(&lab, &requirement).is_err());
         Ok(())
     }
 

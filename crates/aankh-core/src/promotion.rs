@@ -467,7 +467,7 @@ async fn drain_provenance(mut provenance_rx: mpsc::UnboundedReceiver<Message>, o
     while let Some(message) = provenance_rx.recv().await {
         match serde_json::to_string(&(epoch, message)) {
             Ok(text) => {
-                if let Err(error) = outbox.push(DEST_STORAGE, KIND_PROVENANCE, text).and_then(|id| outbox.commit().map(|_| id)) {
+                if let Err(error) = outbox.push_reliable(DEST_STORAGE, KIND_PROVENANCE, text).await {
                     error!(%error, "provenance row not queued");
                 }
             }

@@ -4,6 +4,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
@@ -11,6 +13,8 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use sha2::Digest;
+use tokio::io::AsyncReadExt;
+use tokio::io::AsyncWriteExt;
 use tracing::debug;
 use tracing::info;
 
@@ -25,8 +29,7 @@ use aankh_protocol::SourceSpec;
 use aankh_protocol::WeightPut;
 
 pub const WEIGHT_GET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-
-const UPLOAD_CHUNK_QUOTA_DIVISOR: u64 = 8;
+static STAGING_ID: AtomicU64 = AtomicU64::new(0);
 
 pub fn safe_key(name: &str) -> String {
     format!("k{}", aankh_protocol::hex::encode(name.as_bytes()))
@@ -39,6 +42,18 @@ pub fn free_space_bytes(path: &Path) -> Result<u64> {
 
 fn widen<T: Into<u64>>(value: T) -> u64 {
     value.into()
+}
+
+pub(crate) fn reserve_write_budget(path: &Path, floor: u64, budget: &mut u64, length: usize) -> Result<()> {
+    let length = u64::try_from(length).context("weight chunk size out of range")?;
+    if *budget < length {
+        let free = free_space_bytes(path.parent().context("weight path has no parent")?)?;
+        let available = free.saturating_sub(floor);
+        ensure!(available >= length, "weight transfer is backpressured by the free-space floor");
+        *budget = available.min((8 * 1024 * 1024).max(length));
+    }
+    *budget -= length;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +82,10 @@ impl WeightCache {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn free_floor_bytes(&self) -> u64 {
+        self.floor_bytes
     }
 
     pub fn path_for(&self, model: &str) -> PathBuf {
@@ -121,6 +140,9 @@ impl WeightCache {
                 continue;
             }
             let meta = entry.metadata().with_context(|| format!("stat weight {}", path.display()))?;
+            if !meta.is_file() {
+                continue;
+            }
             let modified_ms = meta
                 .modified()
                 .ok()
@@ -149,7 +171,7 @@ impl WeightCache {
             if free >= self.floor_bytes {
                 break;
             }
-            if pinned.contains(&entry.model) {
+            if pinned.contains(&entry.model) || self.dir.join(".uploads").join(&entry.model).exists() {
                 continue;
             }
             let path = self.dir.join(&entry.model);
@@ -201,22 +223,138 @@ pub fn registry_url(spec: &SourceSpec) -> Result<String> {
     Ok(url.into())
 }
 
-pub async fn pull_registry(spec: &SourceSpec) -> Result<Vec<u8>> {
-    let url = registry_url(spec)?;
-    let response = reqwest::get(&url)
+async fn registry_artifact_url(spec: &SourceSpec) -> Result<String> {
+    let mut base = reqwest::Url::parse(&spec.registry).context("invalid registry URL")?;
+    let host = base.host_str().unwrap_or_default().to_ascii_lowercase();
+    let repo = spec.repo.trim_matches('/');
+    ensure!(
+        !repo.is_empty() && repo.split('/').all(|part| !part.is_empty() && part != "." && part != ".."),
+        "invalid source repository"
+    );
+    if host == "huggingface.co" || host.ends_with(".huggingface.co") {
+        let revision = spec.tag.as_deref().unwrap_or("main");
+        {
+            let mut segments = base.path_segments_mut().map_err(|()| anyhow::anyhow!("invalid registry URL"))?;
+            segments.pop_if_empty().extend(["api", "models"]);
+            segments.extend(repo.split('/'));
+            segments.extend(["revision", revision]);
+        }
+        base.query_pairs_mut().append_pair("blobs", "true");
+        let value = registry_metadata(base.as_str()).await?;
+        let file = huggingface_artifact(&value, spec)?;
+        let mut url = reqwest::Url::parse(&spec.registry).context("invalid registry URL")?;
+        {
+            let mut segments = url.path_segments_mut().map_err(|()| anyhow::anyhow!("invalid registry URL"))?;
+            segments.pop_if_empty().extend(repo.split('/'));
+            segments.extend(["resolve", revision]);
+            segments.extend(file.split('/'));
+        }
+        return Ok(url.into());
+    }
+    if host == "registry.ollama.ai" || host == "ollama.com" || host == "www.ollama.com" {
+        if host != "registry.ollama.ai" {
+            base.set_host(Some("registry.ollama.ai")).context("invalid Ollama registry")?;
+        }
+        let repo = if repo.contains('/') { repo.to_owned() } else { format!("library/{repo}") };
+        let tag = spec.tag.as_deref().or(spec.quant.as_deref()).unwrap_or("latest");
+        {
+            let mut segments = base.path_segments_mut().map_err(|()| anyhow::anyhow!("invalid registry URL"))?;
+            segments.pop_if_empty().push("v2").extend(repo.split('/')).extend(["manifests", tag]);
+        }
+        let manifest = registry_metadata(base.as_str()).await?;
+        let digest = format!("sha256:{}", spec.sha256);
+        ensure!(ollama_has_model_layer(&manifest, &digest), "approved model layer is not in the Ollama manifest");
+        let mut url = reqwest::Url::parse(&spec.registry).context("invalid registry URL")?;
+        if host != "registry.ollama.ai" {
+            url.set_host(Some("registry.ollama.ai")).context("invalid Ollama registry")?;
+        }
+        {
+            let mut segments = url.path_segments_mut().map_err(|()| anyhow::anyhow!("invalid registry URL"))?;
+            segments.pop_if_empty().push("v2").extend(repo.split('/')).extend(["blobs", digest.as_str()]);
+        }
+        return Ok(url.into());
+    }
+    registry_url(spec)
+}
+
+fn huggingface_artifact<'a>(value: &'a serde_json::Value, spec: &SourceSpec) -> Result<&'a str> {
+    let siblings = value
+        .get("siblings")
+        .and_then(serde_json::Value::as_array)
+        .context("Hugging Face response has no files")?;
+    let quant = spec.quant.as_deref().map(str::to_ascii_lowercase);
+    let mut matching = siblings.iter().filter_map(|entry| {
+        let name = entry.get("rfilename")?.as_str()?;
+        let lfs = entry.get("lfs")?;
+        let oid = lfs.get("sha256").or_else(|| lfs.get("oid"))?.as_str()?;
+        let digest = oid.strip_prefix("sha256:").unwrap_or(oid);
+        let quant_matches = quant.as_deref().is_none_or(|quant| name.to_ascii_lowercase().contains(quant));
+        (digest == spec.sha256 && quant_matches).then_some(name)
+    });
+    let file = matching.next().context("approved Hugging Face artifact is missing")?;
+    ensure!(matching.next().is_none(), "approved Hugging Face artifact is ambiguous");
+    Ok(file)
+}
+
+fn ollama_has_model_layer(manifest: &serde_json::Value, digest: &str) -> bool {
+    manifest.get("layers").and_then(serde_json::Value::as_array).is_some_and(|layers| {
+        layers.iter().any(|layer| {
+            layer.get("digest").and_then(serde_json::Value::as_str) == Some(digest)
+                && layer.get("mediaType").and_then(serde_json::Value::as_str) == Some("application/vnd.ollama.image.model")
+        })
+    })
+}
+
+async fn registry_metadata(url: &str) -> Result<serde_json::Value> {
+    const MAX_METADATA: usize = 4 * 1024 * 1024;
+    let mut response = reqwest::get(url)
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("fetch registry metadata")?;
+    ensure!(response.status().is_success(), "registry metadata responded {}", response.status());
+    let mut data = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url).context("read registry metadata")? {
+        ensure!(chunk.len() <= MAX_METADATA.saturating_sub(data.len()), "registry metadata too large");
+        data.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&data).context("parse registry metadata")
+}
+
+async fn pull_registry_to_file(spec: &SourceSpec, path: &Path, floor: u64) -> Result<()> {
+    let url = registry_artifact_url(spec).await?;
+    let mut response = reqwest::get(&url)
         .await
         .map_err(reqwest::Error::without_url)
         .context("pull weight from registry")?;
-    let status = response.status();
-    ensure!(status.is_success(), "registry responded {status}");
-    let bytes = response.bytes().await.map_err(reqwest::Error::without_url).context("read weight body")?;
-    Ok(bytes.to_vec())
+    ensure!(response.status().is_success(), "registry responded {}", response.status());
+    let mut file = tokio::fs::File::create(path).await.context("create staged weight")?;
+    let mut budget = 0;
+    while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url).context("read weight body")? {
+        reserve_write_budget(path, floor, &mut budget, chunk.len())?;
+        file.write_all(&chunk).await.context("write staged weight")?;
+    }
+    file.flush().await.context("flush staged weight")?;
+    Ok(())
 }
 
-fn verify_weight(spec: &SourceSpec, data: &[u8]) -> Result<()> {
-    let actual = aankh_protocol::hex::encode(&sha2::Sha256::digest(data));
-    ensure!(actual == spec.sha256, "weight does not match the approved content identity");
-    Ok(())
+async fn verify_weight(spec: &SourceSpec, path: &Path) -> Result<u64> {
+    let mut file = tokio::fs::File::open(path).await.context("open weight for verification")?;
+    let mut digest = sha2::Sha256::new();
+    let mut size = 0u64;
+    let mut buffer = vec![0u8; 128 * 1024];
+    loop {
+        let read = file.read(&mut buffer).await.context("read weight for verification")?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+        size += u64::try_from(read).context("weight size out of range")?;
+    }
+    ensure!(
+        size > 0 && aankh_protocol::hex::encode(&digest.finalize()) == spec.sha256,
+        "weight does not match the approved content identity"
+    );
+    Ok(size)
 }
 
 pub async fn ensure_weight(
@@ -229,33 +367,45 @@ pub async fn ensure_weight(
 ) -> Result<PathBuf> {
     let spec = spec.with_context(|| format!("weight '{model}' has no approved source"))?;
     let content_id = spec.content_id().context("weight source requires a lowercase SHA-256 digest")?;
-    if let Some(data) = cache.get(&content_id).context("read the weight cache")? {
-        verify_weight(spec, &data).context("verify cached weight")?;
-        debug!(model, size_bytes = data.len(), "weight cache hit");
-        return Ok(cache.path_for(&content_id));
+    let path = cache.path_for(&content_id);
+    if tokio::fs::try_exists(&path).await.context("inspect the weight cache")? {
+        let size_bytes = verify_weight(spec, &path).await.context("verify cached weight")?;
+        touch(&path)?;
+        debug!(model, size_bytes, "weight cache hit");
+        return Ok(path);
     }
-    if let Some(address) = storage_address {
-        match storage::weight_get(address, key, &content_id, WEIGHT_GET_TIMEOUT).await {
-            Ok(Some(data)) => {
-                verify_weight(spec, &data).context("verify storage-served weight")?;
-                cache.put(&content_id, &data).context("cache the storage-served weight")?;
-                info!(model, size_bytes = data.len(), "weight filled from the storage cache");
-                let _ = cache.evict();
-                return Ok(cache.path_for(&content_id));
+    let _ = cache.evict()?;
+    let staging = cache.dir().join(format!(
+        "{}-{}-{}.staging",
+        safe_key(&content_id),
+        std::process::id(),
+        STAGING_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = async {
+        if let Some(address) = storage_address {
+            match storage::weight_get_to_file(address, key, &content_id, WEIGHT_GET_TIMEOUT, &staging, cache.free_floor_bytes()).await {
+                Ok(true) => {
+                    let size_bytes = verify_weight(spec, &staging).await.context("verify storage-served weight")?;
+                    tokio::fs::rename(&staging, &path).await.context("publish storage-served weight")?;
+                    info!(model, size_bytes, "weight filled from the storage cache");
+                    return Ok(path.clone());
+                }
+                Ok(false) => debug!(model, "storage cache miss"),
+                Err(error) => debug!(%error, model, "storage weight fetch failed; falling through to the registry"),
             }
-            Ok(None) => debug!(model, "storage cache miss"),
-            Err(error) => debug!(%error, model, "storage weight fetch failed; falling through to the registry"),
         }
+        pull_registry_to_file(spec, &staging, cache.free_floor_bytes()).await?;
+        let size_bytes = verify_weight(spec, &staging).await.context("verify registry weight")?;
+        if outbox.is_some() {
+            storage::queue_weight_upload_file(cache, &content_id, &staging)?;
+        }
+        tokio::fs::rename(&staging, &path).await.context("publish registry weight")?;
+        info!(model, size_bytes, "weight pulled from the native registry");
+        Ok(path.clone())
     }
-    let data = pull_registry(spec).await?;
-    verify_weight(spec, &data).context("verify registry weight")?;
-    cache.put(&content_id, &data).context("cache the pulled weight")?;
-    info!(model, size_bytes = data.len(), "weight pulled from the native registry");
-    if let Some(outbox) = outbox {
-        queue_upload(outbox, &content_id, &data)?;
-    }
-    let _ = cache.evict();
-    Ok(cache.path_for(&content_id))
+    .await;
+    let _ = tokio::fs::remove_file(&staging).await;
+    result
 }
 
 pub fn queue_weight_upload(outbox: &Outbox, model: &str, data: &[u8], chunk_bytes: usize) -> Result<()> {
@@ -286,13 +436,6 @@ fn queue_weight_chunk(outbox: &Outbox, model: &str, seq: u32, chunks: u32, size_
     let text = serde_json::to_string(&payload).context("serialize the weight upload")?;
     outbox.push(DEST_STORAGE, KIND_WEIGHTS, text).context("queue the weight chunk")?;
     Ok(())
-}
-
-fn queue_upload(outbox: &Outbox, model: &str, data: &[u8]) -> Result<()> {
-    let quota_chunk = outbox.disk_bytes() / UPLOAD_CHUNK_QUOTA_DIVISOR;
-    let chunk = quota_chunk.min(storage::WEIGHT_CHUNK_BYTES);
-    let chunk_bytes = usize::try_from(chunk).unwrap_or(usize::MAX).max(1);
-    queue_weight_upload(outbox, model, data, chunk_bytes)
 }
 
 #[cfg(test)]
@@ -403,11 +546,49 @@ mod tests {
             tag: None,
             quant: None,
         };
-        let error = pull_registry(&source).await.err().map(|error| format!("{error:#}"));
+        let Some(dir) = scratch_dir("registry-errors") else { return };
+        let error = pull_registry_to_file(&source, &dir.join("download.staging"), 0)
+            .await
+            .err()
+            .map(|error| format!("{error:#}"));
         assert!(error.is_some());
         let text = error.unwrap_or_default();
         assert!(!text.contains("password"));
         assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn native_registry_selection_requires_approved_identity_and_quant() {
+        let digest = "a".repeat(64);
+        let spec = SourceSpec {
+            registry: "https://huggingface.co".to_owned(),
+            repo: "owner/repo".to_owned(),
+            sha256: digest.clone(),
+            tag: None,
+            quant: Some("q4_k_m".to_owned()),
+        };
+        let metadata = serde_json::json!({"siblings": [
+            {"rfilename": "model-Q4_K_M.gguf", "lfs": {"sha256": digest}},
+            {"rfilename": "model-Q8.gguf", "lfs": {"sha256": "b".repeat(64)}}
+        ]});
+        assert_eq!(huggingface_artifact(&metadata, &spec).ok(), Some("model-Q4_K_M.gguf"));
+        let wrong_quant = SourceSpec {
+            quant: Some("q8".to_owned()),
+            ..spec.clone()
+        };
+        assert!(huggingface_artifact(&metadata, &wrong_quant).is_err());
+        let duplicate = serde_json::json!({"siblings": [
+            {"rfilename": "first-q4_k_m.gguf", "lfs": {"oid": format!("sha256:{}", spec.sha256)}},
+            {"rfilename": "second-q4_k_m.gguf", "lfs": {"sha256": spec.sha256}}
+        ]});
+        assert!(huggingface_artifact(&duplicate, &spec).is_err());
+        let wanted = format!("sha256:{}", spec.sha256);
+        let manifest = serde_json::json!({"layers": [
+            {"digest": wanted, "mediaType": "application/vnd.ollama.image.model"},
+            {"digest": "sha256:other", "mediaType": "application/vnd.ollama.image.params"}
+        ]});
+        assert!(ollama_has_model_layer(&manifest, &wanted));
+        assert!(!ollama_has_model_layer(&manifest, "sha256:other"));
     }
 
     #[test]

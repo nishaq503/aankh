@@ -30,7 +30,6 @@ use crate::routing::route;
 use crate::workflow::ClassifiedEdge;
 use crate::workflow::ClassifiedWorkflow;
 use crate::workflow::EdgeKind;
-use crate::workflow::Hardness;
 use crate::workflow::StepDef;
 use crate::workflow::StepKind;
 use crate::workflow::Workflow;
@@ -495,6 +494,7 @@ pub fn new_decision_id() -> String {
     random_hex()
 }
 
+#[derive(Clone)]
 struct StepRuntime {
     record: StepRecord,
     retry_at: Option<SystemTime>,
@@ -552,6 +552,7 @@ struct EngineInner {
     connected: BTreeSet<String>,
     in_flight_by_node: HashMap<String, Vec<(String, String)>>,
     prefetched: BTreeSet<(String, String)>,
+    needs_reconcile: bool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -581,6 +582,7 @@ impl RunEngine {
             connected: BTreeSet::new(),
             in_flight_by_node: HashMap::new(),
             prefetched: BTreeSet::new(),
+            needs_reconcile: true,
         };
         for loaded in hub_state.open_runs().context("load open runs for reconcile")? {
             match load_runtime(&loaded) {
@@ -590,7 +592,7 @@ impl RunEngine {
                             step.orphan_deadline = Some(deadline_after(config.orphan_grace));
                         }
                     }
-                    for decision in hub_state.open_decisions(&loaded.record.run_id).context("load open decisions")? {
+                    for decision in hub_state.pending_decisions(&loaded.record.run_id).context("load pending decisions")? {
                         let seen_turns = hub_state.exchanges(&decision.decision_id).context("load decision exchanges")?.len();
                         runtime.decisions.insert(
                             decision.decision_id.clone(),
@@ -693,6 +695,23 @@ impl RunEngine {
         let mut inner = lock(&self.inner);
         self.pickup_queued_runs(&mut inner);
         self.poll_decisions(&mut inner);
+        if std::mem::take(&mut inner.needs_reconcile) {
+            let runs: Vec<_> = inner.runs.keys().cloned().collect();
+            for run_id in runs {
+                let terminal: Vec<_> = inner
+                    .runs
+                    .get(&run_id)
+                    .into_iter()
+                    .flat_map(|run| run.steps.iter())
+                    .filter(|(_, step)| step.record.state.is_terminal())
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for step_id in terminal {
+                    self.evaluate_outgoing(&mut inner, &run_id, &step_id);
+                }
+                self.settle_check(&mut inner, &run_id);
+            }
+        }
         let due: Vec<(String, String)> = {
             let mut due = Vec::new();
             for (run_id, run) in &inner.runs {
@@ -848,7 +867,10 @@ impl RunEngine {
                 warn!(run_id = %result.run_id, step_id = %result.step_id, "step result for unknown step; swallowed");
                 return;
             };
-            step.in_flight && step.record.node_id.as_deref() == Some(sender) && step.record.dispatch_id.as_deref() == Some(result.dispatch_id.as_str())
+            step.in_flight
+                && step.record.node_id.as_deref() == Some(sender)
+                && step.record.dispatch_id.as_deref() == Some(result.dispatch_id.as_str())
+                && step.record.attempts == result.attempt
         };
         if !known {
             warn!(run_id = %result.run_id, step_id = %result.step_id, node_id = %sender, "step result does not match the current dispatch; swallowed");
@@ -911,7 +933,15 @@ impl RunEngine {
     fn record_retryable_failure(&self, inner: &mut EngineInner, run_id: &str, step_id: &str) {
         let max_attempts = {
             let Some(run) = inner.runs.get(run_id) else { return };
-            run.workflow.step(step_id).map_or(crate::workflow::DEFAULT_MAX_ATTEMPTS, StepDef::max_attempts)
+            run.workflow
+                .step(step_id)
+                .or_else(|| {
+                    run.steps
+                        .get(step_id)
+                        .and_then(|step| step.record.pool_id.as_deref())
+                        .and_then(|pool_id| run.workflow.step(pool_id))
+                })
+                .map_or(crate::workflow::DEFAULT_MAX_ATTEMPTS, StepDef::max_attempts)
         };
         let retry = {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
@@ -1000,35 +1030,24 @@ impl RunEngine {
                 })
                 .collect()
         };
-        let mut fired = false;
-        let mut exhausted = false;
-        for (index, target_id, budget) in &loopbacks {
-            let remaining_after = {
-                let Some(run) = inner.runs.get_mut(run_id) else { return };
-                let remaining = run.budgets.entry(*index).or_insert(*budget);
-                if *remaining == 0 {
-                    None
-                } else {
-                    *remaining -= 1;
-                    Some(*remaining)
-                }
-            };
-            let Some(remaining_after) = remaining_after else { continue };
-            fired = true;
-            let target_id = target_id.clone();
-            self.fire_loopback_target(inner, run_id, &target_id, step_id, output);
-            if remaining_after == 0 {
-                exhausted = true;
-            }
+        let mut exhausted = loopbacks.is_empty();
+        for (index, _, budget) in &loopbacks {
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            let remaining = run.budgets.entry(*index).or_insert(*budget);
+            *remaining = remaining.saturating_sub(1);
+            exhausted |= *remaining == 0;
         }
         {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
             let budget_rows: Vec<(usize, u32)> = run.budgets.iter().map(|(index, remaining)| (*index, *remaining)).collect();
             let _ = self.hub_state.save_budgets(run_id, &budget_rows);
         }
-        if !fired || exhausted {
+        if exhausted {
             self.crystallize(inner, run_id, step_id, Some(port));
             return;
+        }
+        for (_, target_id, _) in &loopbacks {
+            self.fire_loopback_target(inner, run_id, target_id, step_id, output);
         }
         let Some(run) = inner.runs.get_mut(run_id) else { return };
         let Some(step) = run.steps.get_mut(step_id) else { return };
@@ -1180,10 +1199,12 @@ impl RunEngine {
                     .iter()
                     .all(|edge| run.steps.get(&edge.from).is_some_and(|step| step.record.state.is_terminal()));
                 if deps_terminal {
-                    let hard_unmet = run.workflow.incoming_dependencies(&target_id).iter().any(|edge| {
-                        matches!(&edge.kind, EdgeKind::Dependency { hardness: Hardness::Hard, minimum } if Self::contribution(run, &edge.from) < *minimum)
-                    });
-                    Some(hard_unmet)
+                    let unmet = run
+                        .workflow
+                        .incoming_dependencies(&target_id)
+                        .iter()
+                        .any(|edge| matches!(&edge.kind, EdgeKind::Dependency { minimum, .. } if Self::contribution(run, &edge.from) < *minimum));
+                    Some(unmet)
                 } else {
                     None
                 }
@@ -1308,11 +1329,12 @@ impl RunEngine {
         let (cap, source_output) = {
             let Some(run) = inner.runs.get(run_id) else { return };
             let Some(def) = run.workflow.step(pool_id) else { return };
-            let output = run
-                .workflow
-                .incoming_dependencies(pool_id)
-                .iter()
-                .find_map(|edge| run.steps.get(&edge.from).and_then(|source| source.record.output.as_deref()));
+            let output = run.workflow.incoming_dependencies(pool_id).iter().find_map(|edge| {
+                run.steps
+                    .get(&edge.from)
+                    .filter(|source| source.record.state == StepState::Completed)
+                    .and_then(|source| source.record.output.as_deref())
+            });
             (def.cap.unwrap_or(1), output.map(str::to_owned))
         };
         let requests: Vec<String> = source_output.as_deref().map_or_else(Vec::new, |output| {
@@ -1320,7 +1342,11 @@ impl RunEngine {
         });
         if requests.is_empty() {
             warn!(run_id = %run_id, pool_id = %pool_id, "pool parse failure: upstream output yielded no member requests");
+            let Some(run) = inner.runs.get_mut(run_id) else { return };
+            let Some(pool) = run.steps.get_mut(pool_id) else { return };
+            pool.record.attempts += 1;
             self.record_retryable_failure(inner, run_id, pool_id);
+            self.settle_check(inner, run_id);
             return;
         }
         let truncated = requests.len().min(cap);
@@ -1361,12 +1387,21 @@ impl RunEngine {
             if !members_terminal {
                 return;
             }
+            let mut outputs: Vec<_> = run
+                .steps
+                .values()
+                .filter(|step| step.record.pool_id.as_deref() == Some(pool_id) && step.record.state == StepState::Completed)
+                .filter_map(|step| step.record.output.as_ref().map(|output| (&step.record.step_id, output)))
+                .collect();
+            outputs.sort_by(|a, b| a.0.cmp(b.0));
+            let output = outputs.into_iter().map(|(_, output)| output.as_str()).collect::<Vec<_>>().join("\n");
             let Some(run) = inner.runs.get_mut(run_id) else { return };
             let Some(pool) = run.steps.get_mut(pool_id) else { return };
             if pool.record.state.is_terminal() {
                 false
             } else {
                 pool.record.state = StepState::Completed;
+                pool.record.output = Some(output);
                 let _ = self.hub_state.upsert_step(run_id, &pool.record);
                 true
             }
@@ -1387,7 +1422,22 @@ impl RunEngine {
                     .and_then(|pool_id| run.workflow.step(pool_id))
             });
             let prompt = def.map_or(String::new(), |def| def.prompt.clone());
-            let context = run.steps.get(step_id).and_then(|step| step.record.injected.clone());
+            let mut inputs: Vec<&str> = run
+                .workflow
+                .edges
+                .iter()
+                .filter(|edge| edge.to == step_id)
+                .filter(|edge| match &edge.kind {
+                    EdgeKind::Dependency { .. } => run.steps.get(&edge.from).is_some_and(|source| source.record.state == StepState::Completed),
+                    EdgeKind::Branch { .. } => Self::branch_fired(run, edge),
+                    EdgeKind::Loopback { .. } => false,
+                })
+                .filter_map(|edge| run.steps.get(&edge.from).and_then(|source| source.record.output.as_deref()))
+                .collect();
+            if let Some(injected) = run.steps.get(step_id).and_then(|step| step.record.injected.as_deref()) {
+                inputs.push(injected);
+            }
+            let context = (!inputs.is_empty()).then(|| inputs.join("\n"));
             let requirement = Self::requirement_for(run, step_id);
             let pin = def.and_then(|def| def.pin.clone());
             (prompt, context, requirement, pin)
@@ -1775,7 +1825,9 @@ impl RunEngine {
         for (run_id, decision_id, decision, exchanges) in &snapshot {
             match decision.state {
                 DecisionState::Resolved => {
-                    self.apply_resolution(inner, run_id, decision);
+                    if !self.apply_resolution(inner, run_id, decision) {
+                        continue;
+                    }
                     if let Err(error) = self.hub_state.mark_applied(decision_id) {
                         warn!(decision_id = %decision_id, %error, "mark decision applied failed");
                     }
@@ -1852,7 +1904,7 @@ impl RunEngine {
         }
     }
 
-    fn apply_resolution(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {
+    fn apply_resolution(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) -> bool {
         if let Some(resolution) = decision.resolution {
             self.emit(
                 run_id,
@@ -1864,12 +1916,13 @@ impl RunEngine {
             (DecisionKind::Recovery, Some(Resolution::Cancel)) => self.cancel_run(inner, run_id),
             (DecisionKind::Recovery, Some(Resolution::Rerun)) => self.rerun_run(inner, run_id, decision),
             (DecisionKind::Recovery, Some(Resolution::ForceProceed)) => self.force_proceed(inner, run_id),
-            (DecisionKind::Recovery, Some(Resolution::Edit)) => self.edit_run(inner, run_id, decision),
+            (DecisionKind::Recovery, Some(Resolution::Edit)) => return self.edit_run(inner, run_id, decision),
             (DecisionKind::Gate, Some(Resolution::Approve)) => self.approve_gate(inner, run_id, decision),
             (DecisionKind::Gate, Some(Resolution::Reject)) => self.reject_gate(inner, run_id, decision),
             (DecisionKind::Request, Some(Resolution::Answer)) => self.answer_request(inner, run_id, decision),
             _ => {}
         }
+        true
     }
 
     fn cancel_run(&self, inner: &mut EngineInner, run_id: &str) {
@@ -1913,12 +1966,16 @@ impl RunEngine {
     fn rerun_run(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {
         let (reset, failed): (Vec<String>, Vec<String>) = {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
+            let failed_pools: HashSet<String> = run
+                .steps
+                .values()
+                .filter(|step| step.record.origin == StepOrigin::Worker && step.record.state == StepState::Failed)
+                .filter_map(|step| step.record.pool_id.clone())
+                .collect();
             let ids: Vec<String> = run
                 .steps
                 .iter()
-                .filter(|(_, step)| {
-                    step.record.origin == StepOrigin::Authored && matches!(step.record.state, StepState::Failed | StepState::Skipped | StepState::Inactive)
-                })
+                .filter(|(id, step)| matches!(step.record.state, StepState::Failed | StepState::Skipped | StepState::Inactive) || failed_pools.contains(*id))
                 .map(|(step_id, _)| step_id.clone())
                 .collect();
             let failed: Vec<String> = ids
@@ -1932,7 +1989,9 @@ impl RunEngine {
                     step.record.attempts = 0;
                     step.record.port = None;
                     step.record.output = None;
-                    step.record.injected = None;
+                    if step.record.origin != StepOrigin::Worker {
+                        step.record.injected = None;
+                    }
                     step.record.node_id = None;
                     step.record.awaiting_refire = false;
                     step.record.pending_refire = None;
@@ -1945,6 +2004,15 @@ impl RunEngine {
         };
         {
             let Some(run) = inner.runs.get_mut(run_id) else { return };
+            for pool_id in &reset {
+                if run.workflow.step(pool_id).is_some_and(StepDef::is_pool)
+                    && run.steps.values().any(|step| step.record.pool_id.as_deref() == Some(pool_id))
+                    && let Some(pool) = run.steps.get_mut(pool_id)
+                {
+                    pool.record.state = StepState::Running;
+                    let _ = self.hub_state.upsert_step(run_id, &pool.record);
+                }
+            }
             run.budgets = initial_budgets(&run.workflow).into_iter().collect();
             let budget_rows: Vec<(usize, u32)> = run.budgets.iter().map(|(index, remaining)| (*index, *remaining)).collect();
             let _ = self.hub_state.save_budgets(run_id, &budget_rows);
@@ -1998,91 +2066,78 @@ impl RunEngine {
         self.emit(run_id, "run.force_proceeded", format!("force-proceed re-queued {} skipped steps", forced.len()));
     }
 
-    fn edit_run(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {
-        let Some(definition) = decision.edit_definition.as_deref() else { return };
+    fn edit_run(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) -> bool {
+        let Some(definition) = decision.edit_definition.as_deref() else {
+            return false;
+        };
         let workflow: Workflow = match serde_json::from_str(definition) {
             Ok(workflow) => workflow,
             Err(error) => {
                 warn!(run_id = %run_id, %error, "edited definition unparseable; run stays paused");
-                return;
+                return false;
             }
         };
         let classified = match workflow.validate() {
             Ok(classified) => classified,
             Err(error) => {
                 warn!(run_id = %run_id, %error, "edited definition invalid; run stays paused");
-                return;
+                return false;
             }
         };
-        {
-            let Some(run) = inner.runs.get_mut(run_id) else { return };
-            let new_ids: BTreeSet<String> = classified.steps.iter().map(|step| step.id.clone()).collect();
-            let stale: Vec<String> = run
-                .steps
-                .iter()
-                .filter(|(step_id, step)| match &step.record.pool_id {
-                    Some(pool_id) => !new_ids.contains(pool_id.as_str()),
-                    None => !new_ids.contains(step_id.as_str()),
-                })
-                .map(|(step_id, _)| step_id.clone())
-                .collect();
-            for step_id in stale {
-                self.emit(
-                    run_id,
-                    "step.dropped",
-                    format!("step {step_id} dropped by the edit; its history belongs to run provenance"),
-                );
-                run.steps.remove(&step_id);
-                if let Err(error) = self.hub_state.delete_step(run_id, &step_id) {
-                    warn!(run_id = %run_id, step_id = %step_id, %error, "step row delete failed");
-                }
+        let Some(run) = inner.runs.get_mut(run_id) else { return false };
+        let new_ids: BTreeSet<&str> = classified.steps.iter().map(|step| step.id.as_str()).collect();
+        let mut steps = run.steps.clone();
+        steps.retain(|id, step| match &step.record.pool_id {
+            Some(pool_id) => {
+                classified.step(pool_id).is_some_and(StepDef::is_pool) && run.steps.get(pool_id).is_some_and(|pool| pool.record.state == StepState::Completed)
             }
-            for def in &classified.steps {
-                let completed = run.steps.get(&def.id).is_some_and(|step| step.record.state == StepState::Completed);
-                if completed {
-                    continue;
-                }
-                if let Some(step) = run.steps.get_mut(&def.id) {
-                    step.record.state = StepState::Queued;
-                    step.record.attempts = 0;
-                    step.record.port = None;
-                    step.record.output = None;
-                    step.record.injected = None;
-                    step.record.node_id = None;
-                    step.in_flight = false;
-                    step.record.awaiting_refire = false;
-                    step.record.pending_refire = None;
-                    step.retry_at = None;
-                    step.orphan_deadline = None;
-                    let _ = self.hub_state.upsert_step(run_id, &step.record);
-                } else {
-                    let record = StepRecord::new(&def.id, StepOrigin::Authored);
-                    run.steps.insert(def.id.clone(), StepRuntime::from_record(record.clone()));
-                    if let Err(error) = self.hub_state.insert_step(run_id, &record) {
-                        warn!(run_id = %run_id, step_id = %def.id, %error, "step row insert failed");
-                    }
-                }
+            None => new_ids.contains(id.as_str()),
+        });
+        for def in &classified.steps {
+            let step = steps
+                .entry(def.id.clone())
+                .or_insert_with(|| StepRuntime::from_record(StepRecord::new(&def.id, StepOrigin::Authored)));
+            if step.record.state != StepState::Completed {
+                step.record.state = StepState::Queued;
+                step.record.attempts = 0;
+                step.record.port = None;
+                step.record.output = None;
+                step.record.injected = None;
+                step.record.node_id = None;
+                step.in_flight = false;
+                step.record.awaiting_refire = false;
+                step.record.pending_refire = None;
+                step.retry_at = None;
+                step.orphan_deadline = None;
             }
-            let open: Vec<String> = run.decisions.keys().cloned().collect();
-            for decision_id in open {
-                if let Err(error) = self.hub_state.close_decision(&decision_id, Resolution::Superseded) {
-                    warn!(decision_id = %decision_id, %error, "edit decision close failed");
-                }
-            }
-            run.decisions.clear();
-            run.workflow = classified;
-            run.budgets = initial_budgets(&run.workflow).into_iter().collect();
-            let budget_rows: Vec<(usize, u32)> = run.budgets.iter().map(|(index, remaining)| (*index, *remaining)).collect();
-            let _ = self.hub_state.save_budgets(run_id, &budget_rows);
-            run.retry_overrides.clear();
-            run.state = RunState::Running;
-            let _ = self.hub_state.update_run_state(run_id, run.state);
-            self.emit(run_id, "run.edited", "run definition edited; resuming on the edited definition".to_owned());
         }
+        let budgets = initial_budgets(&classified);
+        let records: Vec<_> = steps.values().map(|step| step.record.clone()).collect();
+        if let Err(error) = self
+            .hub_state
+            .replace_run_definition(run_id, definition, &records, &budgets, &decision.decision_id)
+        {
+            warn!(run_id = %run_id, %error, "recovery edit persistence failed");
+            return false;
+        }
+        for decision_id in run.decisions.keys() {
+            if let Err(error) = self.hub_state.close_decision(decision_id, Resolution::Superseded) {
+                warn!(decision_id = %decision_id, %error, "edit decision close failed");
+            }
+        }
+        run.decisions.clear();
+        run.steps = steps;
+        run.workflow = classified;
+        run.budgets = budgets.into_iter().collect();
+        run.retry_overrides.clear();
+        run.state = RunState::Running;
         for assignments in inner.in_flight_by_node.values_mut() {
             assignments.retain(|(rid, _)| rid != run_id);
         }
+        self.emit(run_id, "run.edited", "run definition edited; resuming on the edited definition".to_owned());
         info!(run_id = %run_id, "run definition edited; resuming on the edited definition");
+        self.settle_check(inner, run_id);
+        true
     }
 
     fn approve_gate(&self, inner: &mut EngineInner, run_id: &str, decision: &HitlDecision) {

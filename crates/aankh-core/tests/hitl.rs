@@ -373,6 +373,96 @@ async fn cascade_pauses_for_recovery_and_rerun_resumes() -> Result<()> {
 }
 
 #[tokio::test]
+async fn recovery_reruns_failed_pool_members_before_fanin() -> Result<()> {
+    let mut harness = Harness::new("rerun-pool-members")?;
+    let (engine, event_tx, _task) = harness.build_engine(2)?;
+    let mut pool = step_def("pool", "pool");
+    pool.kind = StepKind::Pool;
+    pool.cap = Some(2);
+    pool.max_attempts = Some(1);
+    let mut edge = dep("pool", "merge");
+    edge.minimum = Some(2);
+    let run_id = engine.submit(&Workflow {
+        steps: vec![step_def("source", "source"), pool, step_def("merge", "merge")],
+        edges: vec![dep("source", "pool"), edge],
+    })?;
+    connect(&event_tx)?;
+    let source = harness.next_dispatch().await?;
+    send(&event_tx, ok(&source, "a\nb"))?;
+    let first = harness.next_dispatch().await?;
+    let second = harness.next_dispatch().await?;
+    send(&event_tx, ok(&first, "first"))?;
+    send(&event_tx, crash(&second, "failed"))?;
+    let decision = wait_decision(&harness, &run_id, DecisionKind::Recovery).await?;
+    ensure!(
+        resolve(
+            &harness,
+            &decision.decision_id,
+            &DecisionResolution {
+                resolution: Resolution::Rerun,
+                note: None,
+                model: None,
+                role: None,
+                edit_definition: None,
+            }
+        )?,
+        "decision not resolved"
+    );
+    let retried = harness.next_dispatch().await?;
+    ensure!(
+        retried.step_id == second.step_id && retried.context == second.context,
+        "wrong retried member {retried:?}"
+    );
+    send(&event_tx, ok(&retried, "second"))?;
+    let merge = harness.next_dispatch().await?;
+    ensure!(
+        merge.step_id == "merge" && merge.context.as_deref() == Some("first\nsecond"),
+        "wrong fan-in {merge:?}"
+    );
+    send(&event_tx, ok(&merge, "merged"))?;
+    harness.wait_run_state(&run_id, RunState::Completed).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn recovery_edit_drops_workers_when_pool_becomes_inference() -> Result<()> {
+    let mut harness = Harness::new("edit-pool")?;
+    let (engine, event_tx, _task) = harness.build_engine(2)?;
+    let mut pool = step_def("pool", "pool");
+    pool.kind = StepKind::Pool;
+    pool.cap = Some(1);
+    pool.max_attempts = Some(1);
+    let run_id = engine.submit(&Workflow {
+        steps: vec![step_def("source", "source"), pool, step_def("merge", "merge")],
+        edges: vec![dep("source", "pool"), dep("pool", "merge")],
+    })?;
+    connect(&event_tx)?;
+    let source = harness.next_dispatch().await?;
+    send(&event_tx, ok(&source, "one"))?;
+    let member = harness.next_dispatch().await?;
+    send(&event_tx, crash(&member, "failed"))?;
+    let decision = wait_decision(&harness, &run_id, DecisionKind::Recovery).await?;
+    let edited = r#"{"step":[{"id":"pool","kind":"inference","prompt":"replacement"}],"edge":[]}"#;
+    ensure!(
+        resolve(
+            &harness,
+            &decision.decision_id,
+            &DecisionResolution {
+                resolution: Resolution::Edit,
+                note: None,
+                model: None,
+                role: None,
+                edit_definition: Some(edited.to_owned()),
+            }
+        )?,
+        "decision not resolved"
+    );
+    harness.wait_run_state(&run_id, RunState::Completed).await?;
+    ensure!(harness.step(&run_id, "pool#1")?.is_none(), "obsolete worker survived replacement");
+    Ok(())
+}
+
+#[tokio::test]
 async fn recovery_cancel_terminates_run() -> Result<()> {
     let mut harness = Harness::new("cancel")?;
     let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
@@ -453,7 +543,7 @@ async fn recovery_force_proceed_runs_skipped_steps_with_missing_input() -> Resul
 #[tokio::test]
 async fn recovery_edit_resumes_with_replacement_definition() -> Result<()> {
     let mut harness = Harness::new("edit")?;
-    let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
+    let (engine, event_tx, engine_task) = harness.build_engine(2)?;
     let mut fragile = step_def("alpha", "alpha");
     fragile.max_attempts = Some(1);
     let workflow = Workflow {
@@ -483,6 +573,14 @@ async fn recovery_edit_resumes_with_replacement_definition() -> Result<()> {
 
     let beta = harness.next_dispatch().await?;
     ensure!(beta.step_id == "beta", "edited run dispatched {}", beta.step_id);
+    let stored = harness.hub_state.load_run(&run_id)?.context("edited run missing")?;
+    ensure!(stored.record.definition == edited, "edited definition was not persisted");
+    engine_task.abort();
+    let _ = engine_task.await;
+    drop(engine);
+    drop(event_tx);
+    let (_engine, event_tx, _engine_task) = harness.build_engine(2)?;
+    connect(&event_tx)?;
     send(&event_tx, ok(&beta, "done"))?;
     harness.wait_run_state(&run_id, RunState::Completed).await?;
     ensure!(harness.step(&run_id, "alpha")?.is_none(), "stale alpha row survived the edit");
@@ -493,6 +591,31 @@ async fn recovery_edit_resumes_with_replacement_definition() -> Result<()> {
 #[tokio::test]
 async fn rerun_model_override_applies_to_first_iteration_only() -> Result<()> {
     let mut harness = Harness::new("override")?;
+    let source = |repo: &str, byte: &str| aankh_protocol::SourceSpec {
+        registry: "registry".to_owned(),
+        repo: repo.to_owned(),
+        tag: None,
+        quant: None,
+        sha256: byte.repeat(32),
+    };
+    let authored = source("authored", "ab");
+    let pinned = source("pinned", "cd");
+    harness.hub_state.add_tier("default")?;
+    harness.hub_state.set_role_mapping(
+        "default",
+        &[
+            RoleMappingEntry {
+                model: "authored-model".to_owned(),
+                footprint_bytes: None,
+                source: Some(authored.clone()),
+            },
+            RoleMappingEntry {
+                model: "pinned-model".to_owned(),
+                footprint_bytes: None,
+                source: Some(pinned.clone()),
+            },
+        ],
+    )?;
     let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
     let mut polish = step_def("polish", "polish");
     polish.model = Some("authored-model".to_owned());
@@ -534,6 +657,7 @@ async fn rerun_model_override_applies_to_first_iteration_only() -> Result<()> {
     let retried = harness.next_dispatch().await?;
     ensure!(retried.step_id == "polish", "rerun dispatched {}", retried.step_id);
     ensure!(retried.model.as_deref() == Some("pinned-model"), "rerun dispatch model was {:?}", retried.model);
+    ensure!(retried.source.as_ref() == Some(&pinned), "rerun did not carry the override's approved source");
     send(&event_tx, port(&retried, "again", "iterate"))?;
 
     let second = harness.next_dispatch().await?;
@@ -542,6 +666,10 @@ async fn rerun_model_override_applies_to_first_iteration_only() -> Result<()> {
         second.model.as_deref() == Some("authored-model"),
         "second iteration model was {:?}",
         second.model
+    );
+    ensure!(
+        second.source.as_ref() == Some(&authored),
+        "next iteration did not restore the authored model's approved source"
     );
     send(&event_tx, ok(&second, "clean"))?;
 
@@ -914,6 +1042,43 @@ async fn restart_preserves_open_decisions() -> Result<()> {
     ensure!(resolved, "gate decision was not open after restart");
     let ship = harness.next_dispatch().await?;
     ensure!(ship.step_id == "ship", "approve after restart released {}", ship.step_id);
+    send(&event_tx, ok(&ship, "done"))?;
+    harness.wait_run_state(&run_id, RunState::Completed).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_applies_resolved_gate_decision() -> Result<()> {
+    let mut harness = Harness::new("restart-resolved-gate")?;
+    let workflow = Workflow {
+        steps: vec![gate_def("gate", "approve?"), step_def("ship", "ship")],
+        edges: vec![dep("gate", "ship")],
+    };
+    let (engine, event_tx, task) = harness.build_engine(2)?;
+    let run_id = engine.submit(&workflow)?;
+    let decision = wait_decision(&harness, &run_id, DecisionKind::Gate).await?;
+    task.abort();
+    let _ = task.await;
+    drop(engine);
+    drop(event_tx);
+    ensure!(
+        resolve(
+            &harness,
+            &decision.decision_id,
+            &DecisionResolution {
+                resolution: Resolution::Approve,
+                note: Some("approved".to_owned()),
+                model: None,
+                role: None,
+                edit_definition: None,
+            }
+        )?,
+        "decision not resolved"
+    );
+    let (_engine, event_tx, _task) = harness.build_engine(2)?;
+    connect(&event_tx)?;
+    let ship = harness.next_dispatch().await?;
+    ensure!(ship.step_id == "ship" && ship.context.as_deref() == Some("approved"), "wrong dispatch {ship:?}");
     send(&event_tx, ok(&ship, "done"))?;
     harness.wait_run_state(&run_id, RunState::Completed).await?;
     Ok(())

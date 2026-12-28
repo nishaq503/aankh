@@ -11,6 +11,7 @@ use anyhow::Result;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
+use tokio::sync::watch;
 use tracing::error;
 
 pub const DEST_HUB: &str = "hub";
@@ -33,6 +34,10 @@ CREATE INDEX IF NOT EXISTS outbox_pending ON outbox (dest, kind, id);
 CREATE TABLE IF NOT EXISTS outbox_sequence (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 0),
     next_id INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outbox_stats (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 0),
+    shed_total INTEGER NOT NULL
 );
 ";
 
@@ -63,6 +68,23 @@ struct Staging {
     rows: Vec<Staged>,
     bytes: u64,
     next_id: u64,
+    shed_since_commit: u64,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("outbox is full: need {required} bytes, {available} available")]
+pub struct OutboxFull {
+    pub required: u64,
+    pub available: u64,
+    pub payload: String,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("outbox row {id} remains staged after commit failed: {source}")]
+pub struct OutboxCommitPending {
+    pub id: u64,
+    #[source]
+    pub source: anyhow::Error,
 }
 
 pub struct Outbox {
@@ -70,6 +92,7 @@ pub struct Outbox {
     staging: Mutex<Staging>,
     config: OutboxConfig,
     shed_total: AtomicU64,
+    space: watch::Sender<u64>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -97,24 +120,103 @@ impl Outbox {
             )
             .context("read outbox next id")?;
         let next_id = u64::try_from(next_id).context("outbox next id out of range")?;
+        conn.execute("INSERT OR IGNORE INTO outbox_stats (singleton, shed_total) VALUES (0, 0)", [])
+            .context("seed outbox stats")?;
+        let shed: i64 = conn
+            .query_row("SELECT shed_total FROM outbox_stats WHERE singleton = 0", [], |row| row.get(0))
+            .context("load outbox shed count")?;
+        let shed = u64::try_from(shed).context("shed count out of range")?;
+        let (space, _) = watch::channel(0);
         Ok(Self {
             conn: Mutex::new(conn),
             staging: Mutex::new(Staging {
                 rows: Vec::new(),
                 bytes: 0,
                 next_id,
+                shed_since_commit: 0,
             }),
             config,
-            shed_total: AtomicU64::new(0),
+            shed_total: AtomicU64::new(shed),
+            space,
         })
     }
 
     pub fn push(&self, dest: &str, kind: &str, payload: String) -> Result<u64> {
-        let id = {
-            let mut staging = lock(&self.staging);
-            let id = staging.next_id;
-            staging.next_id += 1;
-            staging.bytes += u64::try_from(payload.len()).context("payload length out of range")?;
+        let size = u64::try_from(payload.len()).context("payload length out of range")?;
+        let mut staging = lock(&self.staging);
+        let id = staging.next_id;
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction().context("begin outbox reservation")?;
+        let stored: i64 = tx
+            .query_row("SELECT COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) FROM outbox", [], |row| row.get(0))
+            .context("measure outbox")?;
+        let mut total = u64::try_from(stored).context("outbox size out of range")?.saturating_add(staging.bytes);
+        let mut shed = 0u64;
+        while total.saturating_add(size) > self.config.disk_bytes {
+            let oldest = tx
+                .query_row(
+                    "SELECT id, LENGTH(CAST(payload AS BLOB)) FROM outbox WHERE kind = ?1 ORDER BY id LIMIT 1",
+                    params![KIND_TELEMETRY],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()
+                .context("scan shed telemetry")?;
+            let Some((old_id, bytes)) = oldest else { break };
+            tx.execute("DELETE FROM outbox WHERE id = ?1", params![old_id]).context("shed telemetry")?;
+            total = total.saturating_sub(u64::try_from(bytes).context("telemetry size out of range")?);
+            shed += 1;
+        }
+        let mut staged_shed = Vec::new();
+        for row in &staging.rows {
+            if total.saturating_add(size) <= self.config.disk_bytes {
+                break;
+            }
+            if row.kind == KIND_TELEMETRY {
+                total = total.saturating_sub(u64::try_from(row.payload.len()).context("telemetry size out of range")?);
+                staged_shed.push(row.id);
+                shed += 1;
+            }
+        }
+        let fits = total.saturating_add(size) <= self.config.disk_bytes;
+        if !fits && kind != KIND_TELEMETRY {
+            return Err(OutboxFull {
+                required: size,
+                available: self.config.disk_bytes.saturating_sub(total),
+                payload,
+            }
+            .into());
+        }
+        if !fits {
+            shed += 1;
+        }
+        if shed > 0 {
+            tx.execute(
+                "UPDATE outbox_stats SET shed_total = shed_total + ?1 WHERE singleton = 0",
+                params![i64::try_from(shed)?],
+            )
+            .context("persist shed telemetry count")?;
+        }
+        if !fits {
+            tx.execute(
+                "UPDATE outbox_sequence SET next_id = MAX(next_id, ?1) WHERE singleton = 0",
+                params![i64::try_from(id + 1)?],
+            )
+            .context("persist shed telemetry sequence")?;
+        }
+        tx.commit().context("commit outbox reservation")?;
+        drop(conn);
+        if !staged_shed.is_empty() {
+            staging.rows.retain(|row| !staged_shed.contains(&row.id));
+            staging.bytes = staging.rows.iter().map(|row| row.payload.len() as u64).sum();
+        }
+        if shed > 0 {
+            staging.shed_since_commit += shed;
+            self.shed_total.fetch_add(shed, Ordering::Relaxed);
+            error!(shed, "outbox quota exceeded; telemetry samples shed");
+        }
+        staging.next_id += 1;
+        if fits {
+            staging.bytes += size;
             staging.rows.push(Staged {
                 id,
                 dest: dest.to_owned(),
@@ -122,52 +224,62 @@ impl Outbox {
                 payload,
                 created_ms: now_ms(),
             });
-            id
-        };
-        let ram_full = lock(&self.staging).bytes >= self.config.ram_bytes;
+        }
+        let ram_full = staging.bytes >= self.config.ram_bytes;
+        drop(staging);
         if ram_full {
-            self.commit()?;
+            self.commit().map_err(|source| OutboxCommitPending { id, source })?;
         }
         Ok(id)
     }
 
     pub fn commit(&self) -> Result<u64> {
-        let rows = {
-            let mut staging = lock(&self.staging);
-            if staging.rows.is_empty() {
-                return Ok(0);
-            }
-            staging.bytes = 0;
-            std::mem::take(&mut staging.rows)
-        };
-        {
-            let mut conn = lock(&self.conn);
-            let transaction = conn.transaction().context("begin outbox commit")?;
-            for row in &rows {
-                transaction
-                    .execute(
-                        "INSERT INTO outbox (id, dest, kind, payload, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![
-                            i64::try_from(row.id).context("outbox id out of i64 range")?,
-                            row.dest,
-                            row.kind,
-                            row.payload,
-                            i64::try_from(row.created_ms).context("created_ms out of i64 range")?
-                        ],
-                    )
-                    .context("insert outbox row")?;
-            }
-            if let Some(last) = rows.iter().map(|row| row.id).max() {
-                transaction
-                    .execute(
-                        "UPDATE outbox_sequence SET next_id = MAX(next_id, ?1) WHERE singleton = 0",
-                        params![i64::try_from(last + 1).context("outbox next id out of i64 range")?],
-                    )
-                    .context("persist outbox sequence")?;
-            }
-            transaction.commit().context("commit outbox group")?;
+        let mut staging = lock(&self.staging);
+        if staging.rows.is_empty() {
+            return Ok(std::mem::take(&mut staging.shed_since_commit));
         }
-        self.enforce_disk_quota()
+        let mut conn = lock(&self.conn);
+        let transaction = conn.transaction().context("begin outbox commit")?;
+        for row in &staging.rows {
+            transaction
+                .execute(
+                    "INSERT INTO outbox (id, dest, kind, payload, created_ms) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![i64::try_from(row.id)?, row.dest, row.kind, row.payload, i64::try_from(row.created_ms)?],
+                )
+                .context("insert outbox row")?;
+        }
+        transaction
+            .execute(
+                "UPDATE outbox_sequence SET next_id = MAX(next_id, ?1) WHERE singleton = 0",
+                params![i64::try_from(staging.next_id)?],
+            )
+            .context("persist outbox sequence")?;
+        transaction.commit().context("commit outbox group")?;
+        staging.rows.clear();
+        staging.bytes = 0;
+        Ok(std::mem::take(&mut staging.shed_since_commit))
+    }
+
+    pub(crate) async fn push_reliable(&self, dest: &str, kind: &str, mut payload: String) -> Result<u64> {
+        anyhow::ensure!(payload.len() as u64 <= self.disk_bytes(), "{kind} payload exceeds the outbox quota");
+        let mut space = self.subscribe_space();
+        let id = loop {
+            match self.push(dest, kind, payload) {
+                Ok(id) => break id,
+                Err(error) => match error.downcast::<OutboxFull>() {
+                    Ok(full) => {
+                        payload = full.payload;
+                        space.changed().await.context("wait for outbox space")?;
+                    }
+                    Err(error) => break error.downcast::<OutboxCommitPending>()?.id,
+                },
+            }
+        };
+        while let Err(error) = self.commit() {
+            tracing::warn!(%error, id, "outbox commit failed; retrying staged row");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        Ok(id)
     }
 
     pub fn pending(&self, dest: &str, kind: &str, limit: usize) -> Result<Vec<(u64, String)>> {
@@ -196,7 +308,28 @@ impl Outbox {
                 params![dest, kind, i64::try_from(up_to).context("ack out of i64 range")?],
             )
             .context("delete acked rows")?;
+        if removed > 0 {
+            self.space.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
         u64::try_from(removed).context("removed count out of range")
+    }
+
+    pub fn acknowledge_one(&self, dest: &str, kind: &str, id: u64) -> Result<bool> {
+        let conn = lock(&self.conn);
+        let removed = conn
+            .execute(
+                "DELETE FROM outbox WHERE dest = ?1 AND kind = ?2 AND id = ?3",
+                params![dest, kind, i64::try_from(id).context("ack id out of range")?],
+            )
+            .context("delete acknowledged row")?;
+        if removed > 0 {
+            self.space.send_modify(|generation| *generation = generation.wrapping_add(1));
+        }
+        Ok(removed > 0)
+    }
+
+    pub fn subscribe_space(&self) -> watch::Receiver<u64> {
+        self.space.subscribe()
     }
 
     pub fn shed_total(&self) -> u64 {
@@ -205,47 +338,6 @@ impl Outbox {
 
     pub fn disk_bytes(&self) -> u64 {
         self.config.disk_bytes
-    }
-
-    fn enforce_disk_quota(&self) -> Result<u64> {
-        let conn = lock(&self.conn);
-        let mut total: i64 = conn
-            .query_row("SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM outbox", [], |row| row.get(0))
-            .context("measure outbox size")?;
-        let limit = i64::try_from(self.config.disk_bytes).context("disk quota out of i64 range")?;
-        let mut shed = 0u64;
-        let mut shed_weights = 0u64;
-        while total > limit {
-            let oldest = conn
-                .query_row("SELECT id, kind, LENGTH(payload) FROM outbox ORDER BY id LIMIT 1", [], |row| {
-                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?))
-                })
-                .optional()?;
-            let Some((id, kind, size)) = oldest else {
-                break;
-            };
-            conn.execute("DELETE FROM outbox WHERE id = ?1", params![id]).context("delete shed row")?;
-            total -= size;
-            shed += 1;
-            if kind == KIND_WEIGHTS {
-                shed_weights += 1;
-            }
-        }
-        if shed > 0 {
-            self.shed_total.fetch_add(shed, Ordering::Relaxed);
-            error!(
-                shed,
-                disk_bytes = self.config.disk_bytes,
-                "shed-telemetry gap: outbox disk quota exceeded; oldest entries dropped"
-            );
-        }
-        if shed_weights > 0 {
-            error!(
-                shed_weights,
-                "weight upload shed: outbox disk quota exceeded; the storage cache misses these weights until the next registry pull"
-            );
-        }
-        Ok(shed)
     }
 }
 
@@ -349,6 +441,76 @@ mod tests {
         let pending = pending.unwrap_or_default();
         assert_eq!(pending.len(), 1, "newest entry survives: {pending:?}");
         assert_eq!(pending.first().map(|(id, _)| *id), Some(3));
+    }
+
+    #[test]
+    fn exact_acknowledgement_retains_other_results() -> Result<()> {
+        let outbox = Outbox::open(Path::new(":memory:"), config(1_000, 1_000))?;
+        outbox.push(DEST_HUB, KIND_STEP, "first".to_owned())?;
+        outbox.push(DEST_HUB, KIND_STEP, "second".to_owned())?;
+        outbox.commit()?;
+        anyhow::ensure!(outbox.acknowledge_one(DEST_HUB, KIND_STEP, 2)?);
+        anyhow::ensure!(outbox.pending(DEST_HUB, KIND_STEP, 10)? == vec![(1, "first".to_owned())]);
+        anyhow::ensure!(!outbox.acknowledge_one(DEST_HUB, KIND_STEP, 2)?);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_commit_keeps_staged_rows_for_retry() -> Result<()> {
+        let outbox = Outbox::open(Path::new(":memory:"), config(1_000, 1_000))?;
+        outbox.push(DEST_HUB, KIND_STEP, "result".to_owned())?;
+        lock(&outbox.conn).execute_batch("CREATE TRIGGER fail_insert BEFORE INSERT ON outbox BEGIN SELECT RAISE(FAIL, 'injected'); END;")?;
+        anyhow::ensure!(outbox.commit().is_err());
+        lock(&outbox.conn).execute_batch("DROP TRIGGER fail_insert;")?;
+        outbox.commit()?;
+        anyhow::ensure!(outbox.pending(DEST_HUB, KIND_STEP, 10)? == vec![(1, "result".to_owned())]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn reliable_enqueue_retries_after_ack_and_rejects_oversized_payload() -> Result<()> {
+        let outbox = Outbox::open(Path::new(":memory:"), config(1_000, 4))?;
+        let first = outbox.push_reliable(DEST_HUB, KIND_STEP, "full".to_owned()).await?;
+        let enqueue = outbox.push_reliable(DEST_STORAGE, KIND_PROVENANCE, "next".to_owned());
+        tokio::pin!(enqueue);
+        anyhow::ensure!(futures_util::poll!(enqueue.as_mut()).is_pending());
+        anyhow::ensure!(outbox.acknowledge_one(DEST_HUB, KIND_STEP, first)?);
+        let id = enqueue.await?;
+        anyhow::ensure!(outbox.pending(DEST_STORAGE, KIND_PROVENANCE, 10)? == vec![(id, "next".to_owned())]);
+        let oversized = outbox.push_reliable(DEST_HUB, KIND_STEP, "large".to_owned());
+        tokio::pin!(oversized);
+        anyhow::ensure!(matches!(futures_util::poll!(oversized.as_mut()), std::task::Poll::Ready(Err(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn reliable_rows_backpressure_and_ack_wakes_waiters() -> Result<()> {
+        let path = scratch("backpressure");
+        let outbox = Outbox::open(&path, config(1_000, 8))?;
+        outbox.push(DEST_HUB, KIND_TELEMETRY, "1234".to_owned())?;
+        outbox.push(DEST_HUB, KIND_STEP, "step".to_owned())?;
+        outbox.commit()?;
+        outbox.push(DEST_STORAGE, KIND_PROVENANCE, "prov".to_owned())?;
+        outbox.commit()?;
+        anyhow::ensure!(outbox.shed_total() == 1);
+        let mut space = outbox.subscribe_space();
+        let error = outbox
+            .push(DEST_STORAGE, KIND_WEIGHTS, "weight".to_owned())
+            .err()
+            .context("reliable rows must not be shed")?;
+        let full = error.downcast_ref::<OutboxFull>().context("outbox full error")?;
+        anyhow::ensure!(full.payload == "weight");
+        anyhow::ensure!(outbox.pending(DEST_HUB, KIND_STEP, 10)?.len() == 1);
+        anyhow::ensure!(outbox.pending(DEST_STORAGE, KIND_PROVENANCE, 10)?.len() == 1);
+        outbox.acknowledge(DEST_HUB, KIND_STEP, 2)?;
+        anyhow::ensure!(space.has_changed()?);
+        space.borrow_and_update();
+        drop(outbox);
+        let reopened = Outbox::open(&path, config(1_000, 8))?;
+        anyhow::ensure!(reopened.shed_total() == 1);
+        anyhow::ensure!(reopened.pending(DEST_STORAGE, KIND_PROVENANCE, 10)?.len() == 1);
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 
     #[test]

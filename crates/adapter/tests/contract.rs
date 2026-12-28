@@ -28,7 +28,6 @@ use adapter::contract::TOKEN_ENV;
 use common::ADAPTER_BIN;
 use common::FAKE_ENGINE;
 use common::FakeEngine;
-use common::PYTHON;
 use common::free_port;
 
 const EXIT_PERMANENT: i32 = 3;
@@ -140,9 +139,8 @@ fn profile_spec(profile: &str, engine: &str, address: &str) -> Value {
     })
 }
 
-fn spawn_spec(profile: &str, engine: &str, executable: &str, engine_args: &[&str], state_path: &Path) -> Value {
-    let mut args: Vec<Value> = vec![json!(FAKE_ENGINE)];
-    args.extend(engine_args.iter().map(|arg| json!(arg)));
+fn spawn_spec(profile: &str, engine: &str, engine_args: &[&str], state_path: &Path) -> Value {
+    let mut args: Vec<Value> = engine_args.iter().map(|arg| json!(arg)).collect();
     args.push(json!("--state"));
     args.push(json!(state_path.to_string_lossy()));
     json!({
@@ -150,7 +148,7 @@ fn spawn_spec(profile: &str, engine: &str, executable: &str, engine_args: &[&str
         "profile": profile,
         "mode": "spawn",
         "engine": engine,
-        "executable": executable,
+        "executable": FAKE_ENGINE,
         "args": args,
         "models": [ { "path": "/models/gamma.gguf", "alias": "gamma", "gpu": 0, "kv": 2048, "max_context": 4096 } ],
         "ready_timeout_secs": 20,
@@ -464,7 +462,7 @@ async fn spawn_mode_generates_config_and_restarts_once() -> Result<()> {
     let port = free_port()?;
     let state_path = std::env::temp_dir().join(format!("aankh-fake-spawn-{}-{port}.json", std::process::id()));
     let _ = std::fs::remove_file(&state_path);
-    let spec = spawn_spec("basalt", "spawn-engine", PYTHON, &["--models", "gamma", "--stream-chunks", "2"], &state_path);
+    let spec = spawn_spec("basalt", "spawn-engine", &["--models", "gamma", "--stream-chunks", "2"], &state_path);
     let mut adapter = start_adapter(&spec, "spawn-token").await?;
 
     ensure!(
@@ -554,6 +552,39 @@ async fn spawn_mode_generates_config_and_restarts_once() -> Result<()> {
         adapter.child.try_wait().context("adapter liveness")?.is_none(),
         "adapter survived the engine crash"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn spawned_unresponsive_engine_is_restarted_by_watchdog() -> Result<()> {
+    let port = free_port()?;
+    let state_path = std::env::temp_dir().join(format!("aankh-fake-watchdog-{}-{port}.json", std::process::id()));
+    let spec = spawn_spec("basalt", "watchdog-engine", &["--models", "gamma"], &state_path);
+    let mut adapter = start_adapter(&spec, "watchdog-token").await?;
+    let engine_port = adapter.handshake.engine_port.context("engine port")?;
+    let client = adapter.client()?;
+    poll_until(Duration::from_secs(20), || async {
+        Ok((client.health().await?.readiness == Readiness::Ready).then_some(()))
+    })
+    .await?
+    .context("engine never became ready")?;
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .post(format!("http://127.0.0.1:{engine_port}/__harness/unresponsive"))
+        .send()
+        .await?
+        .error_for_status()?;
+    let restarted = poll_until(Duration::from_secs(20), || async {
+        let state = std::fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        Ok(state.filter(|state| state.get("engines_started").and_then(Value::as_i64) == Some(2)))
+    })
+    .await?
+    .context("watchdog did not restart the unresponsive process")?;
+    ensure!(restarted.get("pid").and_then(Value::as_u64) != adapter.handshake.engine_pid.map(u64::from));
+    ensure!(adapter.child.try_wait()?.is_none());
     Ok(())
 }
 
@@ -911,7 +942,7 @@ async fn spawn_flag_injection_is_engine_specific() -> Result<()> {
         let _ = std::fs::remove_file(&state_path);
         let mut engine_args: Vec<&str> = vec!["--engine", profile, "--models", "gamma"];
         engine_args.extend_from_slice(&operator_args);
-        let spec = spawn_spec(profile, "spawn-inject", PYTHON, &engine_args, &state_path);
+        let spec = spawn_spec(profile, "spawn-inject", &engine_args, &state_path);
         let adapter = start_adapter(&spec, "spawn-inject-token").await?;
         ensure!(
             adapter.handshake.profile == profile,
@@ -966,7 +997,6 @@ async fn explicit_engine_network_options_keep_tcp_spawn_available() -> Result<()
         let spec = spawn_spec(
             profile,
             "tcp-fallback",
-            PYTHON,
             &["--engine", profile, "--models", "gamma", "--host", "127.0.0.1"],
             &state_path,
         );
@@ -987,7 +1017,7 @@ async fn explicit_engine_network_options_keep_tcp_spawn_available() -> Result<()
 async fn desktop_and_attach_only_profiles_refuse_spawn() -> Result<()> {
     for profile in ["lmstudio", "generic"] {
         let state_path = std::env::temp_dir().join(format!("aankh-spawn-refuse-{profile}.json"));
-        let spec = spawn_spec(profile, "refuse", PYTHON, &["--engine", profile, "--models", "gamma"], &state_path);
+        let spec = spawn_spec(profile, "refuse", &["--engine", profile, "--models", "gamma"], &state_path);
         let status = expect_adapter_exit(&spec, "refuse-token").await?;
         ensure!(status.code() == Some(EXIT_PERMANENT), "{profile} spawn refusal exits permanently: {status}");
     }

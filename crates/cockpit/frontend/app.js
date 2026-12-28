@@ -129,24 +129,48 @@ function renderView(view) {
 }
 
 function patchLive(live) {
+  if (!live) return;
   const node = viewNodes.get(live.node_id);
-  if (!node || !live) return;
+  if (!node) return;
   const card = document.querySelector(`[data-node="${live.node_id}"]`);
   if (!card) return;
-  const patchGauge = (target, g) => {
-    const el = card.querySelector(`[data-gauge="${target.label}"]`);
-    if (!el) return;
-    const pct = g.value == null ? 0 : Math.max(0, Math.min(100, g.value));
-    const fill = el.querySelector(".bar-fill");
-    fill.style.width = `${pct.toFixed(1)}%`;
-    fill.className = `bar-fill ${pct >= 90 ? "crit" : pct >= 70 ? "hot" : ""}`;
-    const detail = g.detail ? ` · ${g.detail}` : "";
-    el.querySelector(".gauge-value").textContent =
-      `${fmt(g.value)}${g.unit}${detail}`;
+  const withHistory = (gauge, previous) =>
+    gauge && {
+      ...gauge,
+      spark: previous?.spark || [],
+      high_water: previous?.high_water ?? null,
+    };
+  const updated = {
+    ...node,
+    os: {
+      cpu: withHistory(live.os.cpu, node.os.cpu),
+      memory: withHistory(live.os.memory, node.os.memory),
+      swap: withHistory(live.os.swap, node.os.swap),
+    },
+    gpus: live.gpus.map((gpu) => {
+      const previous = node.gpus.find((item) => item.index === gpu.index);
+      return {
+        ...gpu,
+        util: withHistory(gpu.util, previous?.util),
+        memory: withHistory(gpu.memory, previous?.memory),
+      };
+    }),
+    engines: live.engines.map((engine) => {
+      const previous = node.engines.find((item) => item.engine === engine.engine);
+      return {
+        ...engine,
+        spark: previous?.spark || [],
+        kv_high_water: previous?.kv_high_water ?? null,
+      };
+    }),
   };
-  patchGauge(node.os.cpu, live.os.cpu);
-  patchGauge(node.os.memory, live.os.memory);
-  if (live.os.swap) patchGauge(node.os.swap, live.os.swap);
+  viewNodes.set(live.node_id, updated);
+  const revokeFocused = card.querySelector("[data-revoke]") === document.activeElement;
+  card.outerHTML = nodeHtml(updated);
+  if (revokeFocused)
+    document
+      .querySelector(`[data-node="${live.node_id}"] [data-revoke]`)
+      ?.focus({ preventScroll: true });
 }
 
 function onNodeStatus(status) {
@@ -201,7 +225,7 @@ function onRosterOutcome(outcome) {
     const reason = String(outcome.refused).replaceAll("_", " ");
     pushAlert(
       "join",
-      `<strong>Introduction refused:</strong> ${esc(reason)}. <button class="btn btn-sm" type="button" data-retry-admit>Retry</button> <button class="btn btn-sm" type="button" data-dismiss-admit>Proceed degraded</button>`,
+      `<strong>Introduction refused:</strong> ${esc(reason)}. <button class="btn btn-sm" type="button" data-retry-admit>Retry</button>`,
       "warn",
     );
   }
@@ -277,10 +301,13 @@ async function init() {
   $("tab-hitl").addEventListener("click", () => showTab("hitl"));
   try {
     const id = await tauri.core.invoke("identity");
-    $("cockpit-key").textContent = id.public_key.slice(0, 16) + "…";
-    $("cockpit-key").title = id.public_key;
+    $("cockpit-key").textContent = id.public_key;
+    $("cockpit-admit-command").textContent =
+      `aankhd admit --public-key ${id.public_key} --name cockpit --operator`;
   } catch (error) {
     $("cockpit-key").textContent = String(error);
+    $("cockpit-admit-command").textContent =
+      "Admission command unavailable until the key is loaded.";
   }
   await tauri.event.listen("cockpit://connection", (event) => {
     const chip = $("conn-chip");
@@ -339,8 +366,6 @@ async function init() {
   $("alerts").addEventListener("click", (event) => {
     if (event.target.dataset.retryAdmit !== undefined) {
       $("admit-form").requestSubmit();
-    } else if (event.target.dataset.dismissAdmit !== undefined) {
-      dismissAlert("join");
     }
   });
   $("node-cards").addEventListener("click", revokeClick);

@@ -316,6 +316,7 @@ impl EditorState {
             }
             EditorAction::PatchStep { id, patch } => {
                 let index = step_index(&self.doc, &id).ok_or_else(|| format!("no step {id}"))?;
+                let kind_changed = patch.kind.is_some_and(|kind| kind != self.doc.steps[index].kind);
                 if let Some(kind) = patch.kind {
                     self.doc.steps[index].kind = kind;
                 }
@@ -349,6 +350,21 @@ impl EditorState {
                         }
                     });
                     self.doc.steps[index].ports = ports;
+                }
+                if kind_changed {
+                    let step = &mut self.doc.steps[index];
+                    match step.kind {
+                        StepKind::Hitl => {
+                            step.model = None;
+                            step.role = None;
+                            step.pin = None;
+                            step.cap = None;
+                        }
+                        StepKind::Inference => step.cap = None,
+                        StepKind::Pool => {
+                            step.cap.get_or_insert(2);
+                        }
+                    }
                 }
             }
             EditorAction::AddEdge { from, port, to } => {
@@ -887,6 +903,55 @@ mod tests {
         assert_eq!(tier_of(1.5), 2);
         assert_eq!(tier_of(3.0), 2);
         assert_eq!((box_height(0), box_height(1), box_height(2)), (36.0, 52.0, 96.0));
+    }
+
+    #[test]
+    fn changing_step_kind_keeps_workflow_valid() -> Result<()> {
+        let mut state = EditorState::default();
+        state.apply(EditorAction::AddStep { kind: StepKind::Inference }).map_err(anyhow::Error::msg)?;
+        let id = state.doc.steps[0].id.clone();
+        state
+            .apply(EditorAction::PatchStep {
+                id: id.clone(),
+                patch: StepPatch {
+                    prompt: Some("Review the result".to_owned()),
+                    pin: Some(Some("node-a".to_owned())),
+                    ..StepPatch::default()
+                },
+            })
+            .map_err(anyhow::Error::msg)?;
+        for kind in [StepKind::Hitl, StepKind::Pool, StepKind::Inference] {
+            state
+                .apply(EditorAction::PatchStep {
+                    id: id.clone(),
+                    patch: StepPatch {
+                        kind: Some(kind),
+                        ..StepPatch::default()
+                    },
+                })
+                .map_err(anyhow::Error::msg)?;
+            ensure!(state.view().errors.is_empty(), "{kind:?}: {:?}", state.view().errors);
+        }
+        state
+            .apply(EditorAction::PatchStep {
+                id: id.clone(),
+                patch: StepPatch {
+                    model: Some(Some("model-a".to_owned())),
+                    ..StepPatch::default()
+                },
+            })
+            .map_err(anyhow::Error::msg)?;
+        state
+            .apply(EditorAction::PatchStep {
+                id,
+                patch: StepPatch {
+                    kind: Some(StepKind::Hitl),
+                    ..StepPatch::default()
+                },
+            })
+            .map_err(anyhow::Error::msg)?;
+        ensure!(state.view().steps[0].model.is_none(), "gate retains hidden model");
+        Ok(())
     }
 
     #[test]

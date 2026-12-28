@@ -53,19 +53,7 @@ pub(crate) async fn router_mode(shared: &Shared) -> bool {
 
 pub(crate) async fn engine_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
     if router_mode(shared).await {
-        let catalog = router_catalog(shared).await?;
-        let served = served_ids(shared).await.unwrap_or_default();
-        return Ok(catalog
-            .into_iter()
-            .map(|name| ModelInfo {
-                state: if served.iter().any(|id| id == &name) {
-                    ModelState::Loaded
-                } else {
-                    ModelState::NotLoaded
-                },
-                name,
-            })
-            .collect());
+        return router_catalog(shared).await;
     }
     let served = served_ids(shared).await?;
     Ok(served
@@ -77,23 +65,27 @@ pub(crate) async fn engine_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
         .collect())
 }
 
-async fn router_catalog(shared: &Shared) -> Result<Vec<String>> {
+async fn router_catalog(shared: &Shared) -> Result<Vec<ModelInfo>> {
     let response = shared.engine_request(reqwest::Method::GET, "/models").send().await.context("engine /models")?;
     let status = response.status();
     let value: serde_json::Value = shared::response_json(response).await.context("engine /models body")?;
     if !status.is_success() {
         anyhow::bail!("engine /models returned {status}");
     }
-    Ok(value
-        .get("models")
+    let data = value
+        .get("data")
         .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default()
+        .context("engine /models carries no data catalog")?;
+    Ok(data
         .iter()
         .filter_map(|entry| {
-            ["model", "name", "id", "filename"]
-                .iter()
-                .find_map(|key| entry.get(*key).and_then(serde_json::Value::as_str).map(str::to_owned))
+            let name = entry.get("id")?.as_str()?.to_owned();
+            let state = match entry.get("status").and_then(|status| status.get("value")).and_then(serde_json::Value::as_str) {
+                Some("loaded" | "sleeping") => ModelState::Loaded,
+                Some("loading" | "downloading") => ModelState::Loading,
+                _ => ModelState::NotLoaded,
+            };
+            Some(ModelInfo { name, state })
         })
         .collect())
 }

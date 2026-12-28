@@ -30,11 +30,18 @@ jobs:
           curl -sSfL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz | tar -xz -C "$HOME/.local/bin" actionlint
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      # release.yml is cargo-dist-generated: its template patterns are inherent to the
-      # generator and hand-edits would not survive `dist generate`, so the workflow
-      # linters gate the hand-written ci.yml.
       - name: actionlint
-        run: actionlint .github/workflows/ci.yml
+        run: >
+          actionlint
+          .github/workflows/ci.yml
+          .github/workflows/publish-crates.yml
+          .github/workflows/release-desktop.yml
+          .github/workflows/release-npm.yml
+
+      - name: Check source comments
+        run: |
+          pipx run --spec prek==0.3.10 prek run ban-source-comments --all-files
+          pipx run --spec prek==0.3.10 prek run ban-rust-comments --all-files
 
       - name: zizmor
         uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
@@ -56,7 +63,8 @@ jobs:
 
       - name: Headless isolation (ADR 0001)
         run: |
-          if cargo tree -p aankhd -p aankh-core --edges normal,build,dev | grep -iqE 'tauri|wry|webkit|gtk|dioxus|iced|slint|egui|eframe|winit|glutin'; then
+          dependencies=$(cargo tree -p aankhd -p aankh-core --edges normal,build,dev)
+          if grep -iqE 'tauri|wry|webkit|gtk|dioxus|iced|slint|egui|eframe|winit|glutin' <<< "$dependencies"; then
             echo "::error::GUI dependency leaked into headless crates (aankhd, aankh-core)"
             exit 1
           fi

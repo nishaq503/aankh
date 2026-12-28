@@ -18,7 +18,7 @@ pub(crate) fn spawn_command(spec: &EngineSpec, engine_port: u16) -> Result<tokio
 
 fn build_command(spec: &EngineSpec, engine_port: u16) -> std::process::Command {
     let mut command = shared::engine_command(spec.executable.as_deref().unwrap_or(DEFAULT_EXECUTABLE));
-    command.args(&spec.args).env("OLLAMA_HOST", format!("127.0.0.1:{engine_port}"));
+    command.arg("serve").args(&spec.args).env("OLLAMA_HOST", format!("127.0.0.1:{engine_port}"));
     command
 }
 
@@ -135,6 +135,7 @@ mod tests {
     fn spawn_uses_default_executable_and_host_env() {
         let command = build_command(&test_spec(None), 8423);
         assert_eq!(command.get_program(), std::path::Path::new("ollama"));
+        assert_eq!(command.get_args().next(), Some(std::ffi::OsStr::new("serve")));
         let host = command
             .get_envs()
             .find(|(key, _)| *key == std::ffi::OsStr::new("OLLAMA_HOST"))

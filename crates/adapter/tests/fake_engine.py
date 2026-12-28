@@ -19,12 +19,13 @@ ENGINE = "basalt"
 LOCK = threading.Lock()
 STATE = {
     "loaded": set(),
-    "loading": None,  # {"model": str, "started": float, "delay": float}
+    "loading": None,
     "cancelled": 0,
     "requests": 0,
     "slots_busy": 0,
+    "unresponsive": False,
 }
-INSTANCES = {}  # lmstudio instance_id -> model
+INSTANCES = {}
 INSTANCE_SEQ = 0
 ENGINES_STARTED = 0
 
@@ -150,9 +151,7 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
     def log_message(self, fmt, *args):
-        pass  # tests read state through endpoints, not logs
-
-    # --- plumbing ---
+        pass
 
     def _send_json(self, status, payload):
         body = json.dumps(payload).encode()
@@ -206,9 +205,11 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(503, {"status": "loading", "error": "loading model"})
 
-    # --- routes ---
 
     def do_GET(self):
+        if self.path == "/health" and STATE["unresponsive"]:
+            self._send_json(500, {"error": "unresponsive"})
+            return
         if self.path == "/__harness/state":
             with LOCK:
                 payload = {
@@ -250,8 +251,11 @@ class Handler(BaseHTTPRequestHandler):
             self._generic_get()
 
     def do_POST(self):
+        if self.path == "/__harness/unresponsive":
+            STATE["unresponsive"] = True
+            self._send_json(200, {"status": "ok"})
+            return
         if self.path == "/__harness/crash":
-            # Immediate, unflushed death: the harness tests crash isolation with it.
             os._exit(1)
         if not self._authorized():
             self._send_json(401, {"error": "unauthorized"})
@@ -270,7 +274,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "not_found"})
 
-    # --- basalt ---
 
     def _basalt_get(self):
         if self.path == "/health":
@@ -312,7 +315,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "not_found"})
 
-    # --- ollama ---
 
     def _ollama_get(self):
         if self.path == "/api/version":
@@ -340,7 +342,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "not_found"})
 
-    # --- llama.cpp ---
 
     def _llama_cpp_get(self):
         if self.path == "/health":
@@ -353,7 +354,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._openai_models(state_of=lambda name: True)
         elif self.path == "/models" and ARGS.router:
-            payload = {"models": [{"model": name} for name in model_ids()]}
+            loaded = loaded_names()
+            payload = {"object": "list", "data": [{"id": name, "object": "model", "status": {"value": "loaded" if name in loaded else "unloaded"}} for name in model_ids()]}
             self._send_json(200, payload)
         elif self.path == "/slots":
             with LOCK:
@@ -380,7 +382,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "not_found"})
 
-    # --- vllm ---
 
     def _vllm_get(self):
         if self.path == "/health":
@@ -407,7 +408,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "not_found"})
 
-    # --- sglang ---
 
     def _sglang_get(self):
         if self.path == "/health":
@@ -426,7 +426,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "not_found"})
 
-    # --- lmstudio ---
 
     def _lm_studio_get(self):
         if self.path == "/v1/models":
@@ -434,9 +433,9 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/v1/models":
             loaded = loaded_names()
             payload = {
-                "models": [{"identifier": name, "type": "llm"} for name in model_ids()],
-                "loaded_instances": [
-                    {"identifier": name, "config": {"context_length": 4096}} for name in model_ids() if name in loaded
+                "models": [
+                    {"key": name, "type": "llm", "loaded_instances": [{"id": name, "config": {"context_length": 4096}}] if name in loaded else []}
+                    for name in model_ids()
                 ],
             }
             self._send_json(200, payload)
@@ -470,7 +469,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "not_found"})
 
-    # --- mlx ---
 
     def _mlx_get(self):
         if self.path == "/health":
@@ -480,7 +478,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "not_found"})
 
-    # --- generic ---
 
     def _generic_get(self):
         if self.path == "/v1/models":
@@ -489,7 +486,6 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send_json(404, {"error": "not_found"})
 
-    # --- completions (all engines) ---
 
     def _completion(self):
         body = self._read_json()
@@ -529,7 +525,6 @@ class Handler(BaseHTTPRequestHandler):
                     "choices": [{"index": 0, "delta": {"content": f"chunk{index} "}, "finish_reason": None}],
                 }
                 if index == chunks - 1:
-                    # The final chunk carries the stats the adapter accumulates (OpenAI-style).
                     payload["usage"] = {"prompt_tokens": 64, "completion_tokens": 128, "total_tokens": 192}
                     payload.update(completion_extras())
                 self.wfile.write(f"data: {json.dumps(payload)}\n\n".encode())
@@ -538,7 +533,6 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
-            # The adapter (or the client behind it) went away mid-stream: generation cancelled.
             with LOCK:
                 STATE["cancelled"] += 1
 
@@ -568,7 +562,6 @@ def write_state_file():
 
 
 def handle_sigterm(_signum, _frame):
-    # The adapter's graceful shutdown SIGTERMs the engine; leave a marker so tests can see it.
     if ARGS and ARGS.state:
         try:
             with open(ARGS.state + ".terminated", "w", encoding="utf-8") as handle:
@@ -582,7 +575,6 @@ def resolve_port():
     if ARGS.port:
         return ARGS.port
     if ARGS.config and os.path.exists(ARGS.config):
-        # basalt binds the port from its generated config.
         try:
             with open(ARGS.config, encoding="utf-8") as handle:
                 port = json.load(handle).get("server", {}).get("port", 0)
@@ -590,7 +582,6 @@ def resolve_port():
                 return port
         except (OSError, ValueError):
             pass
-    # Ollama reads its listen address from the environment.
     host = os.environ.get("OLLAMA_HOST", "")
     if host:
         tail = host.rsplit(":", 1)[-1]

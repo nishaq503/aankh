@@ -39,18 +39,6 @@ fn parse_catalog(value: &serde_json::Value) -> Result<Vec<ModelInfo>> {
     let Some(catalog) = value.get("models").and_then(serde_json::Value::as_array) else {
         anyhow::bail!("engine /api/v1/models carries no models catalog");
     };
-    let loaded: Vec<String> = match value.get("loaded_instances") {
-        Some(serde_json::Value::Array(instances)) => instances
-            .iter()
-            .filter_map(|instance| {
-                ["identifier", "model", "id", "model_key", "key"]
-                    .iter()
-                    .find_map(|key| instance.get(*key).and_then(serde_json::Value::as_str).map(str::to_owned))
-            })
-            .collect(),
-        Some(serde_json::Value::Object(instances)) => instances.keys().cloned().collect(),
-        _ => Vec::new(),
-    };
     Ok(catalog
         .iter()
         .filter_map(|entry| {
@@ -59,7 +47,11 @@ fn parse_catalog(value: &serde_json::Value) -> Result<Vec<ModelInfo>> {
                 .find_map(|key| entry.get(*key).and_then(serde_json::Value::as_str))?
                 .to_owned();
             Some(ModelInfo {
-                state: if loaded.iter().any(|loaded| loaded == &name) {
+                state: if entry
+                    .get("loaded_instances")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|instances| !instances.is_empty())
+                {
                     ModelState::Loaded
                 } else {
                     ModelState::NotLoaded
@@ -125,11 +117,8 @@ mod tests {
     fn catalog_and_loaded_instances_drive_model_state() {
         let value = serde_json::json!({
             "models": [
-                { "identifier": "alpha", "type": "llm" },
-                { "identifier": "beta", "type": "llm" },
-            ],
-            "loaded_instances": [
-                { "identifier": "alpha", "config": { "context_length": 4096 } },
+                { "key": "alpha", "type": "llm", "loaded_instances": [{ "id": "instance-1", "config": { "context_length": 4096 } }] },
+                { "key": "beta", "type": "llm", "loaded_instances": [] },
             ],
         });
         let rows = parse_catalog(&value);
@@ -143,19 +132,6 @@ mod tests {
         let beta = rows.iter().find(|row| row.name == "beta");
         let Some(beta) = beta else { return };
         assert_eq!(beta.state, ModelState::NotLoaded);
-    }
-
-    #[test]
-    fn loaded_instances_as_object_keys_also_mark_state() {
-        let value = serde_json::json!({
-            "models": [{ "id": "gamma" }],
-            "loaded_instances": { "gamma": { "config": {} } },
-        });
-        let rows = parse_catalog(&value);
-        let Ok(rows) = rows else { return };
-        let gamma = rows.iter().find(|row| row.name == "gamma");
-        let Some(gamma) = gamma else { return };
-        assert_eq!(gamma.state, ModelState::Loaded);
     }
 
     #[test]

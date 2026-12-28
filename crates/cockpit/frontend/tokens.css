@@ -1,5 +1,4 @@
 :root {
-  /* Light Theme — Crisp Off-White, Deep Forest Emerald & Burnt Amber */
   --bg-canvas: #f8fafc;
   --bg-surface: #ffffff;
   --bg-elevated: #f1f5f9;
@@ -10,22 +9,20 @@
   --text-secondary: #475569;
   --text-muted: #64748b;
 
-  --accent-primary: #047857; /* Forest Emerald */
+  --accent-primary: #047857;
   --accent-primary-hover: #065f46;
   --accent-primary-subtle: rgba(4, 120, 87, 0.12);
   --accent-primary-contrast: #ffffff;
 
-  --accent-secondary: #d97706; /* Burnt Amber */
+  --accent-secondary: #d97706;
   --accent-secondary-hover: #b45309;
   --accent-secondary-subtle: rgba(217, 119, 6, 0.12);
 
-  /* Semantic Telemetry Status */
   --status-online: #059669;
   --status-busy: #d97706;
   --status-error: #dc2626;
   --status-idle: #64748b;
 
-  /* Run and step state palette — dots, strips, edges; label text stays neutral */
   --run-queued: #64748b;
   --run-running: #0284c7;
   --run-awaiting: #d97706;
@@ -36,7 +33,6 @@
   --run-skipped: #94a3b8;
   --run-inactive: #94a3b8;
 
-  /* Typography */
   --font-sans:
     ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
     sans-serif;
@@ -47,7 +43,6 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    /* Dark Theme — GitHub Charcoal, Phosphor Emerald & Amber Gold */
     --bg-canvas: #0d1117;
     --bg-surface: #161b22;
     --bg-elevated: #1f2630;
@@ -58,16 +53,15 @@
     --text-secondary: #94a3b8;
     --text-muted: #64748b;
 
-    --accent-primary: #10b981; /* Phosphor Emerald */
+    --accent-primary: #10b981;
     --accent-primary-hover: #34d399;
     --accent-primary-subtle: rgba(16, 185, 129, 0.15);
 
-    --accent-secondary: #f59e0b; /* Amber Gold */
+    --accent-secondary: #f59e0b;
     --accent-secondary-hover: #fbbf24;
     --accent-secondary-subtle: rgba(245, 158, 11, 0.15);
     --accent-primary-contrast: #04110c;
 
-    /* Semantic Telemetry Status */
     --status-online: #10b981;
     --status-busy: #f59e0b;
     --status-error: #f87171;
@@ -84,7 +78,6 @@
   }
 }
 
-/* Optional explicit theme toggle override via <html data-theme="dark"> */
 [data-theme="dark"] {
   --bg-canvas: #0d1117;
   --bg-surface: #161b22;

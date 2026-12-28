@@ -531,9 +531,29 @@ async fn node_cap_filter_routes_overflow_to_other_node() -> Result<()> {
     Ok(())
 }
 
+fn approve_model(hub: &HubState, model: &str) -> Result<()> {
+    hub.add_tier("default")?;
+    hub.set_role_mapping(
+        "default",
+        &[RoleMappingEntry {
+            model: model.to_owned(),
+            footprint_bytes: None,
+            source: Some(aankh_protocol::SourceSpec {
+                registry: "registry".to_owned(),
+                repo: model.to_owned(),
+                tag: None,
+                quant: None,
+                sha256: "ab".repeat(32),
+            }),
+        }],
+    )?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn residency_scores_above_headroom() -> Result<()> {
     let mut harness = Harness::new("residency")?;
+    approve_model(&harness.hub_state, "m")?;
     register_node(&harness.hub_state, NODE_A, Some("a-node"), &[])?;
     register_node(&harness.hub_state, NODE_B, Some("b-node"), &[])?;
     seed_node(
@@ -570,6 +590,7 @@ async fn residency_scores_above_headroom() -> Result<()> {
 #[tokio::test]
 async fn hub_triggers_load_for_listed_model() -> Result<()> {
     let mut harness = Harness::new("load-trigger")?;
+    approve_model(&harness.hub_state, "m-cold")?;
     seed_node(
         &harness.hub_state,
         NODE,

@@ -7,13 +7,16 @@ use anyhow::Result;
 use anyhow::ensure;
 use tokio::net::TcpListener;
 
+use aankh_core::hub_state::DecisionResolution;
 use aankh_core::hub_state::HubState;
 use aankh_core::hub_state::RoleMappingEntry;
 use aankh_core::hub_state::db_path;
 use aankh_core::identity::NodeKey;
 use aankh_core::roster::RosterStore;
 use aankh_core::run::DecisionKind;
+use aankh_core::run::DecisionState;
 use aankh_core::run::ExchangeAuthor;
+use aankh_core::run::Resolution;
 use aankh_core::run::RunState;
 use aankh_core::run::StepOrigin;
 use aankh_core::run::StepRecord;
@@ -229,6 +232,49 @@ fn high_water_marks_survive_reopen_and_raw_truncation() -> Result<()> {
         .find(|mark| mark.metric == "cpu_pct")
         .context("cpu high-water missing after reopen")?;
     ensure!((cpu.value - 42.0).abs() < f64::EPSILON, "high-water value drifted: {}", cpu.value);
+    Ok(())
+}
+
+#[test]
+fn recovery_edit_rolls_back_after_partial_database_writes() -> Result<()> {
+    let root = scratch_dir("edit-rollback")?;
+    let state = open_hub_state(&root)?;
+    state.insert_run("run", "original", RunState::AwaitingDecision)?;
+    let original = StepRecord::new("original", StepOrigin::Authored);
+    state.insert_step("run", &original)?;
+    state.save_budgets("run", &[(0, 7)])?;
+    let decision = state.open_decision("run", None, DecisionKind::Recovery, "recover")?;
+    ensure!(state.resolve_decision(
+        &decision,
+        &DecisionResolution {
+            resolution: Resolution::Edit,
+            note: None,
+            model: None,
+            role: None,
+            edit_definition: Some("replacement".to_owned()),
+        }
+    )?);
+    let external = rusqlite::Connection::open(db_path(&root))?;
+    external
+        .execute_batch("CREATE TRIGGER reject_budget BEFORE INSERT ON run_loop_budgets WHEN NEW.remaining = 3 BEGIN SELECT RAISE(FAIL, 'injected'); END;")?;
+    let replacement = StepRecord::new("replacement", StepOrigin::Authored);
+    ensure!(
+        state
+            .replace_run_definition("run", "replacement", std::slice::from_ref(&replacement), &[(0, 3)], &decision)
+            .is_err()
+    );
+    let loaded = state.load_run("run")?.context("run missing")?;
+    ensure!(loaded.record.definition == "original");
+    ensure!(loaded.record.state == RunState::AwaitingDecision);
+    ensure!(loaded.steps == [original]);
+    ensure!(loaded.budgets == [(0, 7)]);
+    ensure!(state.decision(&decision)?.context("decision missing")?.state == DecisionState::Resolved);
+    external.execute_batch("DROP TRIGGER reject_budget;")?;
+    state.replace_run_definition("run", "replacement", std::slice::from_ref(&replacement), &[(0, 3)], &decision)?;
+    let loaded = state.load_run("run")?.context("run missing")?;
+    ensure!(loaded.steps == [replacement]);
+    ensure!(loaded.budgets == [(0, 3)]);
+    ensure!(state.decision(&decision)?.context("decision missing")?.state == DecisionState::Applied);
     Ok(())
 }
 

@@ -24,7 +24,9 @@ use rusqlite::OptionalExtension;
 use rusqlite::params;
 use sha2::Digest;
 use tokio::io::AsyncRead;
+use tokio::io::AsyncReadExt;
 use tokio::io::AsyncWrite;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
@@ -41,6 +43,7 @@ use crate::outbox::DEST_STORAGE;
 use crate::outbox::KIND_PROVENANCE;
 use crate::outbox::KIND_WEIGHTS;
 use crate::outbox::Outbox;
+use crate::weights::WeightCache;
 use crate::weights::free_space_bytes;
 use crate::weights::safe_key;
 use crate::wire::decode_hex_array;
@@ -75,6 +78,7 @@ use aankh_protocol::SeqState;
 use aankh_protocol::Stored;
 use aankh_protocol::WeightData;
 use aankh_protocol::WeightGet;
+use aankh_protocol::WeightPut;
 use aankh_protocol::WeightUse;
 use aankh_protocol::challenge_sign_bytes;
 use aankh_protocol::hello_sign_bytes;
@@ -556,7 +560,7 @@ impl StorageStore {
             std::fs::rename(&staging, &path).with_context(|| format!("stage weight blob {}", path.display()))?;
             let conn = lock(&self.conn);
             if let Err(error) = conn.execute(
-                "INSERT INTO weight_registry (model, size_bytes, in_use, created_ms) VALUES (?1, ?2, 0, ?3)",
+                "INSERT INTO weight_registry (model, size_bytes, in_use, created_ms) VALUES (?1, ?2, (SELECT COALESCE(SUM(pins), 0) FROM weight_pins WHERE model = ?1), ?3)",
                 params![model, i64::try_from(progress.size_bytes)?, i64::try_from(now_ms())?],
             ) {
                 std::fs::remove_file(&path).context("remove unregistered weight")?;
@@ -676,8 +680,7 @@ impl StorageStore {
         let transaction = conn.transaction().context("begin weight pin update")?;
         let changed = if in_use {
             transaction.execute(
-                "INSERT INTO weight_pins (model, node_id, pins)
-                 SELECT model, ?2, 1 FROM weight_registry WHERE model = ?1
+                "INSERT INTO weight_pins (model, node_id, pins) VALUES (?1, ?2, 1)
                  ON CONFLICT(model, node_id) DO UPDATE SET pins = pins + 1",
                 params![model, node_id],
             )
@@ -1360,10 +1363,11 @@ pub async fn cas_record(storage_address: &str, key: &NodeKey, base_epoch: u64, r
     }
 }
 
-pub async fn weight_get(storage_address: &str, key: &NodeKey, model: &str, timeout: Duration) -> Result<Option<Vec<u8>>> {
+pub async fn weight_get_to_file(storage_address: &str, key: &NodeKey, model: &str, timeout: Duration, path: &Path, floor: u64) -> Result<bool> {
     ensure!(valid_weight_id(model), "invalid weight content identity");
     let (mut ws, mut seq, node_id) = authenticated_session(storage_address, key).await?;
-    let mut data: Vec<u8> = Vec::new();
+    let mut file = tokio::fs::File::create(path).await.context("create staged storage weight")?;
+    let mut budget = 0;
     let mut offset: u64 = 0;
     let mut expected_size = None;
     let mut digest = sha2::Sha256::new();
@@ -1394,7 +1398,8 @@ pub async fn weight_get(storage_address: &str, key: &NodeKey, model: &str, timeo
                     "invalid storage weight length"
                 );
                 digest.update(&bytes);
-                data.extend_from_slice(&bytes);
+                crate::weights::reserve_write_budget(path, floor, &mut budget, bytes.len())?;
+                file.write_all(&bytes).await.context("write staged storage weight")?;
                 if chunk.done {
                     ensure!(
                         model.strip_prefix("sha256:") == Some(aankh_protocol::hex::encode(&digest.finalize()).as_str()),
@@ -1404,8 +1409,9 @@ pub async fn weight_get(storage_address: &str, key: &NodeKey, model: &str, timeo
                 }
             }
             Message::Refused(refused) if refused.code == RefusalCode::WeightNotFound => {
+                ensure!(offset == 0, "storage lost weight during transfer");
                 let _ = ws.close(None).await;
-                return Ok(None);
+                return Ok(false);
             }
             Message::Refused(refused) => {
                 let _ = ws.close(None).await;
@@ -1417,8 +1423,9 @@ pub async fn weight_get(storage_address: &str, key: &NodeKey, model: &str, timeo
             }
         }
     }
+    file.flush().await.context("flush staged storage weight")?;
     let _ = ws.close(None).await;
-    Ok(Some(data))
+    Ok(true)
 }
 
 pub async fn weight_use(storage_address: &str, key: &NodeKey, model: &str, in_use: bool, timeout: Duration) -> Result<()> {
@@ -1434,10 +1441,98 @@ pub async fn weight_use(storage_address: &str, key: &NodeKey, model: &str, in_us
     }
 }
 
-pub async fn push_loop(storage_address: &str, key: &NodeKey, outbox: Arc<Outbox>) {
+pub fn queue_weight_upload_file(cache: &WeightCache, model: &str, path: &Path) -> Result<()> {
+    ensure!(valid_weight_id(model), "invalid weight content identity");
+    ensure!(path.parent() == Some(cache.dir()), "weight must belong to the node cache");
+    let queue = cache.dir().join(".uploads");
+    let pending = queue.join(safe_key(model));
+    if pending.exists() {
+        ensure!(verified_weight(&pending, model)?, "pending weight does not match its content identity");
+        std::fs::File::open(&pending)?.sync_all().context("sync pending weight")?;
+        std::fs::File::open(&queue)?.sync_all().context("sync weight upload queue")?;
+        return Ok(());
+    }
+    let _ = cache.evict()?;
+    ensure!(
+        free_space_bytes(cache.dir())? >= cache.free_floor_bytes(),
+        "weight upload queue is backpressured by the free-space floor"
+    );
+    std::fs::create_dir_all(&queue).context("create weight upload queue")?;
+    std::fs::File::open(cache.dir())?.sync_all().context("sync weight cache directory")?;
+    match std::fs::hard_link(path, &pending) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure!(verified_weight(&pending, model)?, "pending weight does not match its content identity");
+        }
+        Err(error) => return Err(error).context("pin pending weight upload"),
+    }
+    std::fs::File::open(&pending)?.sync_all().context("sync pending weight")?;
+    std::fs::File::open(&queue)?.sync_all().context("sync weight upload queue")?;
+    Ok(())
+}
+
+pub async fn push_pending_weights(storage_address: &str, key: &NodeKey, cache: &WeightCache) -> Result<bool> {
+    let queue = cache.dir().join(".uploads");
+    let mut entries = match std::fs::read_dir(&queue) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error).context("read weight upload queue"),
+    };
+    let Some(entry) = entries.next() else { return Ok(false) };
+    let entry = entry.context("read pending upload")?;
+    let filename = entry.file_name().into_string().map_err(|_| anyhow::anyhow!("invalid upload queue entry"))?;
+    let model = filename
+        .strip_prefix('k')
+        .and_then(|encoded| aankh_protocol::hex::decode(encoded).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .context("invalid upload queue content identity")?;
+    ensure!(valid_weight_id(&model) && safe_key(&model) == filename, "invalid upload queue content identity");
+    let path = entry.path();
+    ensure!(verified_weight(&path, &model)?, "pending weight does not match its content identity");
+    let mut file = tokio::fs::File::open(&path).await.context("open pending weight")?;
+    let size = file.metadata().await.context("stat pending weight")?.len();
+    ensure!(size > 0 && size <= MAX_WEIGHT_UPLOAD_BYTES, "invalid pending weight size");
+    let chunks = u32::try_from(size.div_ceil(WEIGHT_CHUNK_BYTES)).context("too many weight chunks")?;
+    let (mut ws, mut seq, node_id) = authenticated_session(storage_address, key).await?;
+    for number in 0..chunks {
+        let remaining = size - u64::from(number) * WEIGHT_CHUNK_BYTES;
+        let mut bytes = vec![0u8; usize::try_from(remaining.min(WEIGHT_CHUNK_BYTES))?];
+        file.read_exact(&mut bytes).await.context("read pending weight chunk")?;
+        let message = Message::WeightPut(WeightPut {
+            model: model.clone(),
+            bytes: aankh_protocol::hex::encode(&bytes),
+            size_bytes: size,
+            seq: number,
+            chunks,
+        });
+        send_envelope(&mut ws, &envelope_for(0, &node_id, &mut seq, message)).await?;
+        let response = tokio::time::timeout(crate::weights::WEIGHT_GET_TIMEOUT, next_frame(&mut ws, &mut seq, "storage upload response"))
+            .await
+            .context("storage upload response timed out")??;
+        match response.payload {
+            Message::Stored(stored) if stored.kind == "weight" && stored.name == model => {}
+            Message::Refused(refused) => anyhow::bail!("storage refused weight upload: {}", refused.code),
+            other => anyhow::bail!("storage sent {other:?} instead of the matching weight acknowledgment"),
+        }
+    }
+    let _ = ws.close(None).await;
+    std::fs::remove_file(&path).context("remove acknowledged pending weight")?;
+    std::fs::File::open(&queue)?.sync_all().context("sync acknowledged upload")?;
+    Ok(true)
+}
+
+pub async fn push_loop(storage_address: &str, key: &NodeKey, outbox: Arc<Outbox>, cache: Option<Arc<WeightCache>>) {
     let mut attempt: u32 = 0;
     loop {
-        match push_once(storage_address, key, &outbox).await {
+        let (delivered, uploaded) = tokio::join!(push_once(storage_address, key, &outbox), async {
+            if let Some(cache) = &cache {
+                push_pending_weights(storage_address, key, cache).await
+            } else {
+                Ok(false)
+            }
+        },);
+        let result = delivered.and_then(|delivered| uploaded.map(|uploaded| delivered || uploaded));
+        match result {
             Ok(true) => attempt = 0,
             Ok(false) => tokio::time::sleep(PUSH_IDLE_POLL).await,
             Err(error) => {

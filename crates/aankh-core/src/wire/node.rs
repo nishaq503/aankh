@@ -144,8 +144,9 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
         let push_outbox = Arc::clone(&outbox);
         let push_key = config.node_key.clone();
         let address = storage_address.clone();
+        let weights = config.weights.clone();
         tokio::spawn(async move {
-            storage::push_loop(&address, &push_key, push_outbox).await;
+            Box::pin(storage::push_loop(&address, &push_key, push_outbox, weights)).await;
         });
     }
     let (dispatch_tx, mut dispatch_rx) = mpsc::unbounded_channel::<(StepDispatch, HubRecord)>();
@@ -185,7 +186,7 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                             request: None,
                             outbox_id: 0,
                         };
-                        publish_step_result(&exec_outbox, &result_tx, result);
+                        publish_step_result(&exec_outbox, &result_tx, result).await;
                         return;
                     }
                     let ensure = match (&weights, model.as_deref()) {
@@ -220,10 +221,10 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                             request: None,
                             outbox_id: 0,
                         };
-                        publish_step_result(&exec_outbox, &result_tx, result);
                         if let Some(content_id) = content_id {
                             cache.unpin(&content_id);
                         }
+                        publish_step_result(&exec_outbox, &result_tx, result).await;
                         return;
                     }
                     if let Err(error) = confirm_authority(&authority_config, &authority.address, authority.epoch, &authority.node_id).await {
@@ -251,10 +252,10 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
                         request: execution.request,
                         outbox_id: 0,
                     };
-                    publish_step_result(&exec_outbox, &result_tx, result);
                     if let Some((cache, _, Some(content_id), _)) = ensure {
                         cache.unpin(&content_id);
                     }
+                    publish_step_result(&exec_outbox, &result_tx, result).await;
                 });
             }
         });
@@ -628,9 +629,9 @@ fn apply_update(state: &NodeState, update: &RosterUpdate) {
     }
 }
 
-fn publish_step_result(outbox: &Outbox, result_tx: &broadcast::Sender<StepResult>, mut result: StepResult) {
+async fn publish_step_result(outbox: &Outbox, result_tx: &broadcast::Sender<StepResult>, mut result: StepResult) {
     match serde_json::to_string(&result) {
-        Ok(text) => match outbox.push(DEST_HUB, KIND_STEP, text).and_then(|id| outbox.commit().map(|_| id)) {
+        Ok(text) => match outbox.push_reliable(DEST_HUB, KIND_STEP, text).await {
             Ok(id) => {
                 result.outbox_id = id;
                 if let Err(error) = result_tx.send(result) {

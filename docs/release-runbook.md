@@ -1,106 +1,140 @@
 # Release runbook
 
-Single-operator release process for aankh. One tag per release; the first is
-`v0.1.0` at milestone M14 (docs/build-plan.md).
+A single approved `v<version>` tag starts the Linux and macOS release channels.
+Do not create or push a production tag without separate operator approval.
+Windows, the Homebrew desktop cask, and AUR are outside this release.
 
-## What fires on a tag
+## Release channels
 
-| Workflow                   | Trigger                      | Output                                                                                                                                |
-| -------------------------- | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
-| `release.yml` (cargo-dist) | tag push                     | GitHub Release with archives, shell/PowerShell + npm installers, hashes; `publish-homebrew-formula` job pushes the Formula to the tap |
-| `release-ghcr.yml`         | tag push                     | `ghcr.io/nishaq503/aankhd:<tag>` + `:latest`, multi-arch (linux/amd64 + linux/arm64)                                                  |
-| `publish-crates.yml`       | tag push                     | crates.io in dependency order: `aankh-protocol` → `aankh-core` → `aankh-adapter` → `aankhd`, waiting for the index between crates     |
-| `release-desktop.yml`      | manual (`workflow_dispatch`) | Cockpit bundles (dmg/msi/AppImage/deb) as workflow artifacts; download them from the run page                                         |
+| Workflow | Output |
+| --- | --- |
+| `release.yml` | GitHub Release, archives, shell installers, checksums, and Homebrew formulae |
+| `release-npm.yml` | `@nishaq503/aankhd` npm fetch package, downloaded from the matching GitHub Release |
+| `publish-crates.yml` | `aankh-protocol`, `aankh-adapter`, `aankh-core`, and `aankhd`, in dependency order |
+| `release-ghcr.yml` | Multi-architecture GHCR image for Linux amd64 and arm64 |
+| `release-desktop.yml` | Cockpit bundles for macOS and Linux, attached to the GitHub Release and retained as workflow artifacts |
 
-The cockpit is a desktop app and is not published to crates.io
-(`publish = false` in `crates/cockpit/Cargo.toml`). The adapter crate is
-published as **aankh-adapter** (the bare `adapter` name is taken on crates.io);
-its library name stays `adapter`, so `use adapter::…` is unchanged for
-downstream consumers who declare `adapter = { package = "aankh-adapter" }`.
-The build plan listed only `aankh-protocol` + `aankhd` for crates.io; the
-dependency closure forces the two library crates into the order as well.
+The `aankhd` archive and npm package contain both `aankhd` and
+`aankh-adapter`. The cockpit is not published to crates.io.
 
-`release.yml` is generator-owned: change dist behavior through
-`dist-workspace.toml` (`tap`, `publish-jobs`, `installers`) and re-run
-`dist generate --mode ci`; hand edits do not survive regeneration.
+## Credentials and prerequisites
 
-## Prerequisites (one-time)
+- `CARGO_REGISTRY_TOKEN`: crates.io token with permission to publish all four crates.
+- `HOMEBREW_TAP_TOKEN`: token with write access to the existing
+  `nishaq503/homebrew-tap` repository.
+- `NPM_TOKEN`: npm automation token authorized to publish the public
+  `@nishaq503/aankhd` package. Create the npm scope and configure any required
+  registry publication policy before releasing.
+- The repository's `GITHUB_TOKEN` must be allowed to write release contents and
+  GHCR packages. Check GHCR package visibility after the first image push.
+- Install `cargo-dist` 0.34.0 for local release planning.
 
-1. `CARGO_REGISTRY_TOKEN` repository secret: a crates.io API token able to
-   publish the four crates above.
-2. `nishaq503/homebrew-tap` repository exists, plus a `HOMEBREW_TAP_TOKEN`
-   repository secret: a classic PAT with `repo` scope. The generated
-   `publish-homebrew-formula` job checks the tap out with exactly that secret
-   (the default `GITHUB_TOKEN` cannot push across repositories).
-3. GHCR needs no setup for a public repo (`packages: write` comes from
-   `GITHUB_TOKEN`); flip package visibility to public once after the first
-   image push if the repo is private.
-4. npm org + `NPM_TOKEN` are only needed if the npm fetch package is ever
-   published manually — no automation is wired (see docs/future-works.md).
+`dist-workspace.toml` sets the npm scope and release artifact targets. Its
+`allow-dirty = ["ci"]` is required because the cargo-dist 0.34.0 CI template
+reintroduces untrusted tag interpolation into shell commands. It disables the
+CI generated-file equivalence check; it does not skip workflow linting. The
+checked-in workflow retains quoted tag handling and pinned actions. Before
+regenerating, review the generated changes against that workflow, preserve
+those protections and the configured action pins, and rerun workflow linting.
+Do not replace the hardened workflow with unreviewed generator output.
+
+## Rehearsal before approval
+
+Run release preparation on disposable machines and without production
+credentials. These commands do not publish a release or install a system
+service:
+
+```sh
+dist plan --output-format=json > /tmp/aankh-dist-plan.json
+dist build --artifacts=global --output-format=json > /tmp/aankh-dist-global.json
+npm publish --dry-run --ignore-scripts --access public target/distrib/aankhd-npm-package.tar.gz
+actionlint .github/workflows/release-npm.yml .github/workflows/release-desktop.yml .github/workflows/release-ghcr.yml .github/workflows/publish-crates.yml
+actionlint -ignore 'SC2086|SC2129|SC2001' .github/workflows/release.yml
+```
+
+The generated workflow command excludes its existing ShellCheck findings for
+SC2086, SC2129, and SC2001; review those findings when changing that workflow.
+Check the plan and artifacts for all four target triples, the shell installer,
+formula, npm package, checksums, and both daemon binaries. Global-only builds do
+not build the platform archives, so they cannot verify their checksums or run
+the installers. Build the target archives in an isolated CI rehearsal and test
+the downloaded shell and npm installers and Homebrew formula there. Run
+`cargo publish --dry-run` in dependency order once each dependency version is
+available to Cargo; a dry run does not publish an unavailable dependency for
+subsequent packages. Build the container with `docker buildx build` using an
+OCI output rather than `--push`, and run it on each supported architecture.
+Build the Tauri bundles on each target runner and verify the macOS signature as
+shown below. These are rehearsal steps, not evidence that a production
+channel has been published.
+
+## Service smoke checks
+
+Use disposable Linux and macOS machines with an accessible storage node. Place
+the release binaries at their final path first, and obtain the storage node's
+public key through the trusted introduction procedure. The storage argument
+must be `wss://host:port#<64-hex-public-key>`. Installing starts a system
+service and creates a dedicated user and files under `/etc/aankh` and
+`/var/lib/aankh`; do not run it on a production machine as a rehearsal.
+
+On Linux, after installing in the disposable machine, check:
+
+```sh
+systemd-analyze verify /etc/systemd/system/aankhd.service
+systemctl is-active aankhd.service
+systemctl show aankhd.service -p User -p Group
+id aankh
+journalctl -u aankhd.service -b --no-pager
+```
+
+If `video` or `render` groups exist, `id aankh` must list them. Check that the
+service connects to the intended storage node, and that a spawned engine can
+access the machine's GPU and its model files.
+
+On macOS, after installing in the disposable machine, check:
+
+```sh
+plutil -lint /Library/LaunchDaemons/com.aankh.aankhd.plist
+sudo launchctl print system/com.aankh.aankhd
+```
+
+Check the reported process, storage connection, and engine access. Destroy the
+disposable machines after testing; do not copy their node keys to production.
 
 ## Cutting a release
 
-1. Bump versions in lockstep:
-   - `Cargo.toml` → `[workspace.package] version`
-   - `crates/cockpit/tauri.conf.json` → `version`
-   - run `cargo check` so `Cargo.lock` records the new versions, then commit.
-2. Tag and push:
-   ```sh
-   git tag v0.1.0
-   git push origin v0.1.0
-   ```
-3. Watch the three tag workflows. `publish-crates.yml` waits up to 15 minutes
-   per crate for the crates.io index; a timeout there means the index lagged —
-   check what already published (`cargo search` or the crates.io page) before
-   rerunning for the remaining crates.
-4. For the desktop bundles, run **Release Desktop** manually and download the
-   four artifacts.
+1. Update the workspace and cockpit versions in lockstep and update `Cargo.lock`.
+   Review the release plan and complete the rehearsals above.
+2. Obtain separate approval for the exact production tag and commit.
+3. Create and push that tag only after approval. Watch all five workflows.
+   The crates workflow waits up to 15 minutes for each dependency version in
+   the crates.io index. Before rerunning a partial publication, inspect which
+   versions already exist; published crate versions are immutable.
+4. Check the release assets, tap formula, npm package, container image, and
+   desktop bundles. Put the Gatekeeper instructions below in release notes.
 
-## macOS Gatekeeper (ad-hoc signing)
+## macOS Gatekeeper
 
-v0.1 macOS bundles are ad-hoc signed (`signingIdentity: "-"` in
-`crates/cockpit/tauri.conf.json`) — no Developer ID, no notarization. Gatekeeper
-quarantines the downloaded app, so the first launch on each machine needs one
-documented step:
+The cockpit configuration requests ad-hoc signing, not Developer ID signing or
+notarization. The desktop workflow verifies the built app's signature. To
+verify an extracted app independently, run:
+
+```sh
+codesign --verify --deep --strict --verbose=2 /Applications/aankh.app
+codesign -dv --verbose=4 /Applications/aankh.app 2>&1 | grep -Fx 'Signature=adhoc'
+```
+
+For a quarantined app, the operator can right-click and choose Open, then
+confirm in System Settings, or remove quarantine after verifying the download:
 
 ```sh
 xattr -dr com.apple.quarantine /Applications/aankh.app
 ```
 
-or right-click → **Open** once, then confirm in System Settings → Privacy &
-Security. Re-document this step in the release notes; a Developer ID +
-notarization setup (6 CI secrets) replaces it only if aankh gets distributed
-beyond the operator (docs/build-plan.md).
+## Rollback
 
-## Verifying
-
-```sh
-docker pull ghcr.io/nishaq503/aankhd:v0.1.0
-docker run --rm ghcr.io/nishaq503/aankhd:v0.1.0 --help
-cargo install aankhd --version 0.1.0   # installs aankhd + aankh-adapter
-brew install nishaq503/tap/aankh       # once the tap Formula lands
-```
-
-The dist archive and the container both ship `aankhd` **and**
-`aankh-adapter` side by side: the supervisor resolves the adapter binary next
-to `current_exe()`, and the `aankhd` package carries an `aankh-adapter`
-wrapper bin so installers never miss it.
-
-## Rolling back
-
-- crates.io: `cargo yank -p <crate> -V <version>` (publish is immutable; yank
-  hides it from new resolves).
-- GitHub Release: delete the release and the tag (`git push --delete origin
-v0.1.0`, locally too).
-- GHCR: delete the version from the package settings page.
-- Tap: `git revert` the formula commit in `nishaq503/homebrew-tap`.
-
-## Known gaps
-
-- No changelog automation: dist generates release notes from tags/PRs only;
-  write the highlight list by hand into the release body if needed.
-- No npm publishing wired up: the npm installer artifact exists, but the npm
-  package itself is not published automatically.
-- The homebrew Formula ships without a `homepage` (cargo-dist warns; the
-  generated job's `brew style --except FormulaAudit/Homepage` tolerates it).
-  A homepage distinct from `repository` rides a real domain.
+- Yank an affected crates.io version with `cargo yank -p <crate> -V <version>`.
+- Remove or mark the GitHub Release as appropriate; deleting a tag requires a
+  separate operator decision.
+- Delete the affected GHCR version in package settings.
+- Revert the formula commit in `nishaq503/homebrew-tap`.
+- Follow npm's registry policy for deprecating or unpublishing a bad version.

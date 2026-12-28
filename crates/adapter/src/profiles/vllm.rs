@@ -21,7 +21,7 @@ pub(crate) fn spawn_command(spec: &EngineSpec, engine_port: u16, socket: Option<
 
 fn build_command(spec: &EngineSpec, engine_port: u16, socket: Option<&std::path::Path>) -> std::process::Command {
     let mut command = shared::engine_command(spec.executable.as_deref().unwrap_or(DEFAULT_EXECUTABLE));
-    command.args(&spec.args).arg("serve");
+    command.arg("serve").args(&spec.args);
     if let Some(path) = shared::first_model_path(spec) {
         command.arg("--model").arg(path);
     }
@@ -136,11 +136,7 @@ mod tests {
         assert!(serve.is_some(), "serve subcommand injected: {args:?}");
         let Some(serve) = serve else { return };
         let operator = args.iter().position(|arg| arg == "--tensor-parallel-size");
-        assert!(operator.is_some_and(|pos| pos < serve), "operator args precede serve: {args:?}");
-        assert!(
-            args.windows(2).any(|window| window == ["serve", "--model"]),
-            "serve subcommand injected: {args:?}"
-        );
+        assert!(operator.is_some_and(|pos| pos > serve), "serve options follow subcommand: {args:?}");
         assert!(args.windows(2).any(|window| window == ["--model", "/models/qwen.gguf"]), "model flag: {args:?}");
         assert!(!args.iter().any(|arg| arg.contains("sekret")));
         assert!(

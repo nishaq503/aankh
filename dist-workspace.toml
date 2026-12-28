@@ -5,6 +5,8 @@ members = ["cargo:."]
 [dist]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax)
 cargo-dist-version = "0.34.0"
+# The upstream CI template does not preserve the checked-in tag-input hardening.
+allow-dirty = ["ci"]
 # CI backends to support
 ci = "github"
 # The installers to generate for each app
@@ -19,7 +21,14 @@ install-updater = false
 # HOMEBREW_TAP_TOKEN secret wired into the generated release workflow
 # (docs/release-runbook.md).
 publish-jobs = ["homebrew"]
+# Publish the fetch package under the operator's npm namespace.
+npm-scope = "@nishaq503"
 # Homebrew tap the generated Formula is pushed to; create the repo once
 # (docs/release-runbook.md). crates.io publishing runs in dependency order
 # via .github/workflows/publish-crates.yml instead of dist.
 tap = "nishaq503/homebrew-tap"
+
+[dist.github-action-commits]
+"actions/checkout" = "d23441a48e516b6c34aea4fa41551a30e30af803"
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333"
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"

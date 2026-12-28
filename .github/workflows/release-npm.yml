@@ -1,0 +1,53 @@
+name: Release npm
+
+on:
+  push:
+    tags:
+      - "**[0-9]+.[0-9]+.[0-9]+*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+      - name: Fetch and publish release package
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "aankhd") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::release tag must match v$version"
+            exit 1
+          fi
+          for attempt in $(seq 1 180); do
+            if gh release download "$GITHUB_REF_NAME" --pattern 'aankhd-npm-package.tar.gz' --dir "$RUNNER_TEMP"; then
+              break
+            fi
+            if [ "$attempt" -eq 180 ]; then
+              echo '::error::npm package was not released within 30 minutes'
+              exit 1
+            fi
+            sleep 10
+          done
+          package="$RUNNER_TEMP/aankhd-npm-package.tar.gz"
+          tar -xOzf "$package" package/package.json | jq -e --arg version "$version" '.name == "@nishaq503/aankhd" and .version == $version' > /dev/null
+          npm publish --access public "$package"

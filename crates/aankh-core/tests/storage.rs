@@ -56,6 +56,19 @@ fn content_id(data: &[u8]) -> String {
     format!("sha256:{}", aankh_protocol::hex::encode(&sha2::Sha256::digest(data)))
 }
 
+async fn weight_get(address: &str, key: &NodeKey, model: &str, timeout: Duration) -> Result<Option<Vec<u8>>> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "aankh-weight-test-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let result = wire::storage::weight_get_to_file(address, key, model, timeout, &path, 0).await;
+    let bytes = if matches!(result, Ok(true)) { Some(std::fs::read(&path)?) } else { None };
+    let _ = std::fs::remove_file(&path);
+    result.map(|_| bytes)
+}
+
 fn hub_address(key: &NodeKey) -> String {
     tls::format_address("127.0.0.1:9", &key.public_hex())
 }
@@ -350,7 +363,7 @@ async fn uploads_reject_overflow_corruption_and_other_uploaders() -> Result<()> 
     request(&mut client, put(&model, b"de", 1, 2, 4)).await?;
     ensure!(matches!(respond(&mut client).await?, Message::Refused(refused) if refused.code == RefusalCode::Malformed));
     ensure!(!staging.exists());
-    ensure!(wire::storage::weight_get(&storage.address, &owner, &model, CLIENT_TIMEOUT).await?.is_none());
+    ensure!(weight_get(&storage.address, &owner, &model, CLIENT_TIMEOUT).await?.is_none());
     request(&mut client, put(&model, b"a", 0, 2, 4)).await?;
     ensure!(matches!(respond(&mut client).await?, Message::Stored(_)));
     request(
@@ -377,7 +390,7 @@ async fn uploads_reject_overflow_corruption_and_other_uploaders() -> Result<()> 
         .join("weights")
         .join(aankh_protocol::hex::encode(model.as_bytes()));
     std::fs::write(path, b"xxxx")?;
-    ensure!(wire::storage::weight_get(&storage.address, &owner, &model, CLIENT_TIMEOUT).await.is_err());
+    ensure!(weight_get(&storage.address, &owner, &model, CLIENT_TIMEOUT).await.is_err());
     storage.task.abort();
     Ok(())
 }
@@ -607,9 +620,9 @@ async fn stray_machine_is_refused_everywhere_until_a_hub_bootstraps_the_roster()
     let outcome = wire::storage::replicate(&storage.address, &hub_key, 1, &hub_address(&hub_key), &snapshot_json, CLIENT_TIMEOUT).await?;
     ensure!(outcome == ReplicateOutcome::Replicated(1), "bootstrap replication: {outcome:?}");
 
-    let missing = wire::storage::weight_get(&storage.address, &peer_key, &content_id(b"missing"), CLIENT_TIMEOUT).await?;
+    let missing = weight_get(&storage.address, &peer_key, &content_id(b"missing"), CLIENT_TIMEOUT).await?;
     ensure!(missing.is_none(), "an admitted weight fetch must be answered after replication");
-    let stray = wire::storage::weight_get(&storage.address, &stray_key, &content_id(b"missing"), CLIENT_TIMEOUT).await;
+    let stray = weight_get(&storage.address, &stray_key, &content_id(b"missing"), CLIENT_TIMEOUT).await;
     ensure!(stray.is_err(), "a stray stays out of a populated roster");
 
     storage.task.abort();
@@ -740,7 +753,7 @@ async fn a_node_cannot_release_another_nodes_pin_or_overwrite_a_weight() -> Resu
     let mut attacker = raw_client(&storage.address, &other).await?;
     request(&mut attacker, put(&model, b"poisoned", 0, 1, 8)).await?;
     let _ = respond(&mut attacker).await?;
-    let got = wire::storage::weight_get(&storage.address, &owner, &model, CLIENT_TIMEOUT).await?;
+    let got = weight_get(&storage.address, &owner, &model, CLIENT_TIMEOUT).await?;
     ensure!(got.as_deref() == Some(&b"original"[..]), "a non-hub upload must not overwrite: {got:?}");
 
     storage.task.abort();
@@ -770,7 +783,7 @@ async fn chunked_weight_rides_the_outbox_and_reassembles() -> Result<()> {
         outbox.pending(DEST_STORAGE, KIND_WEIGHTS, 64)?.is_empty(),
         "delivered chunk rows must be acknowledged"
     );
-    let got = wire::storage::weight_get(&storage.address, &key, &model, Duration::from_secs(5)).await?;
+    let got = weight_get(&storage.address, &key, &model, Duration::from_secs(5)).await?;
     ensure!(got.as_deref() == Some(data.as_slice()), "the reassembled weight must match the upload");
     let rows = storage.store.weight_list()?;
     ensure!(
@@ -782,7 +795,7 @@ async fn chunked_weight_rides_the_outbox_and_reassembles() -> Result<()> {
     weights::queue_weight_upload(&outbox, &small_model, b"tiny", 64)?;
     let delivered = wire::storage::push_once(&storage.address, &key, &outbox).await?;
     ensure!(delivered, "the single-chunk weight was not delivered");
-    let got = wire::storage::weight_get(&storage.address, &key, &small_model, Duration::from_secs(5)).await?;
+    let got = weight_get(&storage.address, &key, &small_model, Duration::from_secs(5)).await?;
     ensure!(got.as_deref() == Some(&b"tiny"[..]), "the single-chunk weight must round-trip");
 
     storage.task.abort();
@@ -809,7 +822,7 @@ async fn storage_serves_a_weight_larger_than_one_get_chunk() -> Result<()> {
     weights::queue_weight_upload(&outbox, &model, &data, 1 << 20)?;
     let delivered = wire::storage::push_once(&storage.address, &key, &outbox).await?;
     ensure!(delivered, "the huge weight chunks were not delivered");
-    let got = wire::storage::weight_get(&storage.address, &key, &model, Duration::from_secs(30)).await?;
+    let got = weight_get(&storage.address, &key, &model, Duration::from_secs(30)).await?;
     ensure!(got.as_deref() == Some(data.as_slice()), "a multi-chunk fetch must reassemble the full weight");
     storage.task.abort();
     Ok(())
@@ -1074,6 +1087,130 @@ async fn human_decided_purge_reclaims_storage_and_spares_in_use_pins() -> Result
 }
 
 #[tokio::test]
+async fn pending_weight_survives_restart_replays_and_keeps_early_storage_pin() -> Result<()> {
+    let root = scratch_dir("durable-weight")?;
+    let storage = start_storage(&root, "durable-weight").await?;
+    let key = NodeKey::generate();
+    storage.store.set_roster(&[entry(&key, "up")])?;
+    let data = vec![37u8; usize::try_from(wire::storage::WEIGHT_CHUNK_BYTES)? + 17];
+    let model = content_id(&data);
+    wire::storage::weight_use(&storage.address, &key, &model, true, CLIENT_TIMEOUT).await?;
+    let cache_dir = root.join("cache");
+    let cache = weights::WeightCache::open(&cache_dir, 0)?;
+    cache.put(&model, &data)?;
+    let path = cache.path_for(&model);
+    wire::storage::queue_weight_upload_file(&cache, &model, &path)?;
+    wire::storage::queue_weight_upload_file(&cache, &model, &path)?;
+    ensure!(
+        std::fs::read_dir(cache_dir.join(".uploads"))?.count() == 1,
+        "queue must deduplicate content IDs"
+    );
+    let mut client = raw_client(&storage.address, &key).await?;
+    let split = usize::try_from(wire::storage::WEIGHT_CHUNK_BYTES)?;
+    request(&mut client, put(&model, &data[..split], 0, 2, data.len() as u64)).await?;
+    ensure!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    drop(client);
+    drop(cache);
+    let restarted = weights::WeightCache::open(&cache_dir, u64::MAX)?;
+    ensure!(restarted.evict_with(0)?.is_empty(), "pending inode must not be counted as reclaimable");
+    ensure!(path.exists(), "queued weight must stay pinned across restart");
+    ensure!(
+        wire::storage::push_pending_weights(&storage.address, &key, &restarted).await?,
+        "upload did not resume"
+    );
+    ensure!(
+        std::fs::read_dir(cache_dir.join(".uploads"))?.next().is_none(),
+        "acknowledged queue entry remains"
+    );
+    let rows = storage.store.weight_list()?;
+    ensure!(rows.iter().any(|row| row.model == model && row.in_use), "pin issued before upload was lost");
+    ensure!(weight_get(&storage.address, &key, &model, Duration::from_secs(30)).await?.as_deref() == Some(data.as_slice()));
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn registry_digest_mismatch_is_not_published_or_queued() -> Result<()> {
+    let root = scratch_dir("weight-digest")?;
+    let cache = weights::WeightCache::open(&root.join("cache"), 0)?;
+    let body = b"wrong artifact".to_vec();
+    let spec = aankh_protocol::SourceSpec {
+        registry: start_registry(body).await?,
+        repo: "owner/model".to_owned(),
+        tag: None,
+        quant: None,
+        sha256: aankh_protocol::hex::encode(&sha2::Sha256::digest(b"approved artifact")),
+    };
+    let outbox = Outbox::open(
+        Path::new(":memory:"),
+        OutboxConfig {
+            ram_bytes: 256,
+            disk_bytes: 256,
+        },
+    )?;
+    ensure!(
+        weights::ensure_weight(&cache, Some(&outbox), None, &NodeKey::generate(), Some(&spec), "model")
+            .await
+            .is_err()
+    );
+    ensure!(!cache.path_for(&content_id(b"approved artifact")).exists(), "mismatched bytes were published");
+    ensure!(!cache.dir().join(".uploads").exists(), "mismatched bytes were queued");
+    Ok(())
+}
+
+#[tokio::test]
+async fn artifact_larger_than_outbox_quota_uploads_without_chunk_rows() -> Result<()> {
+    let root = scratch_dir("weight-outbox-quota")?;
+    let storage = start_storage(&root, "quota").await?;
+    let key = NodeKey::generate();
+    storage.store.set_roster(&[entry(&key, "up")])?;
+    let bytes = vec![53u8; 2 * 1024 * 1024];
+    let model = content_id(&bytes);
+    let spec = aankh_protocol::SourceSpec {
+        registry: start_registry(bytes.clone()).await?,
+        repo: "owner/model".to_owned(),
+        tag: None,
+        quant: None,
+        sha256: aankh_protocol::hex::encode(&sha2::Sha256::digest(&bytes)),
+    };
+    let cache = weights::WeightCache::open(&root.join("cache"), 0)?;
+    let outbox = Outbox::open(
+        Path::new(":memory:"),
+        OutboxConfig {
+            ram_bytes: 256,
+            disk_bytes: 256,
+        },
+    )?;
+    weights::ensure_weight(&cache, Some(&outbox), Some(&storage.address), &key, Some(&spec), "model").await?;
+    ensure!(
+        outbox.pending(DEST_STORAGE, KIND_WEIGHTS, 32)?.is_empty(),
+        "weight bytes must not occupy Outbox rows"
+    );
+    ensure!(wire::storage::push_pending_weights(&storage.address, &key, &cache).await?);
+    ensure!(weight_get(&storage.address, &key, &model, Duration::from_secs(30)).await?.as_deref() == Some(bytes.as_slice()));
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_respects_cache_floor() -> Result<()> {
+    let root = scratch_dir("weight-floor")?;
+    let cache = weights::WeightCache::open(&root.join("cache"), u64::MAX)?;
+    let body = b"bounded weight".to_vec();
+    let spec = aankh_protocol::SourceSpec {
+        registry: start_registry(body.clone()).await?,
+        repo: "owner/model".to_owned(),
+        tag: None,
+        quant: None,
+        sha256: aankh_protocol::hex::encode(&sha2::Sha256::digest(&body)),
+    };
+    let result = weights::ensure_weight(&cache, None, None, &NodeKey::generate(), Some(&spec), "model").await;
+    ensure!(result.is_err(), "download must backpressure when below the free-space floor");
+    ensure!(!cache.path_for(&content_id(&body)).exists(), "partial weight was published");
+    Ok(())
+}
+
+#[tokio::test]
 async fn registry_pull_uploads_the_weight_to_the_storage_cache_tier() -> Result<()> {
     use aankh_core::weights::WeightCache;
     use aankh_protocol::SourceSpec;
@@ -1107,10 +1244,12 @@ async fn registry_pull_uploads_the_weight_to_the_storage_cache_tier() -> Result<
         "the node cache must hold the pulled bytes"
     );
     ensure!(
-        !outbox.pending(DEST_STORAGE, KIND_WEIGHTS, 64).context("inspect outbox")?.is_empty(),
-        "the upload-on-use row must be queued"
+        cache.dir().join(".uploads").join(weights::safe_key(&content_id(&weight))).exists(),
+        "the upload-on-use weight must be durably queued"
     );
-    let delivered = wire::storage::push_once(&storage.address, &key, &outbox).await.context("push upload")?;
+    let delivered = wire::storage::push_pending_weights(&storage.address, &key, &cache)
+        .await
+        .context("push upload")?;
     ensure!(delivered, "the weight upload must reach storage");
     let rows = storage.store.weight_list().context("read weight registry")?;
     ensure!(
@@ -1121,7 +1260,7 @@ async fn registry_pull_uploads_the_weight_to_the_storage_cache_tier() -> Result<
         .await
         .context("ensure weight again")?;
     ensure!(
-        outbox.pending(DEST_STORAGE, KIND_WEIGHTS, 64).context("inspect outbox")?.is_empty(),
+        !cache.dir().join(".uploads").join(weights::safe_key(&content_id(&weight))).exists(),
         "a node cache hit must not re-upload"
     );
     let mut client = raw_client(&storage.address, &key).await?;

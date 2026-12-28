@@ -213,11 +213,11 @@ async fn platform_snapshot(probes: &mut Probes) -> OsSnapshot {
     let _ = probes;
 
     let mem_total = run("sysctl", &["-n", "hw.memsize"]).await.and_then(|text| text.trim().parse::<u64>().ok());
-    let page_size = run("sysctl", &["-n", "hw.pagesize"])
-        .await
-        .and_then(|text| text.trim().parse::<u64>().ok())
-        .unwrap_or(4_096);
-    let mem_used = run("vm_stat", &[]).await.and_then(|text| parse_vm_stat_used(&text, page_size));
+    let page_size = run("sysctl", &["-n", "hw.pagesize"]).await.and_then(|text| text.trim().parse::<u64>().ok());
+    let mem_used = match page_size {
+        Some(page_size) => run("vm_stat", &[]).await.and_then(|text| parse_vm_stat_used(&text, page_size)),
+        None => None,
+    };
     let (swap_total, swap_used) = match run("sysctl", &["vm.swapusage"]).await.and_then(|text| parse_swapusage(&text)) {
         Some((total, used)) => (Some(total), Some(used)),
         None => (None, None),

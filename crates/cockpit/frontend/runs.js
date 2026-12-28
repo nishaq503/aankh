@@ -4,6 +4,7 @@ const runsState = {
   detailRunId: null,
   selectedStep: null,
   modal: null,
+  reframeNote: null,
 };
 
 function timeText(ms) {
@@ -26,6 +27,18 @@ function renderRuns(view) {
   runsState.view = view;
   renderRunsTable(view);
   renderHitlCards(view);
+  if (runsState.modal) {
+    const card = view.decisions.find(
+      (item) => item.decision_id === runsState.modal.decision_id,
+    );
+    if (card) {
+      runsState.modal = card;
+      $("hitl-modal").querySelector(".hitl-prompt").textContent = card.prompt;
+      $("hitl-modal").querySelector(".exchange-thread").innerHTML = card.exchanges
+        .map(exchangeHtml)
+        .join("");
+    }
+  }
   if (runsState.detailRunId) loadRunDetail(runsState.detailRunId);
 }
 
@@ -138,6 +151,7 @@ async function prefillDefinition(runId) {
 
 function closeHitlModal() {
   runsState.modal = null;
+  runsState.reframeNote = null;
   const modal = $("hitl-modal");
   modal.classList.add("hidden");
   modal.innerHTML = "";
@@ -166,9 +180,11 @@ async function reframeHitl(decisionId, note) {
     showHitlError("reframe needs a note");
     return;
   }
+  runsState.reframeNote = note.trim();
   try {
-    await tauri.core.invoke("hitl_reframe", { decisionId, note: note.trim() });
+    await tauri.core.invoke("hitl_reframe", { decisionId, note: runsState.reframeNote });
   } catch (error) {
+    runsState.reframeNote = null;
     showHitlError(String(error));
   }
 }
@@ -198,12 +214,21 @@ function submitChoice(card, choice) {
 function onHitlOutcome(outcome) {
   if (!outcome || !outcome.decision_id) return;
   if (outcome.outcome === "rejected") {
+    runsState.reframeNote = null;
     showHitlError(outcome.reason || "hub rejected the decision");
     return;
   }
   setStatus(`decision ${shortText(outcome.decision_id)} ${outcome.outcome}`);
-  if (runsState.modal && runsState.modal.decision_id === outcome.decision_id)
-    closeHitlModal();
+  if (runsState.modal && runsState.modal.decision_id === outcome.decision_id) {
+    if (outcome.outcome === "reframed") {
+      const note = $("hitl-note");
+      if (note.value.trim() === runsState.reframeNote) note.value = "";
+      $("hitl-error").classList.add("hidden");
+      runsState.reframeNote = null;
+    } else {
+      closeHitlModal();
+    }
+  }
   runsRefresh();
 }
 
@@ -343,7 +368,8 @@ async function initRuns() {
     if (!card) return;
     const choice = event.target.closest("[data-choice]");
     if (choice) {
-      if (choice.dataset.choice === "edit") openHitlModal(card);
+      if (choice.dataset.choice === "edit" || choice.dataset.choice === "answer")
+        openHitlModal(card);
       else resolveHitl(card.decision_id, choice.dataset.choice, { note: null });
       return;
     }

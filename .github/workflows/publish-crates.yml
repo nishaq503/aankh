@@ -25,24 +25,30 @@ jobs:
         with:
           toolchain: "1.100"
 
-      - name: Publish aankh-protocol, aankh-core, aankh-adapter, aankhd
+      - name: Publish aankh-protocol, aankh-adapter, aankh-core, aankhd
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          crates=(aankh-protocol aankh-core aankh-adapter aankhd)
+          workspace_version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "aankhd") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$workspace_version" ]; then
+            echo "::error::release tag must match v$workspace_version"
+            exit 1
+          fi
+          crates=(aankh-protocol aankh-adapter aankh-core aankhd)
           last=$(( ${#crates[@]} - 1 ))
           for index in "${!crates[@]}"; do
             crate="${crates[$index]}"
-            cargo publish -p "$crate" --no-verify
+            cargo publish -p "$crate"
             if [ "$index" -eq "$last" ]; then
               continue
             fi
             echo "waiting for $crate $version to appear in the crates.io index"
             published=0
             for _ in $(seq 1 90); do
-              if curl -sf "https://crates.io/api/v1/crates/$crate/$version" > /dev/null; then
+              index_path="${crate:0:2}/${crate:2:2}/$crate"
+              if curl -fsS "https://index.crates.io/$index_path" | jq -e --arg version "$version" 'select(.vers == $version)' > /dev/null; then
                 published=1
                 break
               fi

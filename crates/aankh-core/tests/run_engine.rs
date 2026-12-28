@@ -16,10 +16,12 @@ use aankh_core::hub_state::db_path;
 use aankh_core::run::RunEngine;
 use aankh_core::run::RunEngineConfig;
 use aankh_core::run::RunState;
+use aankh_core::run::StepOrigin;
 use aankh_core::run::StepRecord;
 use aankh_core::run::StepState;
 use aankh_core::wire::hub::HubEvent;
 use aankh_core::workflow::EdgeDef;
+use aankh_core::workflow::Hardness;
 use aankh_core::workflow::StepDef;
 use aankh_core::workflow::StepKind;
 use aankh_core::workflow::Workflow;
@@ -279,6 +281,11 @@ async fn loopback_refires_source_and_completes_run() -> Result<()> {
 
     let review = harness.next_dispatch().await?;
     ensure!(review.step_id == "review", "second dispatch was {}", review.step_id);
+    ensure!(
+        review.context.as_deref() == Some("draft v1"),
+        "predecessor output missing: {:?}",
+        review.context
+    );
     send(&event_tx, port(&review, "revise", "needs work"))?;
 
     let redraft = harness.next_dispatch().await?;
@@ -364,6 +371,7 @@ async fn satisfied_branch_fires_and_hard_dependency_skips() -> Result<()> {
 
     let rescue = harness.next_dispatch().await?;
     ensure!(rescue.step_id == "rescue", "branch dispatch was {}", rescue.step_id);
+    ensure!(rescue.context.as_deref() == Some("broken"), "branch output missing: {:?}", rescue.context);
     send(&event_tx, ok(&rescue, "rescued"))?;
 
     harness.wait_step_state(&run_id, "rescue", StepState::Completed).await?;
@@ -414,6 +422,180 @@ async fn loop_budget_exhaustion_crystallizes_and_cascades() -> Result<()> {
     );
     let ship = harness.step(&run_id, "ship")?.context("ship step missing")?;
     ensure!(ship.state == StepState::Skipped, "ship ended {:?}", ship.state);
+    Ok(())
+}
+
+#[tokio::test]
+async fn exhausted_nonself_loopback_does_not_dispatch_target() -> Result<()> {
+    let mut harness = Harness::new("nonself-exhaustion")?;
+    let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
+    let workflow = Workflow {
+        steps: vec![step_def("draft", "draft"), step_def("review", "review")],
+        edges: vec![
+            dep("draft", "review"),
+            EdgeDef {
+                from: "review".to_owned(),
+                to: "draft".to_owned(),
+                port: Some("revise".to_owned()),
+                hardness: None,
+                minimum: None,
+                budget: Some(1),
+            },
+        ],
+    };
+    let run_id = engine.submit(&workflow)?;
+    connect(&event_tx)?;
+    let draft = harness.next_dispatch().await?;
+    send(&event_tx, ok(&draft, "draft"))?;
+    let review = harness.next_dispatch().await?;
+    send(&event_tx, port(&review, "revise", "bad"))?;
+    harness.wait_run_state(&run_id, RunState::CompletedWithFailures).await?;
+    harness.no_more_dispatches(Duration::from_millis(100)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn simultaneous_loopbacks_do_not_fire_when_one_budget_exhausts() -> Result<()> {
+    let mut harness = Harness::new("simultaneous-exhaustion")?;
+    let (engine, event_tx, _task) = harness.build_engine(2)?;
+    let workflow = Workflow {
+        steps: vec![step_def("a", "a"), step_def("b", "b"), step_def("review", "review")],
+        edges: vec![
+            dep("a", "b"),
+            dep("b", "review"),
+            EdgeDef {
+                from: "review".to_owned(),
+                to: "a".to_owned(),
+                port: Some("revise".to_owned()),
+                hardness: None,
+                minimum: None,
+                budget: Some(2),
+            },
+            EdgeDef {
+                from: "review".to_owned(),
+                to: "b".to_owned(),
+                port: Some("revise".to_owned()),
+                hardness: None,
+                minimum: None,
+                budget: Some(1),
+            },
+        ],
+    };
+    let run_id = engine.submit(&workflow)?;
+    connect(&event_tx)?;
+    let a = harness.next_dispatch().await?;
+    send(&event_tx, ok(&a, "a"))?;
+    let b = harness.next_dispatch().await?;
+    send(&event_tx, ok(&b, "b"))?;
+    let review = harness.next_dispatch().await?;
+    send(&event_tx, port(&review, "revise", "bad"))?;
+    harness.wait_run_state(&run_id, RunState::CompletedWithFailures).await?;
+    harness.no_more_dispatches(Duration::from_millis(100)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn soft_minimum_controls_dispatch() -> Result<()> {
+    for (minimum, expect_skip) in [(1, true), (0, false)] {
+        let mut harness = Harness::new(if expect_skip { "soft-one" } else { "soft-zero" })?;
+        let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
+        let mut source = step_def("source", "source");
+        source.max_attempts = Some(1);
+        let mut edge = dep("source", "target");
+        edge.hardness = Some(Hardness::Soft);
+        edge.minimum = Some(minimum);
+        let run_id = engine.submit(&Workflow {
+            steps: vec![source, step_def("target", "target")],
+            edges: vec![edge],
+        })?;
+        connect(&event_tx)?;
+        let source = harness.next_dispatch().await?;
+        send(&event_tx, crash(&source, "failed"))?;
+        if expect_skip {
+            harness.wait_step_state(&run_id, "target", StepState::Skipped).await?;
+            harness.no_more_dispatches(Duration::from_millis(100)).await?;
+        } else {
+            let target = harness.next_dispatch().await?;
+            ensure!(target.step_id == "target" && target.context.is_none(), "unexpected target {target:?}");
+            send(&event_tx, ok(&target, "done"))?;
+            harness.wait_run_state(&run_id, RunState::CompletedWithFailures).await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_pool_exhausts_its_materialization_attempts() -> Result<()> {
+    let mut harness = Harness::new("empty-pool")?;
+    let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
+    let mut pool = step_def("pool", "pool");
+    pool.kind = StepKind::Pool;
+    pool.cap = Some(2);
+    pool.max_attempts = Some(2);
+    let run_id = engine.submit(&Workflow {
+        steps: vec![step_def("source", "source"), pool],
+        edges: vec![dep("source", "pool")],
+    })?;
+    connect(&event_tx)?;
+    let source = harness.next_dispatch().await?;
+    send(&event_tx, ok(&source, "  \n"))?;
+    harness.wait_run_state(&run_id, RunState::CompletedWithFailures).await?;
+    let pool = harness.step(&run_id, "pool")?.context("pool missing")?;
+    ensure!(pool.state == StepState::Failed && pool.attempts == 2, "pool ended {pool:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn nested_pool_receives_completed_member_outputs() -> Result<()> {
+    let mut harness = Harness::new("nested-pool")?;
+    let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
+    let mut first = step_def("first", "first");
+    first.kind = StepKind::Pool;
+    first.cap = Some(2);
+    let mut second = step_def("second", "second");
+    second.kind = StepKind::Pool;
+    second.cap = Some(2);
+    let run_id = engine.submit(&Workflow {
+        steps: vec![step_def("source", "source"), first, second],
+        edges: vec![dep("source", "first"), dep("first", "second")],
+    })?;
+    connect(&event_tx)?;
+    let source = harness.next_dispatch().await?;
+    send(&event_tx, ok(&source, "a\nb"))?;
+    let a = harness.next_dispatch().await?;
+    let b = harness.next_dispatch().await?;
+    send(&event_tx, ok(&a, "nested-a"))?;
+    send(&event_tx, ok(&b, "nested-b"))?;
+    let nested_a = harness.next_dispatch().await?;
+    let nested_b = harness.next_dispatch().await?;
+    ensure!(
+        nested_a.context.as_deref() == Some("nested-a") && nested_b.context.as_deref() == Some("nested-b"),
+        "nested contexts: {:?} {:?}",
+        nested_a.context,
+        nested_b.context
+    );
+    send(&event_tx, ok(&nested_a, "done-a"))?;
+    send(&event_tx, ok(&nested_b, "done-b"))?;
+    harness.wait_run_state(&run_id, RunState::Completed).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn restart_settles_persisted_terminal_steps() -> Result<()> {
+    let harness = Harness::new("restart-terminal")?;
+    let workflow = Workflow {
+        steps: vec![step_def("only", "only")],
+        edges: vec![],
+    };
+    harness
+        .hub_state
+        .insert_run("persisted", &serde_json::to_string(&workflow)?, RunState::Running)?;
+    let mut step = StepRecord::new("only", StepOrigin::Authored);
+    step.state = StepState::Completed;
+    step.output = Some("done".to_owned());
+    harness.hub_state.insert_step("persisted", &step)?;
+    let (_engine, _event_tx, _task) = harness.build_engine(2)?;
+    harness.wait_run_state("persisted", RunState::Completed).await?;
     Ok(())
 }
 
@@ -475,6 +657,11 @@ async fn worker_pool_truncates_to_cap_and_fans_in() -> Result<()> {
 
     let merge = harness.next_dispatch().await?;
     ensure!(merge.step_id == "merge", "fan-in dispatch was {}", merge.step_id);
+    ensure!(
+        merge.context.as_deref() == Some("r1 done\nr2 done"),
+        "pool outputs missing: {:?}",
+        merge.context
+    );
     send(&event_tx, ok(&merge, "merged"))?;
 
     harness.wait_run_state(&run_id, RunState::Completed).await?;

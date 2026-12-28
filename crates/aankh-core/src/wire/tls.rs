@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::TlsConnector;
@@ -63,6 +64,31 @@ pub fn parse_address(address: &str) -> Result<Address<'_>> {
     })
 }
 
+pub fn validate_authority(authority: &str) -> Result<()> {
+    server_name(authority).map(|_| ())
+}
+
+fn server_name(authority: &str) -> Result<ServerName<'static>> {
+    let (host, port) = authority.rsplit_once(':').context("address must carry a port")?;
+    if !port.bytes().all(|byte| byte.is_ascii_digit()) {
+        bail!("address has an invalid port");
+    }
+    let port: u16 = port.parse().context("address has an invalid port")?;
+    if port == 0 {
+        bail!("address has an invalid port");
+    }
+    let host = if let Some(ip) = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')) {
+        ip.parse::<std::net::Ipv6Addr>().context("invalid IPv6 host")?;
+        ip
+    } else {
+        if host.contains([':', '[', ']']) {
+            bail!("invalid host");
+        }
+        host
+    };
+    ServerName::try_from(host.to_owned()).context("invalid host name")
+}
+
 fn spki(public_key: &[u8; 32]) -> Vec<u8> {
     [SPKI_PREFIX.as_slice(), public_key].concat()
 }
@@ -94,8 +120,7 @@ pub async fn accept(acceptor: &TlsAcceptor, stream: TcpStream, config: Option<We
 
 pub async fn connect(address: &str, config: Option<WebSocketConfig>) -> Result<ClientStream> {
     let target = parse_address(address)?;
-    let (host, _port) = target.authority.rsplit_once(':').context("address must carry a port")?;
-    let name = ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']').to_owned()).context("invalid host name")?;
+    let name = server_name(target.authority)?;
     let provider = provider();
     let verifier = PinnedKey {
         spki: spki(&target.public_key),
@@ -168,5 +193,40 @@ impl ServerCertVerifier for PinnedKey {
 
     fn requires_raw_public_keys(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_authority;
+
+    #[test]
+    fn storage_authority_accepts_tls_dns_and_ip_hosts() {
+        for authority in ["node_name.local:8420", "127.0.0.1:8420", "[::1]:8420"] {
+            assert!(validate_authority(authority).is_ok(), "rejected {authority}");
+        }
+    }
+
+    #[test]
+    fn storage_authority_rejects_addresses_that_cannot_connect() {
+        for authority in [
+            "storage",
+            "storage:",
+            "storage:0",
+            "storage:+8420",
+            "storage:65536",
+            ":8420",
+            "999.999.999.999:8420",
+            "::1:8420",
+            "[::1:8420",
+            "[storage]:8420",
+            "user@storage:8420",
+            "storage/path:8420",
+            "storage?query:8420",
+            "storage:8420/path",
+            "storage:8420?query",
+        ] {
+            assert!(validate_authority(authority).is_err(), "accepted {authority}");
+        }
     }
 }
