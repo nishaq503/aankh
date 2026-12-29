@@ -4,3 +4,6 @@
 crates/cockpit/gen/
 .omp
 
+
+# Session scratch (handoffs, drafts) — never committed
+.scratch/
