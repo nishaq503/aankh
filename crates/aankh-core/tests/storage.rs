@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use aankh_core::outbox::DEST_STORAGE;
@@ -17,6 +19,7 @@ use sha2::Digest;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
+use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
@@ -110,6 +113,7 @@ fn empty_snapshot(registry: Vec<RosterEntry>) -> Result<String> {
 
 struct StorageRig {
     address: String,
+    key: NodeKey,
     store: Arc<wire::storage::StorageStore>,
     task: JoinHandle<()>,
 }
@@ -123,10 +127,16 @@ async fn start_storage(root: &Path, name: &str) -> Result<StorageRig> {
     let storage_key = NodeKey::generate();
     let address = tls::format_address(&format!("127.0.0.1:{port}"), &storage_key.public_hex());
     let store_task = Arc::clone(&store);
+    let rig_key = storage_key.clone();
     let task = tokio::spawn(async move {
         let _ = wire::storage::serve(listener, store_task, &storage_key).await;
     });
-    Ok(StorageRig { address, store, task })
+    Ok(StorageRig {
+        address,
+        key: rig_key,
+        store,
+        task,
+    })
 }
 
 struct RawClient {
@@ -854,6 +864,77 @@ async fn a_shed_chunk_aborts_the_upload_and_drains_its_rows() -> Result<()> {
     );
     let rows = storage.store.weight_list()?;
     ensure!(rows.is_empty(), "no partial weight may register: {rows:?}");
+    storage.task.abort();
+    Ok(())
+}
+
+struct ConnectionProxy {
+    address: String,
+    connections: Arc<AtomicUsize>,
+    task: JoinHandle<()>,
+}
+
+async fn start_connection_proxy(storage: &StorageRig) -> Result<ConnectionProxy> {
+    let target = tls::parse_address(&storage.address)?.authority.to_owned();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("bind the proxy listener")?;
+    let port = listener.local_addr().context("the proxy address")?.port();
+    let address = tls::format_address(&format!("127.0.0.1:{port}"), &storage.key.public_hex());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&connections);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            counter.fetch_add(1, Ordering::Relaxed);
+            let target = target.clone();
+            tokio::spawn(async move {
+                if let Ok(mut upstream) = TcpStream::connect(&target).await {
+                    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                }
+            });
+        }
+    });
+    Ok(ConnectionProxy { address, connections, task })
+}
+
+#[tokio::test]
+async fn storage_calls_reuse_one_connection() -> Result<()> {
+    let root = scratch_dir("pooled-connections")?;
+    let storage = start_storage(&root, "pooled").await?;
+    let hub_key = NodeKey::generate();
+    let node_key = NodeKey::generate();
+    storage.store.set_hub_ids([hub_key.node_id()]);
+    let snapshot_json = empty_snapshot(vec![entry(&hub_key, "hub"), entry(&node_key, "node")])?;
+    let outcome = wire::storage::replicate(&storage.address, &hub_key, 1, &hub_address(&hub_key), &snapshot_json, CLIENT_TIMEOUT).await?;
+    ensure!(outcome == ReplicateOutcome::Replicated(1), "bootstrap replication: {outcome:?}");
+
+    let proxy = start_connection_proxy(&storage).await?;
+    for call in 0..5 {
+        let record = wire::storage::discover(&proxy.address, &node_key, CLIENT_TIMEOUT).await?;
+        ensure!(
+            record.as_ref().is_some_and(|record| record.node_id == hub_key.node_id()),
+            "call {call} must discover the hub record"
+        );
+    }
+    let model = content_id(b"pooled push");
+    let outbox = Outbox::open(
+        Path::new(":memory:"),
+        OutboxConfig {
+            ram_bytes: 1 << 20,
+            disk_bytes: 1 << 20,
+        },
+    )
+    .context("open the test outbox")?;
+    weights::queue_weight_upload(&outbox, &model, b"pooled push", 64)?;
+    let delivered = wire::storage::push_once(&proxy.address, &node_key, &outbox).await?;
+    ensure!(delivered, "the weight row must be delivered over the pooled session");
+    ensure!(
+        proxy.connections.load(Ordering::Relaxed) == 1,
+        "six storage calls opened {} connections",
+        proxy.connections.load(Ordering::Relaxed)
+    );
+    proxy.task.abort();
     storage.task.abort();
     Ok(())
 }

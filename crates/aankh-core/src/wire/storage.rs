@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::collections::HashMap;
 use std::io::Read;
 use std::io::Seek;
 use std::io::Write;
@@ -8,6 +9,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
 use std::sync::atomic::AtomicU64;
@@ -29,6 +31,7 @@ use tokio::io::AsyncWrite;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -926,13 +929,14 @@ pub async fn serve(listener: TcpListener, store: Arc<StorageStore>, key: &NodeKe
 
 async fn serve_loop(listener: TcpListener, acceptor: TlsAcceptor, store: Arc<StorageStore>) {
     let mut cleanup = tokio::time::interval(Duration::from_secs(60));
+    let mut sessions = JoinSet::new();
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
                     let store = Arc::clone(&store);
                     let acceptor = acceptor.clone();
-                    tokio::spawn(async move {
+                    sessions.spawn(async move {
                         if let Err(err) = session(stream, acceptor, store, peer).await {
                             warn!(%err, %peer, "storage wire connection ended");
                         }
@@ -1013,7 +1017,7 @@ async fn session(stream: TcpStream, acceptor: TlsAcceptor, store: Arc<StorageSto
         return Ok(());
     };
     let node_id = &hello.node_id;
-    info!(node_id = %node_id, %peer, "storage client authenticated");
+    debug!(node_id = %node_id, %peer, "storage client authenticated");
     loop {
         let Some(frame) = recv_envelope(&mut ws).await.context("read storage request")? else {
             break;
@@ -1295,12 +1299,51 @@ async fn authenticated_session(address: &str, key: &NodeKey) -> Result<(tls::Cli
     Ok((ws, seq, node_id))
 }
 
+struct PooledSession {
+    ws: tls::ClientStream,
+    seq: SeqState,
+    node_id: String,
+}
+
+type SessionPool = HashMap<(String, String), PooledSession>;
+
+static POOLED_SESSIONS: LazyLock<Mutex<SessionPool>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn pool_key(address: &str, node_id: &str) -> (String, String) {
+    (address.to_owned(), node_id.to_owned())
+}
+
+async fn checkout_session(address: &str, key: &NodeKey) -> Result<PooledSession> {
+    let node_id = key.node_id();
+    let cached = {
+        let mut pooled = POOLED_SESSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        pooled.remove(&pool_key(address, &node_id))
+    };
+    if let Some(session) = cached {
+        return Ok(session);
+    }
+    let (ws, seq, node_id) = authenticated_session(address, key).await?;
+    Ok(PooledSession { ws, seq, node_id })
+}
+
+fn checkin_session(address: &str, session: PooledSession) {
+    let mut pooled = POOLED_SESSIONS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    pooled.insert(pool_key(address, &session.node_id), session);
+}
+
 async fn round_trip_inner(address: &str, key: &NodeKey, request: Message) -> Result<Envelope> {
-    let (mut ws, mut seq, node_id) = authenticated_session(address, key).await?;
-    send_envelope(&mut ws, &envelope_for(0, &node_id, &mut seq, request)).await?;
-    let response = next_frame(&mut ws, &mut seq, "storage response").await?;
-    let _ = ws.close(None).await;
-    Ok(response)
+    let mut session = checkout_session(address, key).await?;
+    let result = request_round_trip(&mut session, request).await;
+    let reusable = result.as_ref().is_ok_and(|envelope| !matches!(envelope.payload, Message::Refused(_)));
+    if reusable {
+        checkin_session(address, session);
+    }
+    result
+}
+
+async fn request_round_trip(session: &mut PooledSession, request: Message) -> Result<Envelope> {
+    send_envelope(&mut session.ws, &envelope_for(0, &session.node_id, &mut session.seq, request)).await?;
+    next_frame(&mut session.ws, &mut session.seq, "storage response").await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1556,8 +1599,9 @@ pub async fn push_once(storage_address: &str, key: &NodeKey, outbox: &Outbox) ->
     if queued.is_empty() {
         return Ok(false);
     }
-    let (mut ws, mut seq, node_id) = authenticated_session(storage_address, key).await?;
+    let mut session = checkout_session(storage_address, key).await?;
     let mut delivered = false;
+    let mut reusable = true;
     let mut aborted: BTreeSet<String> = BTreeSet::new();
     for (kind, id, payload) in queued {
         let parsed = if kind == KIND_PROVENANCE {
@@ -1577,16 +1621,18 @@ pub async fn push_once(storage_address: &str, key: &NodeKey, outbox: &Outbox) ->
             Message::WeightPut(put) => Some(put.model.clone()),
             _ => None,
         };
-        let envelope = envelope_for(epoch, &node_id, &mut seq, message);
-        if send_envelope(&mut ws, &envelope).await.is_err() {
+        let envelope = envelope_for(epoch, &session.node_id, &mut session.seq, message);
+        if send_envelope(&mut session.ws, &envelope).await.is_err() {
             return Ok(delivered);
         }
-        let response = next_frame(&mut ws, &mut seq, "storage push response").await?;
+        let response = next_frame(&mut session.ws, &mut session.seq, "storage push response").await?;
         match response.payload {
             Message::Refused(refused) if kind == KIND_PROVENANCE && refused.code == RefusalCode::StaleAuthority => {
+                reusable = false;
                 outbox.acknowledge(DEST_STORAGE, &kind, id)?;
             }
             Message::Refused(refused) if refused.code == RefusalCode::Malformed => {
+                reusable = false;
                 let Some(model) = upload_model else {
                     warn!(code = %refused.code, id, "storage refused a pushed row; keeping it for retry");
                     return Ok(delivered);
@@ -1616,6 +1662,9 @@ pub async fn push_once(storage_address: &str, key: &NodeKey, outbox: &Outbox) ->
                 debug!(?other, %kind, id, "storage push row accepted");
             }
         }
+    }
+    if reusable {
+        checkin_session(storage_address, session);
     }
     Ok(delivered)
 }
