@@ -45,6 +45,10 @@ The deliberate, human-initiated act of granting the hub capability to a **Node**
 The deliberate, human-initiated admission of a **Node** at the **Hub**: its public **Node key** is registered, pushed to every other **Node**, and replicated to storage, while the new **Node** receives the full **Roster**. Revocation is the human removing the **Node** at the **Hub**; the withdrawal propagates the same way.
 _Avoid_: pairing, enrollment
 
+**Peer confirmation**:
+The join-time handshake a new **Node** runs with every other admitted **Node** in its **Roster**, each peer confirming the joining Node's key challenge-response. The join completes when every confirmation succeeds, or a human at the **Hub** chooses to proceed degraded (the failed peer is marked unreachable and the alert persists) or to abort (the **Introduction** is rolled back and the Node must be re-admitted).
+_Avoid_: peer check, roster handshake
+
 **Roster**:
 A **Node**'s trusted set of peer public **Node key**s, derived from the node registry and updated by **Introduction** and revocation. Every channel — hub-facing, storage, peer — verifies the presenting **Node** against it.
 _Avoid_: known_hosts, peer list
@@ -101,7 +105,7 @@ An authored step template that an **Agent** materializes at runtime into a bound
 _Avoid_: fan-out, batch
 
 **Dependency**:
-An edge between two steps in a **Workflow**, authored as hard or soft and carrying a minimum count of successful upstreams the downstream step needs. A hard dependency whose minimum goes unmet makes the step **Skipped**; a soft dependency is best-effort with a default minimum of one, overridable per step. A **Loopback edge** is not a **Dependency**; a **Branch edge** is one whose success condition is the source terminating through its named port.
+An edge between two steps in a **Workflow**, authored as hard or soft and carrying a minimum count of successful upstreams the downstream step needs. The minimum gates execution: when it goes unmet the step is **Skipped**, whether the edge is hard or soft. Hardness records how essential the author considers the input — it does not change enforcement. A **Loopback edge** is not a **Dependency**; a **Branch edge** is one whose success condition is the source terminating through its named port.
 _Avoid_: edge, link
 
 **Cascade**:
