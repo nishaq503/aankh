@@ -13,6 +13,7 @@ use tokio_tungstenite::WebSocketStream;
 use tracing::debug;
 use tracing::error;
 use tracing::info;
+use tracing::warn;
 
 use crate::identity::NodeKey;
 use crate::roster::RosterStore;
@@ -85,7 +86,7 @@ async fn confirm_exchange(stream: TcpStream, acceptor: TlsAcceptor, roster: Arc<
     };
     let entries = roster.entries().context("read roster")?;
     if let Err(code) = authenticate_hello(&hello, &entries) {
-        debug!(%code, %peer, "peer hello refused");
+        warn!(%code, %peer, "peer hello refused");
         refuse(&mut ws, &node_id, &mut seq, code).await;
         return Ok(());
     }
@@ -107,7 +108,7 @@ async fn confirm_exchange(stream: TcpStream, acceptor: TlsAcceptor, roster: Arc<
             Message::Confirmed
         }
         Ok(false) => {
-            debug!(%peer, "peer challenge response invalid");
+            warn!(%peer, "peer challenge response invalid");
             Message::Refused(Refused { code: RefusalCode::AuthFailed })
         }
         Err(code) => Message::Refused(Refused { code }),
@@ -135,11 +136,11 @@ pub async fn confirm(entry: &RosterEntry, key: &NodeKey, name: Option<&str>, tag
     let outcome = match dial {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => {
-            debug!(%error, node_id = %node_id, "peer confirmation did not complete");
+            warn!(%error, node_id = %node_id, "peer confirmation did not complete");
             PeerConfirmOutcome::Unreachable
         }
         Err(_) => {
-            debug!(node_id = %node_id, "peer confirmation timed out");
+            warn!(node_id = %node_id, "peer confirmation timed out");
             PeerConfirmOutcome::Unreachable
         }
     };

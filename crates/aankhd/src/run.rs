@@ -165,6 +165,7 @@ pub async fn cmd(args: &Options) -> Result<()> {
     }
     {
         let state = Arc::new(wire::node::NodeState::default());
+        state.set_roster_store(Arc::clone(&roster));
         state.set_epoch_file(promotion::epoch_path(&args.data_dir)).context("restore last hub epoch")?;
         let client = wire::node::NodeClientConfig {
             hub_address: config.node.hub.clone().unwrap_or_default(),

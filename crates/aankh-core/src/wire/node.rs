@@ -28,6 +28,7 @@ use crate::outbox::KIND_WEIGHTS;
 use crate::outbox::Outbox;
 use crate::promotion::read_last_epoch;
 use crate::promotion::write_last_epoch;
+use crate::roster::RosterStore;
 use crate::run::StepRequest;
 use crate::run::StepRunner;
 use crate::weights;
@@ -79,6 +80,7 @@ pub struct NodeState {
     epoch: AtomicU64,
     epoch_file: Mutex<Option<PathBuf>>,
     roster: Mutex<Vec<RosterEntry>>,
+    roster_store: Mutex<Option<Arc<RosterStore>>>,
     join: Mutex<Option<JoinReport>>,
     join_degraded: AtomicBool,
     stale_rejections: AtomicU64,
@@ -95,6 +97,10 @@ impl NodeState {
         self.epoch.fetch_max(epoch, Ordering::Relaxed);
         *lock(&self.epoch_file) = Some(path);
         Ok(())
+    }
+
+    pub fn set_roster_store(&self, store: Arc<RosterStore>) {
+        *lock(&self.roster_store) = Some(store);
     }
 
     pub fn roster(&self) -> Vec<RosterEntry> {
@@ -138,6 +144,18 @@ impl NodeState {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn mirror_roster(state: &NodeState, entries: &[RosterEntry]) {
+    let store = lock(&state.roster_store).clone();
+    let Some(store) = store else {
+        return;
+    };
+    for entry in entries {
+        if let Err(error) = store.admit(entry) {
+            error!(%error, node_id = %entry.node_id, "local roster store mirror failed");
+        }
+    }
 }
 
 const BACKOFF_MAX_SECS: u64 = 30;
@@ -466,6 +484,7 @@ async fn session(
         .filter(|entry| entry.node_id != node_id && entry.node_id != hub_node_id && entry.role == Role::Node)
         .cloned()
         .collect();
+    mirror_roster(state, &roster);
     *lock(&state.roster) = roster;
     info!(hub = %hub_address, entries, epoch = welcome_epoch, "hub backbone established");
     let peers = peer::confirm_all(&join_targets, &config.node_key, config.name.as_deref(), &config.tags, tls::HANDSHAKE_TIMEOUT).await;
@@ -715,6 +734,16 @@ fn apply_update(state: &NodeState, update: &RosterUpdate) {
     }
     for node_id in &update.revoked {
         roster.retain(|entry| entry.node_id != *node_id);
+    }
+    drop(roster);
+    mirror_roster(state, &update.added);
+    let store = lock(&state.roster_store).clone();
+    if let Some(store) = store {
+        for node_id in &update.revoked {
+            if let Err(error) = store.revoke(node_id) {
+                error!(%error, node_id, "local roster store mirror failed");
+            }
+        }
     }
 }
 

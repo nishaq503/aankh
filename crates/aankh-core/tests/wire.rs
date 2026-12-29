@@ -2334,6 +2334,112 @@ async fn join_fanout_reports_unreachable_when_a_peer_is_down() -> Result<()> {
     Ok(())
 }
 
+fn spawn_node_with_store(
+    hub_address: &str,
+    key: NodeKey,
+    name: &str,
+    store: &Arc<RosterStore>,
+) -> Result<(Arc<node::NodeState>, mpsc::Sender<TelemetryBatch>)> {
+    let (storage_address, _) = start_node_storage(hub_address, &key, name, hub::INITIAL_EPOCH)?;
+    let state = Arc::new(node::NodeState::default());
+    state.set_roster_store(Arc::clone(store));
+    let config = node::NodeClientConfig {
+        hub_address: hub_address.to_owned(),
+        storage_address: Some(storage_address),
+        node_key: key,
+        name: Some(name.to_owned()),
+        tags: vec!["test".to_owned()],
+        weights: None,
+        pressure: None,
+    };
+    let runner: StepRunner = Arc::new(|_request: StepRequest| -> StepFuture { Box::pin(async { StepExecution::success("unused") }) });
+    let (tx, rx) = mpsc::channel(8);
+    tokio::spawn(node::run(config, Arc::clone(&state), test_outbox()?, rx, runner));
+    Ok((state, tx))
+}
+
+#[tokio::test]
+async fn join_fanout_confirms_a_peer_whose_roster_store_is_node_local() -> Result<()> {
+    let hub_root = scratch_dir("join-confirm-local-store-hub")?;
+    let peer_root = scratch_dir("join-confirm-local-store-peer")?;
+    let hub_roster = open_roster(&hub_root)?;
+    let peer_roster = open_roster(&peer_root)?;
+    let hub_key = NodeKey::generate();
+    let peer_key = NodeKey::generate();
+    let peer_id = peer_key.node_id();
+    let joiner_key = NodeKey::generate();
+    hub_roster.admit(&operator_entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    let (peer_address, _peer_task) = start_peer(Arc::clone(&peer_roster), &peer_key).await?;
+    hub_roster.admit(&entry_at(&peer_key, "peer", &peer_address)).context("admit peer")?;
+    hub_roster.admit(&entry(&joiner_key, "joiner")).context("admit joiner")?;
+    let hub_state = open_hub_state(&hub_root)?;
+    let hub_address = start_hub(Arc::clone(&hub_roster), &hub_key, hub_state).await?;
+
+    let (peer_state, _peer_outgoing) = spawn_node_with_store(&hub_address, peer_key, "peer", &peer_roster)?;
+    let established = wait_until(|| peer_state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
+    ensure!(established, "peer never welcomed: refusal {:?}", peer_state.last_refusal());
+    let mirrored = wait_until(
+        || peer_roster.entries().is_ok_and(|entries| entries.iter().any(|entry| entry.node_id == peer_id)),
+        TEST_TIMEOUT,
+    )
+    .await;
+    ensure!(mirrored, "peer never mirrored the hub roster into its local store");
+
+    let (_tx, rx) = mpsc::channel(8);
+    let joiner_state = spawn_node(&hub_address, joiner_key, "joiner", test_outbox()?, rx)?;
+    let reported = wait_until(|| joiner_state.join_report().is_some(), TEST_TIMEOUT).await;
+    ensure!(reported, "join report never arrived: refusal {:?}", joiner_state.last_refusal());
+    let report = joiner_state.join_report().context("join report missing")?;
+    ensure!(
+        report
+            .peers
+            .iter()
+            .any(|peer| peer.node_id == peer_id && peer.outcome == PeerConfirmOutcome::Confirmed),
+        "node-local peer confirmation must succeed: {report:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn roster_update_repairs_the_peer_nodes_local_roster_store() -> Result<()> {
+    let hub_root = scratch_dir("join-confirm-update-hub")?;
+    let peer_root = scratch_dir("join-confirm-update-peer")?;
+    let hub_roster = open_roster(&hub_root)?;
+    let peer_roster = open_roster(&peer_root)?;
+    let hub_key = NodeKey::generate();
+    let peer_key = NodeKey::generate();
+    let peer_id = peer_key.node_id();
+    let late_key = NodeKey::generate();
+    let late_id = late_key.node_id();
+    hub_roster.admit(&operator_entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    let (peer_address, _peer_task) = start_peer(Arc::clone(&peer_roster), &peer_key).await?;
+    hub_roster.admit(&entry_at(&peer_key, "peer", &peer_address)).context("admit peer")?;
+    let hub_state = open_hub_state(&hub_root)?;
+    let hub_address = start_hub(Arc::clone(&hub_roster), &hub_key, hub_state).await?;
+
+    let (peer_state, _peer_outgoing) = spawn_node_with_store(&hub_address, peer_key, "peer", &peer_roster)?;
+    let established = wait_until(|| peer_state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
+    ensure!(established, "peer never welcomed: refusal {:?}", peer_state.last_refusal());
+
+    hub_roster.admit(&entry(&late_key, "late")).context("admit late node")?;
+    let propagated = wait_until(|| peer_state.roster().iter().any(|entry| entry.node_id == late_id), TEST_TIMEOUT).await;
+    ensure!(propagated, "late node never propagated to the peer: {:?}", peer_state.roster());
+
+    let (_tx, rx) = mpsc::channel(8);
+    let late_state = spawn_node(&hub_address, late_key, "late", test_outbox()?, rx)?;
+    let reported = wait_until(|| late_state.join_report().is_some(), TEST_TIMEOUT).await;
+    ensure!(reported, "late join report never arrived: refusal {:?}", late_state.last_refusal());
+    let report = late_state.join_report().context("join report missing")?;
+    ensure!(
+        report
+            .peers
+            .iter()
+            .any(|peer| peer.node_id == peer_id && peer.outcome == PeerConfirmOutcome::Confirmed),
+        "confirmation of a peer admitted after the peer's welcome must succeed: {report:?}"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn peer_channel_refuses_a_key_outside_the_roster() -> Result<()> {
     let root = scratch_dir("join-confirm-spoof")?;
