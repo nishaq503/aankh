@@ -71,6 +71,7 @@ fn entry(key: &NodeKey, name: &str) -> RosterEntry {
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
         role: Role::Node,
+        address: None,
     }
 }
 

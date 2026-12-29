@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod hub;
 pub mod node;
+pub mod peer;
 pub mod storage;
 pub mod tls;
 
@@ -16,9 +17,15 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use aankh_protocol::Envelope;
+use aankh_protocol::Hello;
 use aankh_protocol::Message;
+use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::RefusalCode;
+use aankh_protocol::RosterEntry;
 use aankh_protocol::SeqState;
+use aankh_protocol::derive_node_id;
+use aankh_protocol::hello_sign_bytes;
+use aankh_protocol::version_major;
 
 pub(crate) async fn send_envelope<S>(ws: &mut WebSocketStream<S>, envelope: &Envelope) -> Result<()>
 where
@@ -95,4 +102,26 @@ pub(crate) fn random_nonce_hex() -> String {
     let mut nonce = [0u8; 32];
     rand_core::OsRng.fill_bytes(&mut nonce);
     aankh_protocol::hex::encode(&nonce)
+}
+
+pub(crate) fn authenticate_hello(hello: &Hello, roster: &[RosterEntry]) -> std::result::Result<(), RefusalCode> {
+    if version_major(hello.protocol_version) != version_major(PROTOCOL_VERSION) {
+        return Err(RefusalCode::VersionMismatch);
+    }
+    let key_bytes = decode_hex_array::<32>(&hello.public_key)?;
+    if derive_node_id(&key_bytes) != hello.node_id {
+        return Err(RefusalCode::KeyMismatch);
+    }
+    let entry = roster
+        .iter()
+        .find(|candidate| candidate.node_id == hello.node_id)
+        .ok_or(RefusalCode::NotAdmitted)?;
+    if entry.public_key != hello.public_key {
+        return Err(RefusalCode::KeyMismatch);
+    }
+    match verify_signature(&hello.public_key, &hello_sign_bytes(hello), &hello.signature) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(RefusalCode::BadSignature),
+        Err(code) => Err(code),
+    }
 }

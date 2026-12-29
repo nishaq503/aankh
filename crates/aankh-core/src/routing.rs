@@ -374,6 +374,7 @@ mod tests {
             public_key: "k".to_owned(),
             name: name.map(str::to_owned),
             tags: vec![],
+            address: None,
         }
     }
 

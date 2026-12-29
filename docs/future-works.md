@@ -91,6 +91,12 @@ Deferred work gathered from v0.1 planning. An item lands here when a v0.1 decisi
 - **sglang `token_usage` ratio.** The profile treats `sglang:token_usage` as a 0..1 ratio and multiplies by 100 for KV percent; the inventory's comparison table says ratios while its per-engine section says only "token usage gauge". Confirm against real SGLang Prometheus output. Origin: M14 implementation, [issue #33](https://github.com/nishaq503/aankh/issues/33), 2026-12-26.
 - **cubist38 `--model-path` difference.** The mlx profile spawns both mlx-lm server and cubist38/mlx-openai-server with `--model`, while the inventory records cubist38's server taking `--model-path`/`--model-type`. Confirm per server; the profile may need a spec-level flag override. Origin: M14 implementation, [issue #33](https://github.com/nishaq503/aankh/issues/33), 2026-12-26.
 
+## v0.1 hardening
+
+- **Join fan-out blocks session setup.** The joining Node confirms peers (parallel dials, 10 s handshake timeout each) before entering the session loop, so a peer that accepts TLS but never answers delays first telemetry by up to the timeout. Move the fan-out to the background if that latency ever matters. Origin: [issue #48](https://github.com/nishaq503/aankh/issues/48), 2026-12-29.
+- **Fan-out re-runs on every reconnect.** Each session re-dials every peer; there is no cross-session confirmation cache. Caching rides connection churn becoming a problem. Origin: [issue #48](https://github.com/nishaq503/aankh/issues/48), 2026-12-29.
+- **Admission address has no cockpit field.** The peer address is operator-supplied via `aankhd admit --address`; the cockpit admit form has no field for it yet (rides the #49 operator surfaces or a later UI ticket). Origin: [issue #48](https://github.com/nishaq503/aankh/issues/48), 2026-12-29.
+
 ## Adding items
 
 Append a bullet under the section that fits, keep the origin note, and leave the question unresolved until charting can state it sharply. An item leaves this document only when it becomes a v0.2 ticket or is ruled out of scope.

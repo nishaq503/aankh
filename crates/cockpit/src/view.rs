@@ -352,6 +352,7 @@ mod tests {
             name: Some("rig-1".to_owned()),
             tags: vec!["gpu".to_owned()],
             role: aankh_protocol::Role::Node,
+            address: None,
         }
     }
 

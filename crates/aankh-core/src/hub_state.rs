@@ -241,6 +241,7 @@ impl HubState {
         let conn = Connection::open(path).with_context(|| format!("open hub state db {}", path.display()))?;
         conn.execute_batch(SCHEMA).context("create hub state schema")?;
         crate::telemetry::apply_schema(&conn)?;
+        add_address_column(&conn, "registry")?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -249,14 +250,23 @@ impl HubState {
         let tags_json = serde_json::to_string(&entry.tags).context("serialize registry tags")?;
         let admitted_ms = i64::try_from(now_ms()).context("now out of i64 range")?;
         conn.execute(
-            "INSERT INTO registry (node_id, public_key, name, tags, admitted_ms, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO registry (node_id, public_key, name, tags, admitted_ms, role, address) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(node_id) DO UPDATE SET
                 public_key = excluded.public_key,
                 name = excluded.name,
                 tags = excluded.tags,
                 admitted_ms = excluded.admitted_ms,
-                role = excluded.role",
-            params![entry.node_id, entry.public_key, entry.name, tags_json, admitted_ms, entry.role.as_str()],
+                role = excluded.role,
+                address = excluded.address",
+            params![
+                entry.node_id,
+                entry.public_key,
+                entry.name,
+                tags_json,
+                admitted_ms,
+                entry.role.as_str(),
+                entry.address
+            ],
         )
         .with_context(|| format!("record admission for {}", entry.node_id))?;
         Ok(())
@@ -918,8 +928,8 @@ impl HubState {
             let tags_json = serde_json::to_string(&entry.tags).context("serialize registry tags")?;
             transaction
                 .execute(
-                    "INSERT INTO registry (node_id, public_key, name, tags, admitted_ms, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![entry.node_id, entry.public_key, entry.name, tags_json, now, entry.role.as_str()],
+                    "INSERT INTO registry (node_id, public_key, name, tags, admitted_ms, role, address) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![entry.node_id, entry.public_key, entry.name, tags_json, now, entry.role.as_str(), entry.address],
                 )
                 .with_context(|| format!("restore registry entry {}", entry.node_id))?;
         }
@@ -1329,7 +1339,7 @@ fn append_exchange(conn: &Connection, decision_id: &str, author: ExchangeAuthor,
 
 fn read_registry(conn: &Connection) -> Result<Vec<RosterEntry>> {
     let mut stmt = conn
-        .prepare("SELECT node_id, public_key, name, tags, role FROM registry ORDER BY node_id")
+        .prepare("SELECT node_id, public_key, name, tags, role, address FROM registry ORDER BY node_id")
         .context("prepare registry scan")?;
     let rows = stmt
         .query_map([], |row| {
@@ -1342,6 +1352,7 @@ fn read_registry(conn: &Connection) -> Result<Vec<RosterEntry>> {
                 name: row.get(2)?,
                 tags,
                 role: Role::parse(&role),
+                address: row.get(5)?,
             })
         })
         .context("scan registry")?;
@@ -1350,6 +1361,22 @@ fn read_registry(conn: &Connection) -> Result<Vec<RosterEntry>> {
         entries.push(entry.context("read registry entry")?);
     }
     Ok(entries)
+}
+
+fn add_address_column(conn: &Connection, table: &str) -> Result<()> {
+    let present: bool = conn
+        .query_row(
+            &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = 'address'"),
+            params![],
+            |row| row.get(0),
+        )
+        .with_context(|| format!("inspect {table} columns"))?;
+    if present {
+        return Ok(());
+    }
+    conn.execute(&format!("ALTER TABLE {table} ADD COLUMN address TEXT"), params![])
+        .with_context(|| format!("add {table} address column"))?;
+    Ok(())
 }
 
 fn snapshot_tiers(conn: &Connection) -> Result<Vec<String>> {

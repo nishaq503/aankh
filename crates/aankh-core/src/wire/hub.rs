@@ -39,6 +39,7 @@ use crate::run::ExchangeAuthor;
 use crate::run::Resolution;
 use crate::run::StepRecord;
 use crate::run::validate_resolution;
+use crate::wire::authenticate_hello;
 use crate::wire::decode_hex_array;
 use crate::wire::envelope_for;
 use crate::wire::random_nonce_hex;
@@ -82,7 +83,7 @@ use aankh_protocol::Envelope;
 use aankh_protocol::Hello;
 use aankh_protocol::HubHandoff;
 use aankh_protocol::Message;
-use aankh_protocol::PROTOCOL_VERSION;
+use aankh_protocol::PeerConfirmOutcome;
 use aankh_protocol::RefusalCode;
 use aankh_protocol::Refused;
 use aankh_protocol::Role;
@@ -98,8 +99,6 @@ use aankh_protocol::Welcome;
 use aankh_protocol::WorkflowRejected;
 use aankh_protocol::WorkflowStored;
 use aankh_protocol::challenge_sign_bytes;
-use aankh_protocol::hello_sign_bytes;
-use aankh_protocol::version_major;
 
 pub const INITIAL_EPOCH: u64 = 1;
 
@@ -967,6 +966,15 @@ where
                 false
             }
         },
+        Message::JoinReport(report) if !viewer => {
+            let failed = report.peers.iter().filter(|peer| peer.outcome != PeerConfirmOutcome::Confirmed).count();
+            info!(node_id = %report.node_id, failed, "join peer confirmation report received");
+            let handles = lock(&ctx.handles);
+            for handle in handles.iter().filter(|handle| handle.viewer) {
+                enqueue(handle, Outgoing::Frame(Message::JoinReport(report.clone())));
+            }
+            true
+        }
         Message::Admit(_)
         | Message::Revoke(_)
         | Message::CockpitRequest
@@ -980,7 +988,8 @@ where
         | Message::StoragePressure(_)
         | Message::StepResult(_)
         | Message::WeightFetchResult(_)
-        | Message::HubHandoffRequest => {
+        | Message::HubHandoffRequest
+        | Message::JoinReport(_) => {
             refuse_frame(ws, &ctx.identity, seq, RefusalCode::NotAuthorized).await;
             false
         }
@@ -1265,28 +1274,6 @@ fn cockpit_snapshot(ctx: &ConnContext) -> Result<CockpitSnapshot> {
     })
 }
 
-fn authenticate_hello(hello: &Hello, roster: &[RosterEntry]) -> std::result::Result<(), RefusalCode> {
-    if version_major(hello.protocol_version) != version_major(PROTOCOL_VERSION) {
-        return Err(RefusalCode::VersionMismatch);
-    }
-    let key_bytes = decode_hex_array::<32>(&hello.public_key)?;
-    if derive_node_id(&key_bytes) != hello.node_id {
-        return Err(RefusalCode::KeyMismatch);
-    }
-    let entry = roster
-        .iter()
-        .find(|candidate| candidate.node_id == hello.node_id)
-        .ok_or(RefusalCode::NotAdmitted)?;
-    if entry.public_key != hello.public_key {
-        return Err(RefusalCode::KeyMismatch);
-    }
-    match verify_signature(&hello.public_key, &hello_sign_bytes(hello), &hello.signature) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(RefusalCode::BadSignature),
-        Err(code) => Err(code),
-    }
-}
-
 fn admit_entry(admit: &Admit, hub_node_id: &str, roster: &RosterStore) -> std::result::Result<RosterEntry, RefusalCode> {
     let key_bytes = decode_hex_array::<32>(&admit.public_key)?;
     let node_id = derive_node_id(&key_bytes);
@@ -1297,6 +1284,7 @@ fn admit_entry(admit: &Admit, hub_node_id: &str, roster: &RosterStore) -> std::r
         name: admit.name.clone(),
         tags: admit.tags.clone(),
         role,
+        address: admit.address.clone(),
     };
     match roster.admit(&entry) {
         Ok(_) => Ok(entry),
@@ -1396,6 +1384,7 @@ mod tests {
             name: None,
             tags: vec![],
             role,
+            address: None,
         })?;
         let (event_tx, event_rx) = mpsc::channel(1);
         let (shutdown_tx, shutdown) = watch::channel(false);

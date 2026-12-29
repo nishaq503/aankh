@@ -34,6 +34,8 @@ pub struct AdmitOptions {
     #[arg(long)]
     pub operator: bool,
     #[arg(long)]
+    pub address: Option<String>,
+    #[arg(long)]
     pub hub: Option<String>,
     #[arg(long, default_value = "/etc/aankh/aankh.toml")]
     pub config: PathBuf,
@@ -68,6 +70,7 @@ pub async fn admit(opts: &AdmitOptions) -> Result<()> {
         name: opts.name.clone(),
         tags: opts.tags.clone(),
         role: if opts.operator { Role::Operator } else { Role::Node },
+        address: opts.address.clone(),
     });
     match run_admin(&hub_address, &key, command, &node_id, CONFIRM_TIMEOUT).await? {
         AdminOutcome::Confirmed(id) => {

@@ -284,7 +284,7 @@ async fn session(
                     }
                     WireCommand::AdmitNode { public_key, name, tags } => {
                         let role = aankh_protocol::Role::Node;
-                        send_frame(&mut ws, &mut seq, *known_epoch, &node_id, Message::Admit(Admit { public_key, name, tags, role })).await?;
+                        send_frame(&mut ws, &mut seq, *known_epoch, &node_id, Message::Admit(Admit { public_key, name, tags, role, address: None })).await?;
                     }
                     WireCommand::RevokeNode { node_id: target_id } => {
                         send_frame(&mut ws, &mut seq, *known_epoch, &node_id, Message::Revoke(Revoke { node_id: target_id })).await?;
@@ -356,6 +356,7 @@ mod tests {
             name: Some("rig-1".to_owned()),
             tags: vec![],
             role: aankh_protocol::Role::Node,
+            address: None,
         }
     }
 

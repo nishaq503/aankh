@@ -15,6 +15,7 @@ use aankh_core::config::Hub;
 use aankh_core::config::ModelConfig;
 use aankh_core::config::Node;
 use aankh_core::config::Outbox;
+use aankh_core::config::Peer;
 use aankh_core::config::Storage;
 use aankh_core::supervisor::Supervisor;
 use aankh_core::telemetry::Store;
@@ -91,6 +92,7 @@ async fn attach_engine_death_is_recorded_down_and_never_restarted() -> Result<()
     };
     let config = Config {
         hub: Hub::default(),
+        peer: Peer::default(),
         node: node(),
         storage: Storage::default(),
         engines: vec![engine],
@@ -151,6 +153,7 @@ async fn spawn_mode_supervises_end_to_end_and_shuts_down() -> Result<()> {
     };
     let config = Config {
         hub: Hub::default(),
+        peer: Peer::default(),
         node: node(),
         storage: Storage::default(),
         engines: vec![engine],

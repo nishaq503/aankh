@@ -411,6 +411,7 @@ fn roster_entry(key: &NodeKey, name: &str) -> RosterEntry {
         name: Some(name.to_owned()),
         tags: vec![],
         role: Role::Operator,
+        address: None,
     }
 }
 

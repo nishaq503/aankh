@@ -75,8 +75,10 @@ pub enum Message {
     Hello(Hello),
     Challenge(Challenge),
     Auth(Auth),
+    Confirmed,
     Welcome(Welcome),
     RosterUpdate(RosterUpdate),
+    JoinReport(JoinReport),
     Admit(Admit),
     Revoke(Revoke),
     Refused(Refused),
@@ -170,6 +172,8 @@ pub struct RosterEntry {
     #[serde(default)]
     pub tags: Vec<String>,
     pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +204,8 @@ pub struct Admit {
     #[serde(default)]
     pub tags: Vec<String>,
     pub role: Role,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,6 +228,25 @@ pub struct RosterAck {
 pub enum RosterOutcome {
     Admitted(String),
     Revoked(String),
+    Refused(RefusalCode),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinReport {
+    pub node_id: String,
+    pub peers: Vec<PeerConfirmStatus>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerConfirmStatus {
+    pub node_id: String,
+    pub outcome: PeerConfirmOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerConfirmOutcome {
+    Confirmed,
+    Unreachable,
     Refused(RefusalCode),
 }
 
@@ -780,6 +805,7 @@ mod tests {
                         name: Some("hub-rig".to_owned()),
                         tags: vec![],
                         role: Role::Operator,
+                        address: None,
                     }],
                 }),
             },
@@ -789,6 +815,29 @@ mod tests {
                 seq: 2,
                 ack: Some(1),
                 payload: Message::Revoke(Revoke { node_id: "x".to_owned() }),
+            },
+            Envelope {
+                epoch: 3,
+                node_id: "joiner".to_owned(),
+                seq: 1,
+                ack: None,
+                payload: Message::JoinReport(JoinReport {
+                    node_id: "joiner".to_owned(),
+                    peers: vec![
+                        PeerConfirmStatus {
+                            node_id: "peer-a".to_owned(),
+                            outcome: PeerConfirmOutcome::Confirmed,
+                        },
+                        PeerConfirmStatus {
+                            node_id: "peer-b".to_owned(),
+                            outcome: PeerConfirmOutcome::Unreachable,
+                        },
+                        PeerConfirmStatus {
+                            node_id: "peer-c".to_owned(),
+                            outcome: PeerConfirmOutcome::Refused(RefusalCode::NotAdmitted),
+                        },
+                    ],
+                }),
             },
         ];
         for envelope in envelopes {

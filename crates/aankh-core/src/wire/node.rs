@@ -32,6 +32,7 @@ use crate::run::StepRunner;
 use crate::weights;
 use crate::wire::envelope_for;
 use crate::wire::next_frame;
+use crate::wire::peer;
 use crate::wire::recv_envelope;
 use crate::wire::send_envelope;
 use crate::wire::storage;
@@ -41,9 +42,12 @@ use aankh_protocol::Auth;
 use aankh_protocol::Envelope;
 use aankh_protocol::Hello;
 use aankh_protocol::HubRecord;
+use aankh_protocol::JoinReport;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
+use aankh_protocol::PeerConfirmOutcome;
 use aankh_protocol::RefusalCode;
+use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::RosterUpdate;
 use aankh_protocol::SeqState;
@@ -74,6 +78,7 @@ pub struct NodeState {
     epoch: AtomicU64,
     epoch_file: Mutex<Option<PathBuf>>,
     roster: Mutex<Vec<RosterEntry>>,
+    join: Mutex<Option<JoinReport>>,
     stale_rejections: AtomicU64,
     last_refusal: Mutex<Option<RefusalCode>>,
 }
@@ -92,6 +97,17 @@ impl NodeState {
 
     pub fn roster(&self) -> Vec<RosterEntry> {
         lock(&self.roster).clone()
+    }
+
+    pub fn join_report(&self) -> Option<JoinReport> {
+        lock(&self.join).clone()
+    }
+
+    pub fn join_complete(&self) -> bool {
+        match lock(&self.join).as_ref() {
+            Some(report) => report.peers.iter().all(|peer| peer.outcome == PeerConfirmOutcome::Confirmed),
+            None => false,
+        }
     }
 
     pub fn stale_rejections(&self) -> u64 {
@@ -434,8 +450,29 @@ async fn session(
     confirm_authority(config, hub_address, welcome_epoch, &hub_node_id).await?;
     state.note_epoch(welcome_epoch)?;
     let entries = roster.len();
+    let join_targets: Vec<RosterEntry> = roster
+        .iter()
+        .filter(|entry| entry.node_id != node_id && entry.node_id != hub_node_id && entry.role == Role::Node)
+        .cloned()
+        .collect();
     *lock(&state.roster) = roster;
     info!(hub = %hub_address, entries, epoch = welcome_epoch, "hub backbone established");
+    let peers = peer::confirm_all(&join_targets, &config.node_key, config.name.as_deref(), &config.tags, tls::HANDSHAKE_TIMEOUT).await;
+    let report = JoinReport {
+        node_id: node_id.clone(),
+        peers,
+    };
+    let confirmed = report.peers.iter().filter(|peer| peer.outcome == PeerConfirmOutcome::Confirmed).count();
+    if confirmed == report.peers.len() {
+        info!(confirmed, "join peer confirmation complete");
+    } else {
+        error!(confirmed, peers = report.peers.len(), "join peer confirmation incomplete");
+    }
+    *lock(&state.join) = Some(report.clone());
+    if !report.peers.is_empty() {
+        let envelope = envelope_for(welcome_epoch, &node_id, &mut seq, Message::JoinReport(report));
+        send_envelope(&mut ws, &envelope).await?;
+    }
     drain_step_results(&mut ws, welcome_epoch, &node_id, &mut seq, outbox).await?;
     let mut pressure_tick = tokio::time::interval(PRESSURE_REPORT_INTERVAL);
     pressure_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

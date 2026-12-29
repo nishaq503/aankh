@@ -115,6 +115,17 @@ pub async fn cmd(args: &Options) -> Result<()> {
             }
         }));
     }
+    if let Some(bind) = config.peer.bind.as_deref() {
+        let listener = tokio::net::TcpListener::bind(bind).await.with_context(|| format!("bind peer wire {bind}"))?;
+        info!(bind = %bind, "peer wire capability enabled");
+        let peer_roster = Arc::clone(&roster);
+        let peer_key = node_key.clone();
+        wire_tasks.push(tokio::spawn(async move {
+            if let Err(error) = wire::peer::serve(listener, peer_roster, &peer_key).await {
+                tracing::error!(%error, "peer wire server stopped");
+            }
+        }));
+    }
     if let Some(bind) = config.hub.bind.as_deref() {
         let self_entry = RosterEntry {
             node_id: node_key.node_id(),
@@ -122,6 +133,7 @@ pub async fn cmd(args: &Options) -> Result<()> {
             name: config.node.name.clone(),
             tags: config.node.tags.clone(),
             role: aankh_protocol::Role::Operator,
+            address: None,
         };
         if roster.admit(&self_entry).context("self-admit the hub node")? {
             info!("hub self-admitted to the roster");

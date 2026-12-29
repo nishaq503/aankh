@@ -30,6 +30,8 @@ pub type Result<T, E = ConfigError> = std::result::Result<T, E>;
 pub struct Config {
     #[serde(default)]
     pub hub: Hub,
+    #[serde(default)]
+    pub peer: Peer,
     pub node: Node,
     #[serde(default)]
     pub storage: Storage,
@@ -46,6 +48,13 @@ pub struct Hub {
     pub advertise: Option<String>,
     #[serde(default)]
     pub step_cap: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Peer {
+    #[serde(default)]
+    pub bind: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -275,6 +284,9 @@ disk_bytes = 4096
 [storage]
 bind = "0.0.0.0:8421"
 data_dir = "/var/lib/aankh/storage"
+
+[peer]
+bind = "0.0.0.0:8422"
 "#,
         );
         let loaded = load(&path);
@@ -291,6 +303,7 @@ data_dir = "/var/lib/aankh/storage"
         assert_eq!(config.node.outbox.disk_bytes, 4096);
         assert_eq!(config.storage.bind.as_deref(), Some("0.0.0.0:8421"));
         assert_eq!(config.storage.data_dir.as_deref(), Some("/var/lib/aankh/storage"));
+        assert_eq!(config.peer.bind.as_deref(), Some("0.0.0.0:8422"));
     }
 
     #[test]
@@ -310,6 +323,7 @@ data_dir = "/var/lib/aankh/storage"
         assert_eq!(config.node.outbox.disk_bytes, DEFAULT_OUTBOX_DISK_BYTES);
         assert_eq!(config.storage.bind, None);
         assert_eq!(config.storage.data_dir, None);
+        assert_eq!(config.peer.bind, None);
     }
 
     #[test]

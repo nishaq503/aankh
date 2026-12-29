@@ -44,6 +44,7 @@ use aankh_protocol::Hello;
 use aankh_protocol::HubRecord;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
+use aankh_protocol::PeerConfirmOutcome;
 use aankh_protocol::RefusalCode;
 use aankh_protocol::Revoke;
 use aankh_protocol::Role;
@@ -94,7 +95,27 @@ fn entry(key: &NodeKey, name: &str) -> RosterEntry {
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
         role: Role::Node,
+        address: None,
     }
+}
+
+fn entry_at(key: &NodeKey, name: &str, address: &str) -> RosterEntry {
+    RosterEntry {
+        address: Some(address.to_owned()),
+        ..entry(key, name)
+    }
+}
+
+async fn start_peer(roster: Arc<RosterStore>, key: &NodeKey) -> Result<(String, tokio::task::JoinHandle<()>)> {
+    let port = free_port()?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind peer listener")?;
+    let address = tls::format_address(&format!("127.0.0.1:{port}"), &key.public_hex());
+    let serve_roster = Arc::clone(&roster);
+    let serve_key = key.clone();
+    let handle = tokio::spawn(async move {
+        let _ = wire::peer::serve(listener, serve_roster, &serve_key).await;
+    });
+    Ok((address, handle))
 }
 
 fn operator_entry(key: &NodeKey, name: &str) -> RosterEntry {
@@ -470,6 +491,7 @@ async fn stale_epoch_hub_frames_are_rejected() -> Result<()> {
                 name: Some("rogue".to_owned()),
                 tags: vec![],
                 role: Role::Node,
+                address: None,
             };
             send_raw(
                 &mut ws,
@@ -1008,6 +1030,7 @@ async fn admin_rejects_stale_epoch_authority() -> Result<()> {
         name: None,
         tags: vec![],
         role: Role::Node,
+        address: None,
     });
     let outcome = admin::run_admin(&hub_address, &admin_key, command, "someone", Duration::from_secs(5)).await;
     let message = match outcome {
@@ -1430,6 +1453,7 @@ async fn viewer_introduction_and_revocation_get_roster_acks() -> Result<()> {
         name: Some("rig-b".to_owned()),
         tags: vec!["gpu".to_owned()],
         role: Role::Node,
+        address: None,
     };
     send_frame(&mut ws, &mut seq, &cockpit_id, Message::Admit(admit)).await?;
     let ack = loop {
@@ -1578,6 +1602,7 @@ async fn join_failure_surfaces_with_retry_and_degraded_continuation() -> Result<
             name: Some("broken".to_owned()),
             tags: vec![],
             role: Role::Node,
+            address: None,
         }),
     )
     .await?;
@@ -1628,6 +1653,7 @@ async fn join_failure_surfaces_with_retry_and_degraded_continuation() -> Result<
             name: Some("rig-2".to_owned()),
             tags: vec!["gpu".to_owned()],
             role: Role::Node,
+            address: None,
         }),
     )
     .await?;
@@ -1832,6 +1858,7 @@ async fn operator_journey_from_admission_to_completed_run() -> Result<()> {
             name: Some("rig-b".to_owned()),
             tags: vec!["gpu".to_owned()],
             role: Role::Node,
+            address: None,
         }),
     )
     .await?;
@@ -2064,6 +2091,7 @@ async fn operator_frames_from_a_node_and_node_frames_from_a_viewer_are_refused()
             name: None,
             tags: vec![],
             role: Role::Operator,
+            address: None,
         }),
         Message::Revoke(Revoke { node_id: hub_key.node_id() }),
         Message::CockpitRequest,
@@ -2175,6 +2203,137 @@ async fn revocation_between_challenge_and_auth_denies_the_session() -> Result<()
     ensure!(
         matches!(&reply, Message::Refused(refused) if refused.code == RefusalCode::NotAdmitted),
         "revoked peer answered {reply:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_fanout_confirms_every_peer_and_reports_to_the_cockpit() -> Result<()> {
+    let root = scratch_dir("join-confirm")?;
+    let roster = open_roster(&root)?;
+    let hub_key = NodeKey::generate();
+    let peer1_key = NodeKey::generate();
+    let peer2_key = NodeKey::generate();
+    let joiner_key = NodeKey::generate();
+    let joiner_id = joiner_key.node_id();
+    let cockpit_key = NodeKey::generate();
+    let cockpit_id = cockpit_key.node_id();
+    roster.admit(&operator_entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    let (peer1_address, _peer1) = start_peer(Arc::clone(&roster), &peer1_key).await?;
+    let (peer2_address, _peer2) = start_peer(Arc::clone(&roster), &peer2_key).await?;
+    roster.admit(&entry_at(&peer1_key, "peer-1", &peer1_address)).context("admit peer-1")?;
+    roster.admit(&entry_at(&peer2_key, "peer-2", &peer2_address)).context("admit peer-2")?;
+    roster.admit(&entry(&joiner_key, "joiner")).context("admit joiner")?;
+    roster.admit(&operator_entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_address = start_hub(Arc::clone(&roster), &hub_key, hub_state).await?;
+
+    let mut ws = tls::connect(&hub_address, None).await.context("viewer connect")?;
+    let mut seq = SeqState::default();
+    let mut hello = Hello {
+        protocol_version: PROTOCOL_VERSION,
+        node_id: cockpit_id.clone(),
+        public_key: cockpit_key.public_hex(),
+        name: Some("cockpit".to_owned()),
+        tags: vec![],
+        viewer: true,
+        signature: String::new(),
+    };
+    hello.signature = aankh_protocol::hex::encode(&cockpit_key.sign(&hello_sign_bytes(&hello)).to_bytes());
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::Hello(hello)).await?;
+    let Message::Challenge(challenge) = recv_frame(&mut ws).await? else {
+        anyhow::bail!("viewer handshake: expected a challenge");
+    };
+    let auth = Auth {
+        signature: aankh_protocol::hex::encode(&cockpit_key.sign(&challenge_sign_bytes(&cockpit_id, &challenge.nonce)).to_bytes()),
+    };
+    send_frame(&mut ws, &mut seq, &cockpit_id, Message::Auth(auth)).await?;
+    let Message::Welcome(_) = recv_frame(&mut ws).await? else {
+        anyhow::bail!("viewer handshake: expected a welcome");
+    };
+
+    let (_tx, rx) = mpsc::channel(8);
+    let state = spawn_node(&hub_address, joiner_key, "joiner", test_outbox()?, rx)?;
+    let established = wait_until(|| state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
+    ensure!(established, "joiner never welcomed: refusal {:?}", state.last_refusal());
+    let completed = wait_until(|| state.join_complete(), TEST_TIMEOUT).await;
+    ensure!(completed, "join never completed: {:?}", state.join_report());
+    let report = state.join_report().context("join report missing")?;
+    ensure!(report.node_id == joiner_id, "report identity: {report:?}");
+    ensure!(report.peers.len() == 2, "peer statuses: {report:?}");
+    ensure!(
+        report.peers.iter().all(|peer| peer.outcome == PeerConfirmOutcome::Confirmed),
+        "peer outcomes: {report:?}"
+    );
+
+    let reported = loop {
+        match recv_frame(&mut ws).await? {
+            Message::JoinReport(candidate) if candidate.node_id == joiner_id => break candidate,
+            _ => {}
+        }
+    };
+    ensure!(reported.peers.len() == 2, "cockpit peer statuses: {reported:?}");
+    ensure!(
+        reported.peers.iter().all(|peer| peer.outcome == PeerConfirmOutcome::Confirmed),
+        "cockpit peer outcomes: {reported:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_fanout_reports_unreachable_when_a_peer_is_down() -> Result<()> {
+    let root = scratch_dir("join-confirm-down")?;
+    let roster = open_roster(&root)?;
+    let hub_key = NodeKey::generate();
+    let peer1_key = NodeKey::generate();
+    let peer1_id = peer1_key.node_id();
+    let peer2_key = NodeKey::generate();
+    let peer2_id = peer2_key.node_id();
+    let joiner_key = NodeKey::generate();
+    roster.admit(&operator_entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    let (peer1_address, _peer1) = start_peer(Arc::clone(&roster), &peer1_key).await?;
+    let dead_address = tls::format_address(&format!("127.0.0.1:{}", free_port()?), &peer2_key.public_hex());
+    roster.admit(&entry_at(&peer1_key, "peer-1", &peer1_address)).context("admit peer-1")?;
+    roster.admit(&entry_at(&peer2_key, "peer-2", &dead_address)).context("admit peer-2")?;
+    roster.admit(&entry(&joiner_key, "joiner")).context("admit joiner")?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_address = start_hub(Arc::clone(&roster), &hub_key, hub_state).await?;
+    let (_tx, rx) = mpsc::channel(8);
+    let state = spawn_node(&hub_address, joiner_key, "joiner", test_outbox()?, rx)?;
+    let established = wait_until(|| state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
+    ensure!(established, "joiner never welcomed: refusal {:?}", state.last_refusal());
+    let reported = wait_until(|| state.join_report().is_some(), TEST_TIMEOUT).await;
+    ensure!(reported, "join report never arrived: refusal {:?}", state.last_refusal());
+    let report = state.join_report().context("join report missing")?;
+    ensure!(!state.join_complete(), "a down peer must block join completion");
+    let peer1 = report.peers.iter().find(|peer| peer.node_id == peer1_id);
+    ensure!(
+        peer1.is_some_and(|peer| peer.outcome == PeerConfirmOutcome::Confirmed),
+        "peer-1 outcome: {report:?}"
+    );
+    let peer2 = report.peers.iter().find(|peer| peer.node_id == peer2_id);
+    ensure!(
+        peer2.is_some_and(|peer| peer.outcome == PeerConfirmOutcome::Unreachable),
+        "peer-2 outcome: {report:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn peer_channel_refuses_a_key_outside_the_roster() -> Result<()> {
+    let root = scratch_dir("join-confirm-spoof")?;
+    let roster = open_roster(&root)?;
+    let hub_key = NodeKey::generate();
+    let peer1_key = NodeKey::generate();
+    let rogue_key = NodeKey::generate();
+    roster.admit(&operator_entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    let (peer1_address, _peer1) = start_peer(Arc::clone(&roster), &peer1_key).await?;
+    roster.admit(&entry_at(&peer1_key, "peer-1", &peer1_address)).context("admit peer-1")?;
+    let target = entry_at(&peer1_key, "peer-1", &peer1_address);
+    let status = wire::peer::confirm(&target, &rogue_key, Some("rogue"), &[], Duration::from_secs(5)).await;
+    ensure!(
+        status.outcome == PeerConfirmOutcome::Refused(RefusalCode::NotAdmitted),
+        "rogue dial outcome: {status:?}"
     );
     Ok(())
 }

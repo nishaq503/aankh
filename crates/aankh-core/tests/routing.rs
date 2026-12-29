@@ -105,6 +105,7 @@ fn register_node(hub_state: &HubState, node_id: &str, name: Option<&str>, tags: 
             name: name.map(str::to_owned),
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             role: Role::Node,
+            address: None,
         })
         .context("record admission")?;
     Ok(())

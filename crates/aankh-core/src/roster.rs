@@ -54,13 +54,14 @@ impl RosterStore {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("open roster db {}", path.display()))?;
         conn.execute_batch(SCHEMA).context("create roster schema")?;
+        add_address_column(&conn, "roster")?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
     pub fn entries(&self) -> Result<Vec<RosterEntry>> {
         let conn = lock(&self.conn);
         let mut stmt = conn
-            .prepare("SELECT node_id, public_key, name, tags, role FROM roster ORDER BY node_id")
+            .prepare("SELECT node_id, public_key, name, tags, role, address FROM roster ORDER BY node_id")
             .context("prepare roster scan")?;
         let rows = stmt
             .query_map([], |row| {
@@ -72,6 +73,7 @@ impl RosterStore {
                     name: row.get(2)?,
                     tags,
                     role: Role::parse(&row.get::<_, String>(4)?),
+                    address: row.get(5)?,
                 })
             })
             .context("scan roster")?;
@@ -111,7 +113,7 @@ impl RosterStore {
         let tags_json = serde_json::to_string(&entry.tags).context("serialize roster tags")?;
         let existing = conn
             .query_row(
-                "SELECT public_key, name, tags, role FROM roster WHERE node_id = ?1",
+                "SELECT public_key, name, tags, role, address FROM roster WHERE node_id = ?1",
                 params![entry.node_id],
                 |row| {
                     Ok((
@@ -119,29 +121,40 @@ impl RosterStore {
                         row.get::<_, Option<String>>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
                     ))
                 },
             )
             .optional()
             .context("read existing roster entry")?;
-        if let Some((public_key, name, tags, role)) = existing
+        if let Some((public_key, name, tags, role, address)) = existing
             && public_key == entry.public_key
             && name == entry.name
             && tags == tags_json
             && role == entry.role.as_str()
+            && address == entry.address
         {
             return Ok(false);
         }
         let admitted_ms = i64::try_from(now_ms()).context("now out of i64 range")?;
         conn.execute(
-            "INSERT INTO roster (node_id, public_key, name, tags, admitted_ms, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            "INSERT INTO roster (node_id, public_key, name, tags, admitted_ms, role, address) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(node_id) DO UPDATE SET
                 public_key = excluded.public_key,
                 name = excluded.name,
                 tags = excluded.tags,
                 admitted_ms = excluded.admitted_ms,
-                role = excluded.role",
-            params![entry.node_id, entry.public_key, entry.name, tags_json, admitted_ms, entry.role.as_str()],
+                role = excluded.role,
+                address = excluded.address",
+            params![
+                entry.node_id,
+                entry.public_key,
+                entry.name,
+                tags_json,
+                admitted_ms,
+                entry.role.as_str(),
+                entry.address
+            ],
         )
         .context("upsert roster entry")?;
         bump_version(&conn)?;
@@ -157,8 +170,16 @@ impl RosterStore {
             let tags_json = serde_json::to_string(&entry.tags).context("serialize roster tags")?;
             transaction
                 .execute(
-                    "INSERT INTO roster (node_id, public_key, name, tags, admitted_ms, role) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![entry.node_id, entry.public_key, entry.name, tags_json, admitted_ms, entry.role.as_str()],
+                    "INSERT INTO roster (node_id, public_key, name, tags, admitted_ms, role, address) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        entry.node_id,
+                        entry.public_key,
+                        entry.name,
+                        tags_json,
+                        admitted_ms,
+                        entry.role.as_str(),
+                        entry.address
+                    ],
                 )
                 .with_context(|| format!("insert roster entry {}", entry.node_id))?;
         }
@@ -189,6 +210,22 @@ fn bump_version(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn add_address_column(conn: &Connection, table: &str) -> Result<()> {
+    let present: bool = conn
+        .query_row(
+            &format!("SELECT COUNT(*) > 0 FROM pragma_table_info('{table}') WHERE name = 'address'"),
+            params![],
+            |row| row.get(0),
+        )
+        .with_context(|| format!("inspect {table} columns"))?;
+    if present {
+        return Ok(());
+    }
+    conn.execute(&format!("ALTER TABLE {table} ADD COLUMN address TEXT"), params![])
+        .with_context(|| format!("add {table} address column"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +245,7 @@ mod tests {
             name: name.map(str::to_owned),
             tags: tags.iter().map(|tag| (*tag).to_owned()).collect(),
             role: Role::Node,
+            address: None,
         }
     }
 

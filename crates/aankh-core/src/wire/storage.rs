@@ -395,6 +395,7 @@ impl StorageStore {
                     name: hello.name.clone(),
                     tags: hello.tags.clone(),
                     role: Role::Node,
+                    address: None,
                 }],
             )?;
         }

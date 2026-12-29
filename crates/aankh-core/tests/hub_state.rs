@@ -59,6 +59,7 @@ fn entry(key: &NodeKey, name: &str) -> RosterEntry {
         name: Some(name.to_owned()),
         tags: vec!["test".to_owned()],
         role: Role::Node,
+        address: None,
     }
 }
 
@@ -142,6 +143,7 @@ async fn registry_reflects_admissions_and_revocations() -> Result<()> {
         name: Some("rig-2".to_owned()),
         tags: vec!["gpu".to_owned()],
         role: Role::Node,
+        address: None,
     });
     let outcome = admin::run_admin(&hub_address, &hub_key, admit, &newcomer_id, TEST_TIMEOUT)
         .await

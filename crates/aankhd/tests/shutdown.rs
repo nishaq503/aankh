@@ -122,6 +122,7 @@ async fn serving_hub_daemon_exits_on_sigterm() -> Result<()> {
         name: Some("serving-hub".to_owned()),
         tags: Vec::new(),
         role: Role::Operator,
+        address: None,
     };
     store.set_roster(std::slice::from_ref(&entry)).context("seed roster")?;
     store
