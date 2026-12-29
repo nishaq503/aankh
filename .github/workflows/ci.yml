@@ -44,6 +44,11 @@ jobs:
           .github/workflows/release-desktop.yml
           .github/workflows/release-npm.yml
 
+      - name: Test npm release package
+        run: |
+          node tools/test-release-npm.js
+          node tools/test-release-npm-network.js
+
       - name: Check source comments
         run: |
           pipx run --spec prek==0.3.10 prek run ban-source-comments --all-files

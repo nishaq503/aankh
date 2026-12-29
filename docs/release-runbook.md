@@ -9,13 +9,15 @@ Windows, the Homebrew desktop cask, and AUR are outside this release.
 | Workflow | Output |
 | --- | --- |
 | `release.yml` | GitHub Release, archives, shell installers, checksums, and Homebrew formulae |
-| `release-npm.yml` | `@nishaq503/aankhd` npm fetch package, downloaded from the matching GitHub Release |
+| `release-npm.yml` | `@nishaq503/aankhd` npm fetch package, built with archive digests from the matching GitHub Release |
 | `publish-crates.yml` | `aankh-protocol`, `aankh-adapter`, `aankh-core`, and `aankhd`, in dependency order |
 | `release-ghcr.yml` | Multi-architecture GHCR image for Linux amd64 and arm64 |
 | `release-desktop.yml` | Cockpit bundles for macOS and Linux, attached to the GitHub Release and retained as workflow artifacts |
 
-The `aankhd` archive and npm package contain both `aankhd` and
-`aankh-adapter`. The cockpit is not published to crates.io.
+The `aankhd` archive contains both `aankhd` and `aankh-adapter`. The npm
+package downloads the matching archive and checks its SHA-256 digest before
+extracting either binary. The digest is embedded from the GitHub Release asset
+metadata when the npm package is built. The cockpit is not published to crates.io.
 
 ## Credentials and prerequisites
 
@@ -29,7 +31,7 @@ The `aankhd` archive and npm package contain both `aankhd` and
   GHCR packages. Check GHCR package visibility after the first image push.
 - Install `cargo-dist` 0.34.0 for local release planning.
 
-`dist-workspace.toml` sets the npm scope and release artifact targets. Its
+`dist-workspace.toml` sets the release artifact targets. Its
 `allow-dirty = ["ci"]` is required because the cargo-dist 0.34.0 CI template
 reintroduces untrusted tag interpolation into shell commands. It disables the
 CI generated-file equivalence check; it does not skip workflow linting. The
@@ -47,7 +49,7 @@ service:
 ```sh
 dist plan --output-format=json > /tmp/aankh-dist-plan.json
 dist build --artifacts=global --output-format=json > /tmp/aankh-dist-global.json
-npm publish --dry-run --ignore-scripts --access public target/distrib/aankhd-npm-package.tar.gz
+node tools/test-release-npm.js
 actionlint .github/workflows/release-npm.yml .github/workflows/release-desktop.yml .github/workflows/release-ghcr.yml .github/workflows/publish-crates.yml
 actionlint -ignore 'SC2086|SC2129|SC2001' .github/workflows/release.yml
 ```
@@ -55,7 +57,8 @@ actionlint -ignore 'SC2086|SC2129|SC2001' .github/workflows/release.yml
 The generated workflow command excludes its existing ShellCheck findings for
 SC2086, SC2129, and SC2001; review those findings when changing that workflow.
 Check the plan and artifacts for all four target triples, the shell installer,
-formula, npm package, checksums, and both daemon binaries. Global-only builds do
+formula, checksums, and both daemon binaries. Test the npm package separately
+with the command above. Global-only builds do
 not build the platform archives, so they cannot verify their checksums or run
 the installers. Build the target archives in an isolated CI rehearsal and test
 the downloaded shell and npm installers and Homebrew formula there. Run

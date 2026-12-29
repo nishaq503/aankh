@@ -11,7 +11,7 @@ precise-builds = true
 # CI backends to support
 ci = "github"
 # The installers to generate for each app
-installers = ["shell", "npm", "homebrew"]
+installers = ["shell", "homebrew"]
 # Target platforms to build apps for (Rust target-triple syntax)
 targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]
 # Path that installers should place binaries in
@@ -22,8 +22,6 @@ install-updater = false
 # HOMEBREW_TAP_TOKEN secret wired into the generated release workflow
 # (docs/release-runbook.md).
 publish-jobs = ["homebrew"]
-# Publish the fetch package under the operator's npm namespace.
-npm-scope = "@nishaq503"
 # Homebrew tap the generated Formula is pushed to; create the repo once
 # (docs/release-runbook.md). crates.io publishing runs in dependency order
 # via .github/workflows/publish-crates.yml instead of dist.
