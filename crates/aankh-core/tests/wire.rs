@@ -2583,20 +2583,12 @@ async fn join_retry_reconfirms_a_peer_that_recovered() -> Result<()> {
     .await;
     ensure!(reconfirmed, "retry must reconfirm the recovered peer: {:?}", state.join_report());
     ensure!(state.join_complete(), "join must complete after a successful retry");
-    let re_reported = loop {
-        match recv_frame(&mut ws).await? {
-            Message::JoinReport(candidate)
-                if candidate.node_id == joiner_id
-                    && candidate
-                        .peers
-                        .iter()
-                        .any(|peer| peer.node_id == peer2_id && peer.outcome == PeerConfirmOutcome::Confirmed) =>
-            {
-                break candidate;
-            }
-            _ => {}
-        }
-    };
+    let _ = next_join_report(&mut ws).await?;
+    let re_reported = next_join_report(&mut ws).await?;
+    ensure!(
+        re_reported.node_id == joiner_id,
+        "the repaired report must belong to the joiner: {re_reported:?}"
+    );
     ensure!(
         re_reported.peers.iter().all(|peer| peer.outcome == PeerConfirmOutcome::Confirmed),
         "the cockpit must receive the repaired report: {re_reported:?}"
