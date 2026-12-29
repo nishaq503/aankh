@@ -44,6 +44,7 @@ use crate::wire::envelope_for;
 use crate::wire::random_nonce_hex;
 use crate::wire::recv_envelope;
 use crate::wire::send_envelope;
+use crate::wire::storage;
 use crate::wire::tls;
 use crate::wire::verify_signature;
 use crate::workflow::canonicalize;
@@ -90,6 +91,7 @@ use aankh_protocol::RosterAck;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::RosterOutcome;
 use aankh_protocol::RosterUpdate;
+use aankh_protocol::RunReadError;
 use aankh_protocol::SeqState;
 use aankh_protocol::StepResult;
 use aankh_protocol::StoragePressure;
@@ -114,6 +116,7 @@ pub struct HubIdentity {
     pub node_id: String,
     pub epoch: u64,
     pub key: NodeKey,
+    pub storage_address: Option<String>,
 }
 
 enum Outgoing {
@@ -121,9 +124,13 @@ enum Outgoing {
     Shutdown(Message),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum HubEvent {
-    StepResult(String, StepResult),
+    DurableStepResult {
+        sender: String,
+        result: StepResult,
+        reply: tokio::sync::oneshot::Sender<anyhow::Result<bool>>,
+    },
     NodeConnected(String),
     NodeDisconnected(String),
     WeightFetchResult(WeightFetchResult),
@@ -593,6 +600,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
             mut disconnect_rx,
         } = self;
         let mut shutdown = ctx.shutdown.clone();
+        let mut result_prefix = 0;
         let run = async {
             loop {
                 if *shutdown.borrow() {
@@ -602,7 +610,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
                     incoming = recv_envelope(&mut ws) => {
                         match incoming {
                             Ok(Some(frame)) => {
-                                if !handle_frame(&mut ws, &ctx, &mut seq, viewer, &node_id, peer, frame).await {
+                                if !handle_frame(&mut ws, &ctx, &mut seq, viewer, &node_id, &mut result_prefix, frame).await {
                                     break;
                                 }
                             }
@@ -658,7 +666,7 @@ async fn handle_frame<S>(
     seq: &mut SeqState,
     viewer: bool,
     node_id: &str,
-    peer: SocketAddr,
+    result_prefix: &mut u64,
     frame: Envelope,
 ) -> bool
 where
@@ -788,6 +796,33 @@ where
             }
             true
         }
+        request @ (Message::RunFilesRequest(_) | Message::RunFileRequest(_)) if operator && viewer => {
+            let outcome = if let Some(address) = ctx.identity.storage_address.as_deref() {
+                match Box::pin(storage::read_run(
+                    address,
+                    &ctx.identity.key,
+                    ctx.identity.epoch,
+                    request,
+                    Duration::from_secs(5),
+                ))
+                .await
+                {
+                    Ok(message @ (Message::RunFiles(_) | Message::RunFileData(_))) => message,
+                    outcome => {
+                        warn!(?outcome, "read Run provenance from Storage failed");
+                        Message::RunReadError(RunReadError {
+                            reason: "Storage could not read this Run provenance".to_owned(),
+                        })
+                    }
+                }
+            } else {
+                Message::RunReadError(RunReadError {
+                    reason: "The Hub has no Storage address configured".to_owned(),
+                })
+            };
+            let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, outcome);
+            send_envelope(ws, &envelope).await.is_ok()
+        }
         Message::HitlResolve(resolve) if operator => {
             let outcome = match apply_hitl_resolve(&resolve, &ctx.hub_state) {
                 Ok(decision_id) => Message::HitlResolved(HitlResolved { decision_id }),
@@ -866,6 +901,7 @@ where
         }
         Message::TelemetryBatch(batch) if !viewer => {
             if batch.samples.len() > crate::telemetry::MAX_BATCH_SAMPLES
+                || batch.shed_total.is_some_and(|total| total > i64::MAX as u64)
                 || batch
                     .samples
                     .iter()
@@ -886,8 +922,14 @@ where
                     }
                 }
             }
-            match ctx.hub_state.record_telemetry_batch(node_id, &parsed) {
-                Ok(up_to) => {
+            let persisted = ctx.hub_state.record_telemetry_batch(node_id, &parsed).and_then(|up_to| {
+                if let Some(total) = batch.shed_total {
+                    ctx.hub_state.record_telemetry_shed(node_id, total)?;
+                }
+                Ok((up_to, ctx.hub_state.telemetry_shed(node_id)?))
+            });
+            let shed_total = match persisted {
+                Ok((up_to, shed_total)) => {
                     let envelope = envelope_for(
                         ctx.identity.epoch,
                         &ctx.identity.node_id,
@@ -900,12 +942,13 @@ where
                     if send_envelope(ws, &envelope).await.is_err() {
                         return false;
                     }
+                    shed_total
                 }
                 Err(error) => {
                     error!(%error, "telemetry batch persist failed");
                     return false;
                 }
-            }
+            };
 
             let handles = lock(&ctx.handles);
             let mut viewers = handles.iter().filter(|handle| handle.viewer).peekable();
@@ -915,24 +958,62 @@ where
                     let message = CockpitTelemetry {
                         node_id: node_id.to_owned(),
                         samples: samples.clone(),
+                        shed_total,
                     };
                     enqueue(handle, Outgoing::Frame(Message::CockpitTelemetry(message)));
                 }
             }
             true
         }
-        Message::StepResult(result) if !viewer => {
-            if ctx.event_tx.send(HubEvent::StepResult(node_id.to_owned(), result.clone())).await.is_err() {
+        Message::StepResult(delivery) if !viewer => {
+            let result = delivery.result;
+            if result.outbox_id <= delivery.previous {
+                refuse_frame(ws, &ctx.identity, seq, RefusalCode::Malformed).await;
+                return false;
+            }
+            if delivery.previous == 0 {
+                *result_prefix = 0;
+            }
+            let (reply, received) = tokio::sync::oneshot::channel();
+            if ctx
+                .event_tx
+                .send(HubEvent::DurableStepResult {
+                    sender: node_id.to_owned(),
+                    result: result.clone(),
+                    reply,
+                })
+                .await
+                .is_err()
+            {
                 warn!(run_id = %result.run_id, step_id = %result.step_id, "engine event channel closed; step result not acknowledged");
                 return false;
             }
+            match received.await {
+                Ok(Ok(true)) => {}
+                Ok(Ok(false)) => {
+                    warn!(run_id = %result.run_id, step_id = %result.step_id, "step result rejected; not acknowledged");
+                    return true;
+                }
+                Ok(Err(error)) => {
+                    error!(%error, run_id = %result.run_id, step_id = %result.step_id, "step result persistence failed; not acknowledged");
+                    return false;
+                }
+                Err(error) => {
+                    error!(%error, run_id = %result.run_id, step_id = %result.step_id, "step result application interrupted; not acknowledged");
+                    return false;
+                }
+            }
+            if delivery.previous != *result_prefix {
+                return true;
+            }
+            *result_prefix = result.outbox_id;
             let envelope = envelope_for(
                 ctx.identity.epoch,
                 &ctx.identity.node_id,
                 seq,
                 Message::Ack(Ack {
-                    up_to: result.outbox_id,
-                    kind: "step".to_owned(),
+                    up_to: *result_prefix,
+                    kind: "step_prefix".to_owned(),
                 }),
             );
             send_envelope(ws, &envelope).await.is_ok()
@@ -972,6 +1053,8 @@ where
         | Message::CockpitRequest
         | Message::WorkflowSubmit(_)
         | Message::RunsRequest
+        | Message::RunFilesRequest(_)
+        | Message::RunFileRequest(_)
         | Message::HitlResolve(_)
         | Message::HitlReframe(_)
         | Message::LabRequest
@@ -985,7 +1068,7 @@ where
             false
         }
         other => {
-            debug!(?other, %peer, "ignoring node frame");
+            debug!(?other, %node_id, "ignoring node frame");
             true
         }
     }
@@ -1225,6 +1308,7 @@ fn cockpit_snapshot(ctx: &ConnContext) -> Result<CockpitSnapshot> {
         let latest = last.get(&entry.node_id).cloned();
         nodes.push(CockpitNode {
             connected: connected.contains(&entry.node_id),
+            shed_total: ctx.hub_state.telemetry_shed(&entry.node_id)?,
             entry,
             latest,
         });
@@ -1406,6 +1490,7 @@ mod tests {
                     node_id: key.node_id(),
                     epoch: 1,
                     key,
+                    storage_address: None,
                 },
                 roster,
                 hub_state: Arc::new(HubState::open(std::path::Path::new(":memory:"))?),
@@ -1545,6 +1630,7 @@ mod tests {
             node_id: key.node_id(),
             epoch: 1,
             key,
+            storage_address: None,
         };
         let (_dispatch_tx, dispatch_rx) = mpsc::channel(1);
         let (event_tx, _events) = mpsc::channel(1);
@@ -1589,7 +1675,7 @@ mod tests {
         let mut seq = SeqState::default();
         let frame = envelope_for(1, "node", &mut SeqState::default(), Message::LabRequest);
         anyhow::ensure!(
-            !handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame).await,
+            !handle_frame(&mut server, &ctx, &mut seq, false, "node", &mut 0, frame).await,
             "invalid frame was accepted"
         );
         anyhow::ensure!(
@@ -1606,9 +1692,17 @@ mod tests {
         let (ctx, mut events, _shutdown) = context(Role::Operator)?;
         let (mut server, mut client) = sockets(None).await;
         let mut seq = SeqState::default();
-        let frame = envelope_for(1, "node", &mut SeqState::default(), Message::StepResult(step_result()));
+        let frame = envelope_for(
+            1,
+            "node",
+            &mut SeqState::default(),
+            Message::StepResult(aankh_protocol::StepResultDelivery {
+                previous: 0,
+                result: step_result(),
+            }),
+        );
         anyhow::ensure!(
-            !handle_frame(&mut server, &ctx, &mut seq, true, "node", "127.0.0.1:1".parse()?, frame).await,
+            !handle_frame(&mut server, &ctx, &mut seq, true, "node", &mut 0, frame).await,
             "viewer result was accepted"
         );
         anyhow::ensure!(
@@ -1630,8 +1724,17 @@ mod tests {
         ctx.event_tx.try_send(HubEvent::NodeConnected("other".to_owned()))?;
         let (mut server, mut client) = sockets(None).await;
         let mut seq = SeqState::default();
-        let frame = envelope_for(1, "node", &mut SeqState::default(), Message::StepResult(step_result()));
-        let pending = handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame);
+        let frame = envelope_for(
+            1,
+            "node",
+            &mut SeqState::default(),
+            Message::StepResult(aankh_protocol::StepResultDelivery {
+                previous: 0,
+                result: step_result(),
+            }),
+        );
+        let mut result_prefix = 0;
+        let pending = handle_frame(&mut server, &ctx, &mut seq, false, "node", &mut result_prefix, frame);
         tokio::pin!(pending);
         anyhow::ensure!(futures_util::poll!(pending.as_mut()).is_pending(), "result did not wait for engine capacity");
         anyhow::ensure!(
@@ -1642,18 +1745,94 @@ mod tests {
             matches!(events.recv().await, Some(HubEvent::NodeConnected(_))),
             "missing queued connection event"
         );
+        anyhow::ensure!(futures_util::poll!(pending.as_mut()).is_pending(), "result did not wait for application");
+        let Some(HubEvent::DurableStepResult { result, reply, .. }) = events.recv().await else {
+            anyhow::bail!("missing expected step result");
+        };
+        anyhow::ensure!(result.outbox_id == 7, "wrong result delivered");
+        anyhow::ensure!(client.next().now_or_never().is_none(), "result acknowledged before durable application");
+        reply.send(Ok(true)).map_err(|_| anyhow::anyhow!("application receiver dropped"))?;
         anyhow::ensure!(pending.await, "result frame was rejected");
-        anyhow::ensure!(
-            matches!(events.recv().await, Some(HubEvent::StepResult(_, result)) if result.outbox_id == 7),
-            "missing expected step result"
-        );
         anyhow::ensure!(
             matches!(
                 recv_envelope(&mut client).await?.context("missing server frame")?.payload,
-                Message::Ack(Ack { up_to: 7, .. })
+                Message::Ack(Ack { up_to: 7, kind }) if kind == "step_prefix"
             ),
-            "missing expected acknowledgment"
+            "missing expected prefix acknowledgment"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn result_prefix_waits_for_a_gap_to_be_filled() -> Result<()> {
+        let (ctx, mut events, _shutdown) = context(Role::Node)?;
+        let (mut server, mut client) = sockets(None).await;
+        let mut seq = SeqState::default();
+        let mut outbound = SeqState::default();
+        let mut prefix = 0;
+        for (id, previous, committed, ack) in [
+            (12, 7, true, None),
+            (7, 0, false, None),
+            (12, 7, true, None),
+            (7, 0, true, Some(7)),
+            (12, 7, true, Some(12)),
+        ] {
+            let frame = envelope_for(
+                1,
+                "node",
+                &mut outbound,
+                Message::StepResult(aankh_protocol::StepResultDelivery {
+                    previous,
+                    result: StepResult {
+                        outbox_id: id,
+                        ..step_result()
+                    },
+                }),
+            );
+            let pending = handle_frame(&mut server, &ctx, &mut seq, false, "node", &mut prefix, frame);
+            tokio::pin!(pending);
+            anyhow::ensure!(futures_util::poll!(pending.as_mut()).is_pending());
+            let Some(HubEvent::DurableStepResult { reply, .. }) = events.recv().await else {
+                anyhow::bail!("missing step result");
+            };
+            reply.send(Ok(committed)).map_err(|_| anyhow::anyhow!("application receiver dropped"))?;
+            anyhow::ensure!(pending.await);
+            if let Some(expected) = ack {
+                anyhow::ensure!(matches!(recv_envelope(&mut client).await?.context("missing prefix ACK")?.payload,
+                    Message::Ack(Ack { up_to, kind }) if up_to == expected && kind == "step_prefix"));
+            } else {
+                anyhow::ensure!(client.next().now_or_never().is_none(), "prefix ACK crossed a gap");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn result_rejection_or_persistence_failure_never_acknowledges() -> Result<()> {
+        for (outcome, keep_session) in [(Ok(false), true), (Err(anyhow::anyhow!("write failed")), false)] {
+            let (ctx, mut events, _shutdown) = context(Role::Node)?;
+            let (mut server, mut client) = sockets(None).await;
+            let mut seq = SeqState::default();
+            let frame = envelope_for(
+                1,
+                "node",
+                &mut SeqState::default(),
+                Message::StepResult(aankh_protocol::StepResultDelivery {
+                    previous: 0,
+                    result: step_result(),
+                }),
+            );
+            let mut result_prefix = 0;
+            let pending = handle_frame(&mut server, &ctx, &mut seq, false, "node", &mut result_prefix, frame);
+            tokio::pin!(pending);
+            anyhow::ensure!(futures_util::poll!(pending.as_mut()).is_pending());
+            let Some(HubEvent::DurableStepResult { reply, .. }) = events.recv().await else {
+                anyhow::bail!("missing step result");
+            };
+            reply.send(outcome).map_err(|_| anyhow::anyhow!("application receiver dropped"))?;
+            anyhow::ensure!(pending.await == keep_session, "incorrect session handling after failed result");
+            anyhow::ensure!(client.next().now_or_never().is_none(), "failed result was acknowledged");
+        }
         Ok(())
     }
 
@@ -1684,6 +1863,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shed_count_reaches_viewers_and_snapshot_without_samples() -> Result<()> {
+        let (ctx, _events, _shutdown) = context(Role::Node)?;
+        let (tx, mut rx) = mpsc::channel(2);
+        let (disconnect, _) = watch::channel(false);
+        lock(&ctx.handles).push(ConnHandle {
+            conn_id: 1,
+            node_id: "viewer".to_owned(),
+            viewer: true,
+            tx,
+            disconnect,
+        });
+        let (mut server, mut client) = sockets(None).await;
+        let mut seq = SeqState::default();
+        let batch = aankh_protocol::TelemetryBatch {
+            samples: vec![],
+            shed_total: Some(3),
+        };
+        let frame = envelope_for(1, "node", &mut SeqState::default(), Message::TelemetryBatch(batch));
+        anyhow::ensure!(handle_frame(&mut server, &ctx, &mut seq, false, "node", &mut 0, frame).await);
+        anyhow::ensure!(matches!(recv_envelope(&mut client).await?.context("missing ack")?.payload, Message::Ack(_)));
+        anyhow::ensure!(
+            matches!(rx.recv().await, Some(Outgoing::Frame(Message::CockpitTelemetry(report))) if report.samples.is_empty() && report.shed_total == Some(3))
+        );
+        anyhow::ensure!(cockpit_snapshot(&ctx)?.nodes[0].shed_total == Some(3));
+        ctx.hub_state.record_telemetry_shed("node", 0)?;
+        anyhow::ensure!(cockpit_snapshot(&ctx)?.nodes[0].shed_total == Some(0));
+        anyhow::ensure!(ctx.hub_state.sample_count()? == 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn viewer_cannot_report_shed_telemetry() -> Result<()> {
+        let (ctx, _events, _shutdown) = context(Role::Operator)?;
+        let (mut server, mut client) = sockets(None).await;
+        let mut seq = SeqState::default();
+        let batch = aankh_protocol::TelemetryBatch {
+            samples: vec![],
+            shed_total: Some(3),
+        };
+        let frame = envelope_for(1, "node", &mut SeqState::default(), Message::TelemetryBatch(batch));
+        anyhow::ensure!(!handle_frame(&mut server, &ctx, &mut seq, true, "node", &mut 0, frame).await);
+        anyhow::ensure!(matches!(
+            recv_envelope(&mut client).await?.context("missing refusal")?.payload,
+            Message::Refused(Refused {
+                code: RefusalCode::NotAuthorized
+            })
+        ));
+        anyhow::ensure!(ctx.hub_state.telemetry_shed("node")?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn oversized_telemetry_is_rejected_before_parsing() -> Result<()> {
         let (ctx, _events, _shutdown) = context(Role::Node)?;
         let (mut server, mut client) = sockets(None).await;
@@ -1693,10 +1924,11 @@ mod tests {
                 seq: 1,
                 payload: "x".repeat(crate::telemetry::MAX_BATCH_BYTES + 1),
             }],
+            shed_total: None,
         };
         let frame = envelope_for(1, "node", &mut SeqState::default(), Message::TelemetryBatch(batch));
         anyhow::ensure!(
-            !handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame).await,
+            !handle_frame(&mut server, &ctx, &mut seq, false, "node", &mut 0, frame).await,
             "invalid frame was accepted"
         );
         anyhow::ensure!(
@@ -1728,10 +1960,11 @@ mod tests {
                     payload: "{}".to_owned(),
                 },
             ],
+            shed_total: None,
         };
         let frame = envelope_for(1, "node", &mut SeqState::default(), Message::TelemetryBatch(batch));
         anyhow::ensure!(
-            !handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame).await,
+            !handle_frame(&mut server, &ctx, &mut seq, false, "node", &mut 0, frame).await,
             "invalid frame was accepted"
         );
         anyhow::ensure!(
@@ -1751,9 +1984,17 @@ mod tests {
         drop(events);
         let (mut server, mut client) = sockets(None).await;
         let mut seq = SeqState::default();
-        let frame = envelope_for(1, "node", &mut SeqState::default(), Message::StepResult(step_result()));
+        let frame = envelope_for(
+            1,
+            "node",
+            &mut SeqState::default(),
+            Message::StepResult(aankh_protocol::StepResultDelivery {
+                previous: 0,
+                result: step_result(),
+            }),
+        );
         anyhow::ensure!(
-            !handle_frame(&mut server, &ctx, &mut seq, false, "node", "127.0.0.1:1".parse()?, frame).await,
+            !handle_frame(&mut server, &ctx, &mut seq, false, "node", &mut 0, frame).await,
             "invalid frame was accepted"
         );
         anyhow::ensure!(client.next().now_or_never().is_none(), "result was acknowledged after engine channel closed");

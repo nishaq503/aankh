@@ -69,6 +69,10 @@ CREATE TABLE IF NOT EXISTS telemetry_durable (
     node_id TEXT PRIMARY KEY,
     up_to INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS telemetry_shed (
+    node_id TEXT PRIMARY KEY,
+    total INTEGER NOT NULL
+);
 ";
 
 fn lock(conn: &Mutex<Connection>) -> MutexGuard<'_, Connection> {
@@ -520,7 +524,7 @@ pub async fn push_loop(outbox: Arc<Outbox>, outgoing: mpsc::Sender<TelemetryBatc
             }
             _ = push_tick.tick() => {
                 match outbox.commit().and_then(|_| outbox.pending(DEST_HUB, KIND_TELEMETRY, MAX_BATCH_SAMPLES)) {
-                    Ok(rows) if !rows.is_empty() => {
+                    Ok(rows) => {
                         let mut samples = Vec::new();
                         let mut bytes = 0usize;
                         for (seq, payload) in rows {
@@ -533,16 +537,12 @@ pub async fn push_loop(outbox: Arc<Outbox>, outgoing: mpsc::Sender<TelemetryBatc
                             bytes += payload.len();
                             samples.push(TelemetrySample { seq, payload });
                         }
-                        if samples.is_empty() {
-                            continue;
-                        }
-                        let batch = TelemetryBatch { samples };
+                        let batch = TelemetryBatch { samples, shed_total: Some(outbox.shed_total()) };
                         match outgoing.try_send(batch) {
                             Ok(()) | Err(TrySendError::Full(_)) => {}
                             Err(TrySendError::Closed(_)) => break,
                         }
                     }
-                    Ok(_) => {}
                     Err(error) => tracing::error!(%error, "outbox push stage failed"),
                 }
             }
@@ -557,6 +557,21 @@ mod tests {
     use aankh_protocol::telemetry::KvUsage;
     use aankh_protocol::telemetry::Liveness;
     use aankh_protocol::telemetry::Readiness;
+
+    #[tokio::test]
+    async fn push_reports_shedding_without_a_surviving_sample() -> Result<()> {
+        let outbox = Arc::new(Outbox::open(
+            Path::new(":memory:"),
+            crate::outbox::OutboxConfig { ram_bytes: 100, disk_bytes: 1 },
+        )?);
+        outbox.push(DEST_HUB, KIND_TELEMETRY, "too large".to_owned())?;
+        let (tx, mut rx) = mpsc::channel(1);
+        let task = tokio::spawn(push_loop(outbox, tx, Duration::from_secs(60), Duration::from_secs(60)));
+        let batch = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await?.context("no telemetry report")?;
+        anyhow::ensure!(batch.samples.is_empty() && batch.shed_total == Some(1));
+        task.abort();
+        Ok(())
+    }
 
     const BASE_MS: u64 = 1_700_000_000_000;
     const BUCKET_MS: u64 = BASE_MS / ROLLUP_BUCKET_MS * ROLLUP_BUCKET_MS;

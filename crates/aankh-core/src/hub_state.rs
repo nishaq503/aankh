@@ -32,9 +32,13 @@ use crate::run::StepState;
 use crate::telemetry::RollupRow;
 use crate::telemetry::SampleRow;
 use crate::telemetry::SeriesRow;
+use aankh_protocol::Message;
+use aankh_protocol::ProvenanceEvent;
 use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
+use aankh_protocol::RunProvenance;
 use aankh_protocol::SourceSpec;
+use aankh_protocol::StepResult;
 use aankh_protocol::telemetry::HighWaterMark;
 use aankh_protocol::telemetry::SamplePayload;
 
@@ -122,6 +126,35 @@ CREATE TABLE IF NOT EXISTS hitl_exchanges (
     created_ms INTEGER NOT NULL,
     PRIMARY KEY (decision_id, seq)
 );
+CREATE TABLE IF NOT EXISTS scheduler_result_receipts (
+    node_id TEXT NOT NULL,
+    outbox_id INTEGER NOT NULL,
+    result_json TEXT NOT NULL,
+    PRIMARY KEY (node_id, outbox_id)
+);
+CREATE TABLE IF NOT EXISTS scheduler_provenance (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    payload_json TEXT NOT NULL
+);
+BEGIN IMMEDIATE;
+CREATE TABLE IF NOT EXISTS scheduler_spool_quota (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 0),
+    bytes INTEGER NOT NULL,
+    limit_bytes INTEGER NOT NULL
+);
+INSERT INTO scheduler_spool_quota (singleton, bytes, limit_bytes)
+SELECT 0, (SELECT COALESCE(SUM(LENGTH(CAST(payload_json AS BLOB))), 0) FROM scheduler_provenance), 1073741824
+WHERE NOT EXISTS (SELECT 1 FROM scheduler_spool_quota WHERE singleton = 0);
+CREATE TRIGGER IF NOT EXISTS scheduler_spool_insert AFTER INSERT ON scheduler_provenance BEGIN
+    UPDATE scheduler_spool_quota SET bytes = bytes + LENGTH(CAST(NEW.payload_json AS BLOB)) WHERE singleton = 0;
+END;
+CREATE TRIGGER IF NOT EXISTS scheduler_spool_delete AFTER DELETE ON scheduler_provenance BEGIN
+    UPDATE scheduler_spool_quota SET bytes = bytes - LENGTH(CAST(OLD.payload_json AS BLOB)) WHERE singleton = 0;
+END;
+CREATE TRIGGER IF NOT EXISTS scheduler_spool_update AFTER UPDATE OF payload_json ON scheduler_provenance BEGIN
+    UPDATE scheduler_spool_quota SET bytes = bytes + LENGTH(CAST(NEW.payload_json AS BLOB)) - LENGTH(CAST(OLD.payload_json AS BLOB)) WHERE singleton = 0;
+END;
+COMMIT;
 CREATE TABLE IF NOT EXISTS workflow_defs (
     name TEXT PRIMARY KEY,
     definition TEXT NOT NULL,
@@ -181,6 +214,12 @@ pub struct HubSnapshot {
     pub telemetry_durable: Vec<(String, u64)>,
     #[serde(default)]
     pub workflow_defs: Vec<WorkflowDefRecord>,
+    #[serde(default)]
+    pub scheduler_result_receipts: Vec<(String, u64, String)>,
+    #[serde(default)]
+    pub scheduler_provenance: Vec<(u64, String)>,
+    #[serde(default)]
+    pub scheduler_provenance_sequence: u64,
 }
 
 pub type RollupSnapshotRow = (String, String, String, u64, f64, f64, u64);
@@ -231,6 +270,46 @@ pub struct SnapshotExchange {
     pub created_ms: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SchedulerResultOutcome {
+    Applied,
+    Replayed,
+    Rejected,
+}
+
+pub(crate) enum SchedulerDecisionMutation<'a> {
+    Open {
+        id: &'a str,
+        step_id: Option<&'a str>,
+        kind: DecisionKind,
+        prompt: &'a str,
+    },
+    Prompt {
+        id: &'a str,
+        prompt: &'a str,
+    },
+    Exchange {
+        id: &'a str,
+        author: ExchangeAuthor,
+        text: &'a str,
+    },
+    Close {
+        id: &'a str,
+        resolution: Resolution,
+    },
+    Apply {
+        id: &'a str,
+    },
+}
+
+pub(crate) struct SchedulerResultMutation<'a> {
+    pub state: RunState,
+    pub steps: &'a [StepRecord],
+    pub budgets: &'a [(usize, u32)],
+    pub decisions: &'a [SchedulerDecisionMutation<'a>],
+    pub provenance: &'a [Message],
+}
+
 #[derive(Debug)]
 pub struct HubState {
     conn: Mutex<Connection>,
@@ -241,7 +320,139 @@ impl HubState {
         let conn = Connection::open(path).with_context(|| format!("open hub state db {}", path.display()))?;
         conn.execute_batch(SCHEMA).context("create hub state schema")?;
         crate::telemetry::apply_schema(&conn)?;
+        ensure_spool_identities(&conn)?;
         Ok(Self { conn: Mutex::new(conn) })
+    }
+
+    pub(crate) fn scheduler_result_receipt(&self, sender: &str, result: &StepResult) -> Result<Option<SchedulerResultOutcome>> {
+        let outbox_id = i64::try_from(result.outbox_id).context("result outbox id out of range")?;
+        let conn = lock(&self.conn);
+        let receipt: Option<String> = conn
+            .query_row(
+                "SELECT result_json FROM scheduler_result_receipts WHERE node_id = ?1 AND outbox_id = ?2",
+                params![sender, outbox_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("read scheduler receipt")?;
+        match receipt {
+            Some(receipt) => Ok(Some(if receipt == serde_json::to_string(result).context("serialize step result")? {
+                SchedulerResultOutcome::Replayed
+            } else {
+                SchedulerResultOutcome::Rejected
+            })),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn commit_scheduler_result(&self, sender: &str, result: &StepResult, mutation: &SchedulerResultMutation<'_>) -> Result<SchedulerResultOutcome> {
+        let outbox_id = i64::try_from(result.outbox_id).context("result outbox id out of range")?;
+        if outbox_id == 0 {
+            return Ok(SchedulerResultOutcome::Rejected);
+        }
+        let result_json = serde_json::to_string(result).context("serialize step result")?;
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction().context("begin scheduler result")?;
+        let receipt: Option<String> = tx
+            .query_row(
+                "SELECT result_json FROM scheduler_result_receipts WHERE node_id = ?1 AND outbox_id = ?2",
+                params![sender, outbox_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("read scheduler receipt")?;
+        if let Some(receipt) = receipt {
+            return Ok(if receipt == result_json {
+                SchedulerResultOutcome::Replayed
+            } else {
+                SchedulerResultOutcome::Rejected
+            });
+        }
+        let assigned: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM run_steps s JOIN runs r ON r.run_id = s.run_id WHERE s.run_id = ?1 AND s.step_id = ?2 AND s.state = 'running' AND s.node_id = ?3 AND s.dispatch_id = ?4 AND s.attempts = ?5 AND r.state IN ('queued', 'running', 'paused', 'awaiting_decision'))",
+            params![result.run_id, result.step_id, sender, result.dispatch_id, i64::from(result.attempt)], |row| row.get(0),
+        ).context("validate scheduler assignment")?;
+        if !assigned {
+            return Ok(SchedulerResultOutcome::Rejected);
+        }
+        write_scheduler_mutation(&tx, &result.run_id, mutation)?;
+        tx.execute(
+            "INSERT INTO scheduler_result_receipts (node_id, outbox_id, result_json) VALUES (?1, ?2, ?3)",
+            params![sender, outbox_id, result_json],
+        )
+        .context("write scheduler receipt")?;
+        tx.commit().context("commit scheduler result")?;
+        Ok(SchedulerResultOutcome::Applied)
+    }
+
+    pub(crate) fn commit_scheduler_transition(&self, run_id: &str, mutation: &SchedulerResultMutation<'_>) -> Result<()> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction().context("begin scheduler transition")?;
+        write_scheduler_mutation(&tx, run_id, mutation)?;
+        tx.commit().context("commit scheduler transition")?;
+        Ok(())
+    }
+
+    pub(crate) fn set_scheduler_spool_limit(&self, limit: u64) -> Result<()> {
+        lock(&self.conn)
+            .execute("UPDATE scheduler_spool_quota SET limit_bytes = ?1 WHERE singleton = 0", [i64::try_from(limit)?])
+            .context("set scheduler spool quota")?;
+        Ok(())
+    }
+
+    pub fn pending_scheduler_provenance(&self, limit: usize) -> Result<Vec<(u64, Message)>> {
+        Ok(self
+            .pending_scheduler_deliveries(limit)?
+            .into_iter()
+            .map(|(id, _, message)| (id, message))
+            .collect())
+    }
+
+    pub fn pending_scheduler_deliveries(&self, limit: usize) -> Result<Vec<(u64, String, Message)>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare("SELECT id, payload_json FROM scheduler_provenance ORDER BY id LIMIT ?1")
+            .context("prepare scheduler provenance scan")?;
+        let rows = stmt
+            .query_map(params![i64::try_from(limit).context("provenance limit out of range")?], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .context("scan scheduler provenance")?;
+        let mut messages = Vec::new();
+        for row in rows {
+            let (id, payload) = row.context("read scheduler provenance")?;
+            let (delivery_id, message): (String, Message) = serde_json::from_str(&payload).context("parse scheduler provenance")?;
+            messages.push((u64::try_from(id).context("provenance id out of range")?, delivery_id, message));
+        }
+        Ok(messages)
+    }
+
+    pub fn acknowledge_scheduler_provenance(&self, id: u64) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute(
+            "DELETE FROM scheduler_provenance WHERE id = ?1",
+            params![i64::try_from(id).context("provenance id out of range")?],
+        )
+        .context("acknowledge scheduler provenance")?;
+        Ok(())
+    }
+
+    pub(crate) fn commit_dispatch(&self, run_id: &str, record: &StepRecord, run_state: Option<RunState>, provenance: &Message) -> Result<()> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction().context("begin scheduler dispatch")?;
+        write_step(&tx, run_id, record)?;
+        if let Some(state) = run_state {
+            let updated = tx
+                .execute(
+                    "UPDATE runs SET state = ?2, updated_ms = ?3 WHERE run_id = ?1",
+                    params![run_id, state.as_str(), i64::try_from(now_ms()).context("now out of range")?],
+                )
+                .context("write dispatched run")?;
+            ensure!(updated == 1, "dispatch run not found: {run_id}");
+        }
+        write_scheduler_provenance(&tx, provenance)?;
+        tx.commit().context("commit scheduler dispatch")?;
+        Ok(())
     }
 
     pub fn record_admission(&self, entry: &RosterEntry) -> Result<()> {
@@ -276,6 +487,24 @@ impl HubState {
     pub fn record_telemetry_batch(&self, node_id: &str, samples: &[(u64, SamplePayload)]) -> Result<u64> {
         let mut conn = lock(&self.conn);
         crate::telemetry::record_batch(&mut conn, node_id, samples)
+    }
+
+    pub fn record_telemetry_shed(&self, node_id: &str, total: u64) -> Result<()> {
+        let total = i64::try_from(total).context("shed count out of range")?;
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO telemetry_shed (node_id, total) VALUES (?1, ?2) ON CONFLICT(node_id) DO UPDATE SET total = excluded.total",
+            params![node_id, total],
+        )?;
+        Ok(())
+    }
+
+    pub fn telemetry_shed(&self, node_id: &str) -> Result<Option<u64>> {
+        let conn = lock(&self.conn);
+        let total: Option<i64> = conn
+            .query_row("SELECT total FROM telemetry_shed WHERE node_id = ?1", params![node_id], |row| row.get(0))
+            .optional()?;
+        total.map(|value| u64::try_from(value).context("shed count out of range")).transpose()
     }
 
     pub fn maintain_telemetry(&self, now_ms: u64) -> Result<()> {
@@ -467,6 +696,36 @@ impl HubState {
     pub fn latest_samples(&self) -> Result<Vec<SampleRow>> {
         let conn = lock(&self.conn);
         crate::telemetry::latest_samples(&conn)
+    }
+
+    pub(crate) fn commit_run_submission(
+        &self,
+        run_id: &str,
+        definition: &str,
+        records: &[StepRecord],
+        budgets: &[(usize, u32)],
+        provenance: &Message,
+    ) -> Result<()> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction().context("begin run submission")?;
+        let now = i64::try_from(now_ms()).context("now out of range")?;
+        tx.execute(
+            "INSERT INTO runs (run_id, definition_json, state, created_ms, updated_ms) VALUES (?1, ?2, 'queued', ?3, ?3)",
+            params![run_id, definition, now],
+        )
+        .context("insert submitted run")?;
+        for record in records {
+            write_step(&tx, run_id, record)?;
+        }
+        for (index, remaining) in budgets {
+            tx.execute(
+                "INSERT INTO run_loop_budgets (run_id, edge_index, remaining) VALUES (?1, ?2, ?3)",
+                params![run_id, i64::try_from(*index).context("edge index out of range")?, i64::from(*remaining)],
+            )?;
+        }
+        write_scheduler_provenance(&tx, provenance)?;
+        tx.commit().context("commit run submission")?;
+        Ok(())
     }
 
     pub fn insert_run(&self, run_id: &str, definition_json: &str, state: RunState) -> Result<()> {
@@ -720,6 +979,29 @@ impl HubState {
             )
             .context("mark recovery edit applied")?;
         ensure!(applied == 1, "resolved recovery decision not found: {decision_id}");
+        tx.execute(
+            "UPDATE hitl_decisions SET state = 'applied', resolved_ms = ?2, resolution = 'superseded' WHERE run_id = ?1 AND state = 'open'",
+            params![run_id, i64::try_from(now_ms()).context("now out of range")?],
+        )
+        .context("supersede recovery decisions")?;
+        let resolved = Message::RunProvenance(RunProvenance {
+            run_id: run_id.to_owned(),
+            events: vec![ProvenanceEvent {
+                at_ms: now_ms(),
+                kind: "decision.resolved".to_owned(),
+                detail: format!("decision {decision_id} resolved as Edit"),
+            }],
+        });
+        write_scheduler_provenance(&tx, &resolved)?;
+        let event = Message::RunProvenance(RunProvenance {
+            run_id: run_id.to_owned(),
+            events: vec![ProvenanceEvent {
+                at_ms: now_ms(),
+                kind: "run.edited".to_owned(),
+                detail: "run definition edited; resuming on the edited definition".to_owned(),
+            }],
+        });
+        write_scheduler_provenance(&tx, &event)?;
         tx.commit().context("commit recovery edit")?;
         Ok(())
     }
@@ -888,6 +1170,14 @@ impl HubState {
             rollups: snapshot_rollups(&conn)?,
             telemetry_durable: snapshot_telemetry_durable(&conn)?,
             workflow_defs: snapshot_workflow_defs(&conn)?,
+            scheduler_result_receipts: snapshot_scheduler_receipts(&conn)?,
+            scheduler_provenance: snapshot_scheduler_provenance(&conn)?,
+            scheduler_provenance_sequence: u64::try_from(conn.query_row(
+                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'scheduler_provenance'), 0)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?)
+            .context("provenance sequence out of range")?,
         })
     }
 
@@ -908,6 +1198,8 @@ impl HubState {
             "rollups",
             "telemetry_durable",
             "workflow_defs",
+            "scheduler_result_receipts",
+            "scheduler_provenance",
         ] {
             transaction
                 .execute(&format!("DELETE FROM {table}"), [])
@@ -1088,9 +1380,58 @@ impl HubState {
                 )
                 .with_context(|| format!("restore workflow definition {name}"))?;
         }
+        for (node_id, outbox_id, result_json) in &snapshot.scheduler_result_receipts {
+            transaction
+                .execute(
+                    "INSERT INTO scheduler_result_receipts (node_id, outbox_id, result_json) VALUES (?1, ?2, ?3)",
+                    params![node_id, i64::try_from(*outbox_id).context("receipt id out of range")?, result_json],
+                )
+                .context("restore scheduler receipt")?;
+        }
+        for (id, payload_json) in &snapshot.scheduler_provenance {
+            transaction
+                .execute(
+                    "INSERT INTO scheduler_provenance (id, payload_json) VALUES (?1, ?2)",
+                    params![i64::try_from(*id).context("provenance id out of range")?, payload_json],
+                )
+                .context("restore scheduler provenance")?;
+        }
+        let sequence = snapshot
+            .scheduler_provenance
+            .iter()
+            .map(|(id, _)| *id)
+            .max()
+            .unwrap_or(0)
+            .max(snapshot.scheduler_provenance_sequence);
+        transaction.execute("DELETE FROM sqlite_sequence WHERE name = 'scheduler_provenance'", [])?;
+        transaction.execute(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('scheduler_provenance', ?1)",
+            params![i64::try_from(sequence).context("provenance sequence out of range")?],
+        )?;
+        ensure_spool_identities(&transaction)?;
         transaction.commit().context("commit snapshot restore")?;
         Ok(())
     }
+}
+
+fn snapshot_scheduler_receipts(conn: &Connection) -> Result<Vec<(String, u64, String)>> {
+    let mut stmt = conn.prepare("SELECT node_id, outbox_id, result_json FROM scheduler_result_receipts ORDER BY node_id, outbox_id")?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?)))?;
+    rows.map(|row| {
+        let (node, id, result) = row?;
+        Ok((node, u64::try_from(id).context("receipt id out of range")?, result))
+    })
+    .collect()
+}
+
+fn snapshot_scheduler_provenance(conn: &Connection) -> Result<Vec<(u64, String)>> {
+    let mut stmt = conn.prepare("SELECT id, payload_json FROM scheduler_provenance ORDER BY id")?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+    rows.map(|row| {
+        let (id, payload) = row?;
+        Ok((u64::try_from(id).context("provenance id out of range")?, payload))
+    })
+    .collect()
 }
 
 fn read_mapping(conn: &Connection, role: &str) -> Result<Vec<RoleMappingEntry>> {
@@ -1118,6 +1459,104 @@ fn read_mapping(conn: &Connection, role: &str) -> Result<Vec<RoleMappingEntry>> 
         });
     }
     Ok(entries)
+}
+
+fn ensure_spool_identities(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("SELECT id, payload_json FROM scheduler_provenance")?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))?;
+    for row in rows {
+        let (id, payload) = row?;
+        if serde_json::from_str::<(String, Message)>(&payload).is_err() {
+            let message: Message = serde_json::from_str(&payload).context("parse legacy scheduler provenance")?;
+            let delivery_id: String = conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+            conn.execute(
+                "UPDATE scheduler_provenance SET payload_json = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(&(delivery_id, message))?],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn write_scheduler_mutation(conn: &Connection, run_id: &str, mutation: &SchedulerResultMutation<'_>) -> Result<()> {
+    let updated = conn
+        .execute(
+            "UPDATE runs SET state = ?2, updated_ms = ?3 WHERE run_id = ?1",
+            params![run_id, mutation.state.as_str(), i64::try_from(now_ms()).context("now out of range")?],
+        )
+        .context("write scheduler run")?;
+    ensure!(updated == 1, "scheduler run not found: {run_id}");
+    conn.execute("DELETE FROM run_steps WHERE run_id = ?1", params![run_id])
+        .context("replace scheduler steps")?;
+    for step in mutation.steps {
+        write_step(conn, run_id, step)?;
+    }
+    conn.execute("DELETE FROM run_loop_budgets WHERE run_id = ?1", params![run_id])
+        .context("replace scheduler budgets")?;
+    for (index, remaining) in mutation.budgets {
+        conn.execute(
+            "INSERT INTO run_loop_budgets (run_id, edge_index, remaining) VALUES (?1, ?2, ?3)",
+            params![run_id, i64::try_from(*index).context("edge index out of range")?, i64::from(*remaining)],
+        )
+        .context("write scheduler budget")?;
+    }
+    for decision in mutation.decisions {
+        match decision {
+            SchedulerDecisionMutation::Open { id, step_id, kind, prompt } => {
+                conn.execute(
+                    "INSERT INTO hitl_decisions (decision_id, run_id, step_id, kind, state, prompt, created_ms) VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6)",
+                    params![id, run_id, step_id, kind.as_str(), prompt, i64::try_from(now_ms()).context("now out of range")?],
+                )
+                .context("open scheduler decision")?;
+            }
+            SchedulerDecisionMutation::Prompt { id, prompt } => {
+                ensure!(
+                    conn.execute(
+                        "UPDATE hitl_decisions SET prompt = ?2 WHERE decision_id = ?1 AND run_id = ?3 AND state = 'open'",
+                        params![id, prompt, run_id]
+                    )
+                    .context("update scheduler decision")?
+                        == 1,
+                    "scheduler decision not open"
+                );
+            }
+            SchedulerDecisionMutation::Exchange { id, author, text } => append_exchange(conn, id, *author, text)?,
+            SchedulerDecisionMutation::Close { id, resolution } => {
+                let updated = conn.execute("UPDATE hitl_decisions SET state = 'applied', resolved_ms = ?2, resolution = ?3 WHERE decision_id = ?1 AND run_id = ?4 AND state = 'open'", params![id, i64::try_from(now_ms()).context("now out of range")?, resolution.as_str(), run_id]).context("close scheduler decision")?;
+                ensure!(updated == 1, "scheduler decision is no longer open: {id}");
+            }
+            SchedulerDecisionMutation::Apply { id } => {
+                let updated = conn
+                    .execute(
+                        "UPDATE hitl_decisions SET state = 'applied' WHERE decision_id = ?1 AND run_id = ?2 AND state = 'resolved'",
+                        params![id, run_id],
+                    )
+                    .context("apply scheduler decision")?;
+                ensure!(updated == 1, "scheduler decision is no longer resolved: {id}");
+            }
+        }
+    }
+    for message in mutation.provenance {
+        write_scheduler_provenance(conn, message)?;
+    }
+    Ok(())
+}
+
+fn write_scheduler_provenance(conn: &Connection, message: &Message) -> Result<()> {
+    ensure!(
+        matches!(message, Message::RunProvenance(_) | Message::RunTranscript(_) | Message::RunArtifact(_)),
+        "invalid scheduler provenance message"
+    );
+    let delivery_id: String = conn.query_row("SELECT lower(hex(randomblob(16)))", [], |row| row.get(0))?;
+    let inserted = conn
+        .execute(
+            "INSERT INTO scheduler_provenance (payload_json)
+         SELECT ?1 FROM scheduler_spool_quota WHERE singleton = 0 AND bytes <= limit_bytes - LENGTH(CAST(?1 AS BLOB))",
+            params![serde_json::to_string(&(delivery_id, message)).context("serialize scheduler provenance")?],
+        )
+        .context("write scheduler provenance")?;
+    ensure!(inserted == 1, "scheduler provenance spool quota exhausted");
+    Ok(())
 }
 
 fn write_step(conn: &Connection, run_id: &str, record: &StepRecord) -> Result<()> {
@@ -1537,6 +1976,170 @@ fn snapshot_telemetry_durable(conn: &Connection) -> Result<Vec<(String, u64)>> {
         watermarks.push((node_id, u64::try_from(up_to).context("up_to out of u64 range")?));
     }
     Ok(watermarks)
+}
+
+#[cfg(test)]
+mod scheduler_result_tests {
+    use super::*;
+    use aankh_protocol::{Message, ProvenanceEvent, RunArtifact, RunProvenance, StepResult};
+
+    #[test]
+    fn result_does_not_supersede_a_concurrently_resolved_decision() -> Result<()> {
+        let state = HubState::open(Path::new(":memory:"))?;
+        state.insert_run("run", "{}", RunState::Running)?;
+        let mut step = StepRecord::new("step", StepOrigin::Authored);
+        step.state = StepState::Running;
+        step.node_id = Some("node".into());
+        step.dispatch_id = Some("dispatch".into());
+        step.attempts = 1;
+        state.insert_step("run", &step)?;
+        let id = state.open_decision("run", Some("step"), DecisionKind::Request, "question")?;
+        assert!(state.resolve_decision(
+            &id,
+            &DecisionResolution {
+                resolution: Resolution::Answer,
+                note: Some("answer".into()),
+                model: None,
+                role: None,
+                edit_definition: None
+            }
+        )?);
+        let result = StepResult {
+            run_id: "run".into(),
+            step_id: "step".into(),
+            attempt: 1,
+            dispatch_id: "dispatch".into(),
+            output: Some("done".into()),
+            port: None,
+            error: None,
+            request: None,
+            outbox_id: 1,
+        };
+        step.state = StepState::Completed;
+        let decisions = [SchedulerDecisionMutation::Close {
+            id: &id,
+            resolution: Resolution::Superseded,
+        }];
+        let mutation = SchedulerResultMutation {
+            state: RunState::Completed,
+            steps: &[step],
+            budgets: &[],
+            decisions: &decisions,
+            provenance: &[],
+        };
+        assert!(state.commit_scheduler_result("node", &result, &mutation).is_err());
+        assert_eq!(state.decision(&id)?.context("decision missing")?.state, DecisionState::Resolved);
+        assert_eq!(state.load_run("run")?.context("run missing")?.steps[0].state, StepState::Running);
+        assert!(state.scheduler_result_receipt("node", &result)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn result_commit_rolls_back_partial_writes_and_replay_is_idempotent() -> Result<()> {
+        let state = HubState::open(Path::new(":memory:"))?;
+        state.insert_run("run", "{}", RunState::Running)?;
+        let mut step = StepRecord::new("step", StepOrigin::Worker);
+        step.pool_id = Some("pool".into());
+        step.state = StepState::Running;
+        step.node_id = Some("node".into());
+        step.dispatch_id = Some("dispatch".into());
+        step.attempts = 1;
+        state.insert_step("run", &step)?;
+        state.save_budgets("run", &[(0, 3)])?;
+        let result = StepResult {
+            run_id: "run".into(),
+            step_id: "step".into(),
+            attempt: 1,
+            dispatch_id: "dispatch".into(),
+            output: Some("done".into()),
+            port: None,
+            error: None,
+            request: None,
+            outbox_id: 7,
+        };
+        step.state = StepState::Completed;
+        step.node_id = None;
+        step.output = Some("done".into());
+        let messages = vec![
+            Message::RunProvenance(RunProvenance {
+                run_id: "run".into(),
+                events: vec![ProvenanceEvent {
+                    at_ms: 1,
+                    kind: "step.completed".into(),
+                    detail: "done".into(),
+                }],
+            }),
+            Message::RunArtifact(RunArtifact {
+                run_id: "run".into(),
+                path: "steps/step.txt".into(),
+                bytes: "646f6e65".into(),
+            }),
+        ];
+        let decisions = [
+            SchedulerDecisionMutation::Open {
+                id: "decision",
+                step_id: Some("step"),
+                kind: DecisionKind::Request,
+                prompt: "question",
+            },
+            SchedulerDecisionMutation::Exchange {
+                id: "decision",
+                author: ExchangeAuthor::Agent,
+                text: "question",
+            },
+        ];
+        let mutation = SchedulerResultMutation {
+            state: RunState::AwaitingDecision,
+            steps: &[step],
+            budgets: &[(0, 2)],
+            decisions: &decisions,
+            provenance: &messages,
+        };
+        lock(&state.conn).execute_batch("CREATE TRIGGER fail_spool BEFORE INSERT ON scheduler_provenance BEGIN SELECT RAISE(FAIL, 'injected'); END;")?;
+        assert!(state.commit_scheduler_result("node", &result, &mutation).is_err());
+        let loaded = state.load_run("run")?.context("run missing")?;
+        assert_eq!(loaded.record.state, RunState::Running);
+        assert_eq!(loaded.steps[0].state, StepState::Running);
+        assert_eq!(loaded.budgets, vec![(0, 3)]);
+        assert!(state.decision("decision")?.is_none());
+        assert!(state.exchanges("decision")?.is_empty());
+        assert!(state.pending_scheduler_provenance(10)?.is_empty());
+        lock(&state.conn).execute_batch("DROP TRIGGER fail_spool;")?;
+        assert_eq!(state.commit_scheduler_result("node", &result, &mutation)?, SchedulerResultOutcome::Applied);
+        assert_eq!(state.commit_scheduler_result("node", &result, &mutation)?, SchedulerResultOutcome::Replayed);
+        assert_eq!(state.pending_scheduler_provenance(10)?.len(), 2);
+        let restored = HubState::open(Path::new(":memory:"))?;
+        restored.restore(&state.snapshot()?)?;
+        assert_eq!(restored.scheduler_result_receipt("node", &result)?, Some(SchedulerResultOutcome::Replayed));
+        assert_eq!(restored.pending_scheduler_provenance(10)?, state.pending_scheduler_provenance(10)?);
+        assert_eq!(restored.pending_scheduler_deliveries(10)?, state.pending_scheduler_deliveries(10)?);
+        assert_eq!(state.decision("decision")?.context("decision missing")?.prompt, "question");
+        assert_eq!(state.exchanges("decision")?.len(), 1);
+        let mut forged = result.clone();
+        forged.output = Some("forged".into());
+        assert_eq!(state.commit_scheduler_result("node", &forged, &mutation)?, SchedulerResultOutcome::Rejected);
+        assert_eq!(state.commit_scheduler_result("other", &result, &mutation)?, SchedulerResultOutcome::Rejected);
+        let pending = state.pending_scheduler_provenance(10)?;
+        let id = pending[0].0;
+        let last_id = pending[1].0;
+        state.acknowledge_scheduler_provenance(last_id)?;
+        assert_eq!(state.pending_scheduler_provenance(10)?[0].0, id);
+        state.acknowledge_scheduler_provenance(id)?;
+        assert!(state.pending_scheduler_provenance(10)?.is_empty());
+        restored.restore(&state.snapshot()?)?;
+        write_scheduler_provenance(&lock(&restored.conn), &messages[0])?;
+        assert!(restored.pending_scheduler_provenance(10)?[0].0 > last_id);
+        let mut next = result.clone();
+        next.outbox_id = 8;
+        let mut next_step = mutation.steps[0].clone();
+        next_step.state = StepState::Running;
+        next_step.node_id = Some("node".into());
+        state.upsert_step("run", &next_step)?;
+        let next_mutation = SchedulerResultMutation { decisions: &[], ..mutation };
+        assert_eq!(state.commit_scheduler_result("node", &next, &next_mutation)?, SchedulerResultOutcome::Applied);
+        assert!(state.pending_scheduler_provenance(10)?[0].0 > last_id);
+        Ok(())
+    }
 }
 
 fn snapshot_workflow_defs(conn: &Connection) -> Result<Vec<WorkflowDefRecord>> {

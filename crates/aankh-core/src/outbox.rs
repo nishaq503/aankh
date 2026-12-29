@@ -283,13 +283,18 @@ impl Outbox {
     }
 
     pub fn pending(&self, dest: &str, kind: &str, limit: usize) -> Result<Vec<(u64, String)>> {
+        self.pending_after(dest, kind, 0, limit)
+    }
+
+    pub fn pending_after(&self, dest: &str, kind: &str, after: u64, limit: usize) -> Result<Vec<(u64, String)>> {
         let conn = lock(&self.conn);
         let limit = i64::try_from(limit).context("limit out of i64 range")?;
+        let after = i64::try_from(after).context("cursor out of i64 range")?;
         let mut statement = conn
-            .prepare("SELECT id, payload FROM outbox WHERE dest = ?1 AND kind = ?2 ORDER BY id LIMIT ?3")
+            .prepare("SELECT id, payload FROM outbox WHERE dest = ?1 AND kind = ?2 AND id > ?3 ORDER BY id LIMIT ?4")
             .context("prepare pending scan")?;
         let rows = statement
-            .query_map(params![dest, kind, limit], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
+            .query_map(params![dest, kind, after, limit], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)))
             .context("scan pending")?;
         let mut pending = Vec::new();
         for row in rows {

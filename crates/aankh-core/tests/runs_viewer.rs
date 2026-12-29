@@ -111,6 +111,7 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
+        storage_address: None,
     };
     let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
     let (event_tx, event_rx) = mpsc::channel(128);
@@ -318,6 +319,7 @@ async fn hitl_resolve_and_reframe_round_trip_over_the_wire() -> Result<()> {
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
+        storage_address: None,
     };
     let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
     let (event_tx, event_rx) = mpsc::channel(128);

@@ -228,11 +228,17 @@ body {
   gap: 12px;
   align-items: flex-end;
 }
-.gauge-row .gauge {
+.gauge-row .bar {
   flex: 1;
 }
-.spark {
+.spark,
+.spark-empty {
   flex: none;
+}
+.spark-empty {
+  color: var(--text-muted);
+  font-size: 12px;
+  text-align: center;
 }
 .gpu-line {
   display: flex;

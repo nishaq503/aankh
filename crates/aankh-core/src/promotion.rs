@@ -21,8 +21,6 @@ use tracing::warn;
 use crate::hub_state::HubSnapshot;
 use crate::hub_state::HubState;
 use crate::identity::NodeKey;
-use crate::outbox::DEST_STORAGE;
-use crate::outbox::KIND_PROVENANCE;
 use crate::outbox::Outbox;
 use crate::roster::RosterStore;
 use crate::run::RunEngine;
@@ -338,6 +336,10 @@ struct Serving {
 
 impl HubCapability {
     pub async fn run(self) {
+        if let Err(error) = self.hub_state.set_scheduler_spool_limit(self.outbox.disk_bytes()) {
+            error!(%error, "failed to configure the Hub provenance spool");
+            return;
+        }
         let node_id = self.node_key.node_id();
         let mut serving: Option<Serving> = None;
         let mut tick = tokio::time::interval(REPLICATION_INTERVAL);
@@ -406,19 +408,20 @@ impl HubCapability {
             node_id: self.node_key.node_id(),
             epoch,
             key: self.node_key.clone(),
+            storage_address: Some(self.storage_address.clone()),
         };
         let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
         let (event_tx, event_rx) = mpsc::channel(128);
-        let (provenance_tx, provenance_rx) = mpsc::unbounded_channel::<Message>();
-        let engine = Arc::new(
-            RunEngine::new(Arc::clone(&self.hub_state), self.engine_config, dispatch_tx)
-                .context("build the run engine")?
-                .with_provenance(provenance_tx),
-        );
+        let engine = Arc::new(RunEngine::new(Arc::clone(&self.hub_state), self.engine_config, dispatch_tx).context("build the run engine")?);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let mut tasks = Vec::new();
         tasks.push(tokio::spawn(engine.run(event_rx)));
-        tasks.push(tokio::spawn(drain_provenance(provenance_rx, Arc::clone(&self.outbox), epoch)));
+        tasks.push(tokio::spawn(drain_scheduler_provenance(
+            Arc::clone(&self.hub_state),
+            self.storage_address.clone(),
+            self.node_key.clone(),
+            epoch,
+        )));
         let roster = Arc::clone(&self.roster);
         let hub_state = Arc::clone(&self.hub_state);
         tasks.push(tokio::spawn(async move {
@@ -463,16 +466,14 @@ impl HubCapability {
     }
 }
 
-async fn drain_provenance(mut provenance_rx: mpsc::UnboundedReceiver<Message>, outbox: Arc<Outbox>, epoch: u64) {
-    while let Some(message) = provenance_rx.recv().await {
-        match serde_json::to_string(&(epoch, message)) {
-            Ok(text) => {
-                if let Err(error) = outbox.push_reliable(DEST_STORAGE, KIND_PROVENANCE, text).await {
-                    error!(%error, "provenance row not queued");
-                }
-            }
-            Err(error) => error!(%error, "provenance message not serializable"),
+async fn drain_scheduler_provenance(state: Arc<HubState>, storage_address: String, key: NodeKey, epoch: u64) {
+    loop {
+        match wire::storage::push_scheduler_once(&storage_address, &key, epoch, &state).await {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => debug!(%error, epoch, "scheduler provenance delivery deferred"),
         }
+        tokio::time::sleep(REPLICATION_INTERVAL).await;
     }
 }
 

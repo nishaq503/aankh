@@ -24,7 +24,7 @@ sha2 = { workspace = true }
 tokio-tungstenite = { workspace = true }
 tokio-rustls = { workspace = true }
 futures-util = { workspace = true }
-reqwest = { workspace = true }
+reqwest = { workspace = true, features = ["rustls"] }
 
 [lints]
 workspace = true

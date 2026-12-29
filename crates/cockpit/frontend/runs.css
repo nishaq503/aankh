@@ -224,7 +224,8 @@
   font-size: 11.5px;
   overflow-wrap: anywhere;
 }
-.run-panel pre {
+.run-panel pre,
+.run-provenance pre {
   margin: 4px 0 0;
   padding: 6px 8px;
   background: var(--bg-elevated);
@@ -235,6 +236,30 @@
   overflow-wrap: anywhere;
   max-height: 140px;
   overflow: auto;
+}
+.run-provenance {
+  margin-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 8px;
+}
+.run-provenance p:empty {
+  display: none;
+}
+.run-provenance ul {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 10px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.run-provenance button {
+  text-align: left;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.run-provenance pre {
+  max-height: 360px;
 }
 .workers {
   margin-top: 12px;

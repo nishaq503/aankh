@@ -109,6 +109,7 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
+        storage_address: None,
     };
     let (dispatch_tx, dispatch_rx) = tokio::sync::mpsc::channel(128);
     let (event_tx, event_rx) = tokio::sync::mpsc::channel(128);
@@ -270,12 +271,24 @@ fn recovery_edit_rolls_back_after_partial_database_writes() -> Result<()> {
     ensure!(loaded.steps == [original]);
     ensure!(loaded.budgets == [(0, 7)]);
     ensure!(state.decision(&decision)?.context("decision missing")?.state == DecisionState::Resolved);
-    external.execute_batch("DROP TRIGGER reject_budget;")?;
+    external.execute_batch("DROP TRIGGER reject_budget; CREATE TRIGGER reject_provenance BEFORE INSERT ON scheduler_provenance WHEN NEW.payload_json LIKE '%run.edited%' BEGIN SELECT RAISE(FAIL, 'injected'); END;")?;
+    assert!(
+        state
+            .replace_run_definition("run", "replacement", std::slice::from_ref(&replacement), &[(0, 3)], &decision)
+            .is_err()
+    );
+    let loaded = state.load_run("run")?.context("run missing")?;
+    assert_eq!(loaded.record.definition, "original");
+    assert_eq!(loaded.budgets, [(0, 7)]);
+    assert_eq!(state.decision(&decision)?.context("decision missing")?.state, DecisionState::Resolved);
+    assert!(state.pending_scheduler_provenance(10)?.is_empty());
+    external.execute_batch("DROP TRIGGER reject_provenance;")?;
     state.replace_run_definition("run", "replacement", std::slice::from_ref(&replacement), &[(0, 3)], &decision)?;
     let loaded = state.load_run("run")?.context("run missing")?;
     ensure!(loaded.steps == [replacement]);
     ensure!(loaded.budgets == [(0, 3)]);
     ensure!(state.decision(&decision)?.context("decision missing")?.state == DecisionState::Applied);
+    assert_eq!(state.pending_scheduler_provenance(10)?.len(), 2);
     Ok(())
 }
 

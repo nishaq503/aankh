@@ -231,6 +231,61 @@ fn spawn_probe_node(data_dir: &Path, key: NodeKey, hub_address: String, storage_
     Ok((state, vec![node_task, push_task]))
 }
 
+#[tokio::test]
+async fn promoted_hub_drains_persisted_scheduler_spool_to_storage() -> Result<()> {
+    use aankh_protocol::ProvenanceEvent;
+    use aankh_protocol::RunProvenance;
+
+    let root = scratch_dir("scheduler-drain")?;
+    let storage = start_storage(&root, "scheduler-drain").await?;
+    let hub = start_capability(&root, "scheduler-drain", &storage.address)?;
+    storage.store.set_hub_ids([hub.key.node_id()]);
+    let event = Message::RunProvenance(RunProvenance {
+        run_id: "durable-run".into(),
+        events: vec![ProvenanceEvent {
+            at_ms: 1,
+            kind: "durable".into(),
+            detail: "delivered".into(),
+        }],
+    });
+    let db = rusqlite::Connection::open(db_path(&hub.data_dir))?;
+    db.execute(
+        "INSERT INTO scheduler_provenance (payload_json) VALUES (?1)",
+        [serde_json::to_string(&("0123456789abcdef0123456789abcdef", event))?],
+    )?;
+    bootstrap_promote(&hub, &storage.address).await?;
+    let path = storage
+        .data_dir
+        .join("runs")
+        .join(aankh_core::weights::safe_key("durable-run"))
+        .join("events.jsonl");
+    assert!(
+        wait_until(
+            || path.exists() && hub.hub_state.pending_scheduler_provenance(1).is_ok_and(|rows| rows.is_empty()),
+            TEST_TIMEOUT
+        )
+        .await
+    );
+    let stored = std::fs::read(path)?;
+    assert!(std::str::from_utf8(&stored)?.contains("delivered"));
+    let record = storage.store.hub_record()?.context("current Hub record")?;
+    let response = wire::storage::read_run(
+        &storage.address,
+        &hub.key,
+        record.epoch,
+        Message::RunFileRequest(aankh_protocol::RunFileRequest {
+            run_id: "durable-run".into(),
+            file: aankh_protocol::RunFile::Events,
+        }),
+        Duration::from_secs(2),
+    )
+    .await?;
+    assert!(matches!(response, Message::RunFileData(data) if !data.truncated && data.bytes == aankh_protocol::hex::encode(&stored)));
+    hub.task.abort();
+    storage.task.abort();
+    Ok(())
+}
+
 async fn bootstrap_promote(rig: &CapabilityRig, storage_address: &str) -> Result<()> {
     promote(PromoteRequest {
         old_hub: None,
@@ -528,6 +583,9 @@ async fn storage_arbitration_guards_epochs() -> Result<()> {
         rollups: Vec::new(),
         telemetry_durable: Vec::new(),
         workflow_defs: Vec::new(),
+        scheduler_result_receipts: Vec::new(),
+        scheduler_provenance: Vec::new(),
+        scheduler_provenance_sequence: 0,
     };
     let bootstrap_json = serde_json::to_string(&bootstrap).context("serialize bootstrap snapshot")?;
 
@@ -757,6 +815,9 @@ async fn a_failed_restore_does_not_publish_the_hub_record() -> Result<()> {
         rollups: Vec::new(),
         telemetry_durable: Vec::new(),
         workflow_defs: Vec::new(),
+        scheduler_result_receipts: Vec::new(),
+        scheduler_provenance: Vec::new(),
+        scheduler_provenance_sequence: 0,
     };
     storage.store.set_hub_snapshot(&serde_json::to_string(&snapshot)?)?;
     let record = HubRecord {

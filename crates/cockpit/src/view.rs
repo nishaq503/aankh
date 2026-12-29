@@ -34,6 +34,7 @@ pub struct NodeView {
     pub name: String,
     pub connected: bool,
     pub tags: Vec<String>,
+    pub shed_total: Option<u64>,
     pub os: OsView,
     pub gpus: Vec<GpuView>,
     pub engines: Vec<EngineView>,
@@ -42,6 +43,7 @@ pub struct NodeView {
 #[derive(Debug, Clone, Serialize)]
 pub struct NodeLive {
     pub node_id: String,
+    pub shed_total: Option<u64>,
     pub taken_at_ms: u64,
     pub os: OsView,
     pub gpus: Vec<GpuView>,
@@ -125,6 +127,7 @@ pub fn live_update(batch: &CockpitTelemetry) -> Option<NodeLive> {
     };
     Some(NodeLive {
         node_id: batch.node_id.clone(),
+        shed_total: batch.shed_total,
         taken_at_ms: payload.taken_at_ms,
         os: os_view(Some(&payload.os), &lookups),
         gpus: gpu_views(Some(&payload.os), &lookups),
@@ -146,6 +149,7 @@ fn node_view(node: &CockpitNode, snapshot: &CockpitSnapshot) -> NodeView {
         name: node.entry.name.clone().unwrap_or_else(|| short_id(&node_id)),
         connected: node.connected,
         tags: node.entry.tags.clone(),
+        shed_total: node.shed_total,
         os: os_view(os, &lookups),
         gpus: gpu_views(os, &lookups),
         engines: engine_views(engines, &lookups),
@@ -421,6 +425,7 @@ mod tests {
                 entry: roster_entry(),
                 connected: true,
                 latest: Some(sample()),
+                shed_total: Some(4),
             }],
             high_water: vec![
                 HighWaterMark {
@@ -478,6 +483,7 @@ mod tests {
         assert_eq!(node.name, "rig-1");
         assert!(node.connected);
         assert_eq!(node.tags, vec!["gpu".to_owned()]);
+        assert_eq!(node.shed_total, Some(4));
         assert_eq!(node.os.cpu.value, Some(42.0));
         assert_eq!(node.os.cpu.high_water, Some(80.0));
         assert_eq!(node.os.cpu.spark.len(), 2);
@@ -522,11 +528,13 @@ mod tests {
         let batch = CockpitTelemetry {
             node_id: NODE_ID.to_owned(),
             samples: vec![sample()],
+            shed_total: Some(7),
         };
         let live = live_update(&batch);
         assert!(live.is_some(), "a non-empty batch must produce a live update");
         let Some(live) = live else { return };
         assert_eq!(live.taken_at_ms, 5_000);
+        assert_eq!(live.shed_total, Some(7));
         assert_eq!(live.os.cpu.value, Some(42.0));
         assert_eq!(live.os.memory_pressure, Some(MemoryPressure::Warning));
         assert_eq!(live.os.cpu.spark.len(), 0);
@@ -536,6 +544,7 @@ mod tests {
         let empty = CockpitTelemetry {
             node_id: NODE_ID.to_owned(),
             samples: vec![],
+            shed_total: Some(8),
         };
         assert!(live_update(&empty).is_none());
     }

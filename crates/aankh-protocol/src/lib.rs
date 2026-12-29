@@ -18,7 +18,7 @@ use serde::Serialize;
 use sha2::Digest;
 use sha2::Sha256;
 
-pub const PROTOCOL_VERSION: u32 = 1 << 16;
+pub const PROTOCOL_VERSION: u32 = 2 << 16;
 
 pub fn version_major(version: u32) -> u32 {
     version >> 16
@@ -83,7 +83,7 @@ pub enum Message {
     TelemetryBatch(TelemetryBatch),
     Ack(Ack),
     StepDispatch(StepDispatch),
-    StepResult(StepResult),
+    StepResult(StepResultDelivery),
     HubHandoffRequest,
     HubHandoff(HubHandoff),
     HubReplicate(HubReplicate),
@@ -101,9 +101,15 @@ pub enum Message {
     WeightPut(WeightPut),
     WeightUse(WeightUse),
     Stored(Stored),
+    SchedulerDelivery(SchedulerDelivery),
     RunProvenance(RunProvenance),
     RunTranscript(RunTranscript),
     RunArtifact(RunArtifact),
+    RunFilesRequest(RunFilesRequest),
+    RunFiles(RunFiles),
+    RunFileRequest(RunFileRequest),
+    RunFileData(RunFileData),
+    RunReadError(RunReadError),
     CockpitRequest,
     CockpitSnapshot(CockpitSnapshot),
     CockpitTelemetry(CockpitTelemetry),
@@ -368,6 +374,13 @@ pub struct Stored {
     pub name: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SchedulerDelivery {
+    pub id: String,
+    pub sequence: u64,
+    pub message: Box<Message>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProvenanceEvent {
     pub at_ms: u64,
@@ -396,6 +409,44 @@ pub struct RunArtifact {
     pub bytes: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunFile {
+    Events,
+    Transcript { step_id: String, attempt: u32 },
+    Artifact { segments: Vec<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFilesRequest {
+    pub run_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFiles {
+    pub run_id: String,
+    pub files: Vec<RunFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFileRequest {
+    pub run_id: String,
+    pub file: RunFile,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFileData {
+    pub run_id: String,
+    pub file: RunFile,
+    pub bytes: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunReadError {
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetrySample {
     pub seq: u64,
     pub payload: String,
@@ -404,6 +455,8 @@ pub struct TelemetrySample {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelemetryBatch {
     pub samples: Vec<TelemetrySample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shed_total: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +503,12 @@ pub struct StepResult {
     pub request: Option<String>,
     #[serde(default)]
     pub outbox_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepResultDelivery {
+    pub previous: u64,
+    pub result: StepResult,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -739,7 +798,8 @@ mod tests {
 
     #[test]
     fn version_gate_reads_major_only() {
-        assert_eq!(version_major(PROTOCOL_VERSION), 1);
+        assert_eq!(version_major(PROTOCOL_VERSION), 2);
+        assert_ne!(version_major(PROTOCOL_VERSION), version_major(1 << 16));
         assert_eq!(version_major(1), 0);
         assert_eq!(version_major((2 << 16) | 5), 2);
     }
@@ -802,12 +862,19 @@ mod tests {
     }
 
     #[test]
+    fn legacy_telemetry_batch_has_unknown_shed_count() {
+        let batch: TelemetryBatch = serde_json::from_str(r#"{"samples":[]}"#).unwrap();
+        assert_eq!(batch.shed_total, None);
+    }
+
+    #[test]
     fn telemetry_batch_and_ack_roundtrip_through_envelope() {
         let batch = Message::TelemetryBatch(TelemetryBatch {
             samples: vec![TelemetrySample {
                 seq: 7,
                 payload: "{\"taken_at_ms\":1}".to_owned(),
             }],
+            shed_total: Some(3),
         });
         let envelope = Envelope {
             epoch: 2,

@@ -10,7 +10,7 @@ const esc = (value) =>
   );
 
 function sparkline(points, width = 120, height = 26) {
-  if (!points || points.length === 0) return "";
+  if (!points || points.length === 0) return `<span class="spark-empty" style="width:${width}px">No history</span>`;
   const avgs = points.map((p) => p.avg);
   const min = Math.min(...avgs);
   const max = Math.max(...avgs);
@@ -91,6 +91,7 @@ function nodeHtml(n) {
     ${gaugeHtml(n.os.memory, 140)}
     ${n.os.swap ? gaugeHtml(n.os.swap, 140) : ""}
     <div class="card-tags">Memory pressure: ${esc(n.os.memory_pressure ?? "unknown")}</div>
+    <div class="card-tags">Telemetry shed: ${n.shed_total == null ? "unknown" : `${esc(n.shed_total)} samples`}</div>
     ${gpus}
     ${engines}
   </article>`;
@@ -143,28 +144,33 @@ function patchLive(live) {
     };
   const updated = {
     ...node,
-    os: {
-      cpu: withHistory(live.os.cpu, node.os.cpu),
-      memory: withHistory(live.os.memory, node.os.memory),
-      swap: withHistory(live.os.swap, node.os.swap),
-      memory_pressure: live.os.memory_pressure,
-    },
-    gpus: live.gpus.map((gpu) => {
-      const previous = node.gpus.find((item) => item.index === gpu.index);
-      return {
-        ...gpu,
-        util: withHistory(gpu.util, previous?.util),
-        memory: withHistory(gpu.memory, previous?.memory),
-      };
-    }),
-    engines: live.engines.map((engine) => {
-      const previous = node.engines.find((item) => item.engine === engine.engine);
-      return {
-        ...engine,
-        spark: previous?.spark || [],
-        kv_high_water: previous?.kv_high_water ?? null,
-      };
-    }),
+    shed_total: live.shed_total ?? node.shed_total,
+    ...(live.os
+      ? {
+          os: {
+            cpu: withHistory(live.os.cpu, node.os.cpu),
+            memory: withHistory(live.os.memory, node.os.memory),
+            swap: withHistory(live.os.swap, node.os.swap),
+            memory_pressure: live.os.memory_pressure,
+          },
+          gpus: live.gpus.map((gpu) => {
+            const previous = node.gpus.find((item) => item.index === gpu.index);
+            return {
+              ...gpu,
+              util: withHistory(gpu.util, previous?.util),
+              memory: withHistory(gpu.memory, previous?.memory),
+            };
+          }),
+          engines: live.engines.map((engine) => {
+            const previous = node.engines.find((item) => item.engine === engine.engine);
+            return {
+              ...engine,
+              spark: previous?.spark || [],
+              kv_high_water: previous?.kv_high_water ?? null,
+            };
+          }),
+        }
+      : {}),
   };
   viewNodes.set(live.node_id, updated);
   const revokeFocused = card.querySelector("[data-revoke]") === document.activeElement;

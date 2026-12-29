@@ -158,6 +158,7 @@ fn batch_from(outbox: &Outbox) -> Result<TelemetryBatch> {
     let rows = outbox.pending(DEST_HUB, KIND_TELEMETRY, 16)?;
     Ok(TelemetryBatch {
         samples: rows.into_iter().map(|(seq, payload)| TelemetrySample { seq, payload }).collect(),
+        shed_total: Some(outbox.shed_total()),
     })
 }
 
@@ -168,6 +169,7 @@ async fn start_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<H
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
+        storage_address: None,
     };
     let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
     let (event_tx, mut event_rx) = mpsc::channel(128);
@@ -412,7 +414,7 @@ async fn version_mismatch_is_refused() -> Result<()> {
     let hub_address = start_hub(Arc::clone(&roster), &hub_key, hub_state).await?;
 
     let mut hello = Hello {
-        protocol_version: (2 << 16) | 1,
+        protocol_version: 1 << 16,
         node_id: node_key.node_id(),
         public_key: node_key.public_hex(),
         name: Some("future".to_owned()),
@@ -425,7 +427,7 @@ async fn version_mismatch_is_refused() -> Result<()> {
     let refusal = raw_hello_refusal(&hub_address, hello).await;
     ensure!(
         refusal == Some(RefusalCode::VersionMismatch),
-        "future major version must be refused: {refusal:?}"
+        "legacy major version must be refused: {refusal:?}"
     );
     Ok(())
 }
@@ -760,7 +762,13 @@ async fn model_dispatch_without_verified_source_never_runs() -> Result<()> {
     let task = tokio::spawn(node::run(config, Arc::new(node::NodeState::default()), test_outbox()?, rx, runner));
     let result = server.await??;
     ensure!(
-        matches!(&result, Message::StepResult(StepResult { error: Some(_), .. })),
+        matches!(
+            &result,
+            Message::StepResult(aankh_protocol::StepResultDelivery {
+                result: StepResult { error: Some(_), .. },
+                ..
+            })
+        ),
         "missing explicit rejection: {result:?}"
     );
     ensure!(!ran.load(Ordering::SeqCst), "unverified model was executed");
@@ -914,6 +922,7 @@ async fn telemetry_backfills_after_reconnect_without_losing_history() -> Result<
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
+        storage_address: None,
     };
     let hub_roster = Arc::clone(&roster);
     let hub_store = Arc::clone(&hub_state);
@@ -945,6 +954,7 @@ async fn telemetry_backfills_after_reconnect_without_losing_history() -> Result<
                 payload: sample_payload(2_000, 20.0),
             },
         ],
+        shed_total: None,
     };
     tx.send(redelivered).await.context("send the redelivered batch")?;
     tokio::time::sleep(Duration::from_millis(700)).await;
@@ -1073,6 +1083,7 @@ async fn admitted_viewer_gets_cockpit_snapshot_status_and_telemetry() -> Result<
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
+        storage_address: None,
     };
     let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
     let (event_tx, mut event_rx) = mpsc::channel(128);
@@ -1126,7 +1137,14 @@ async fn admitted_viewer_gets_cockpit_snapshot_status_and_telemetry() -> Result<
     );
 
     let base = now_ms().saturating_sub(120_000) / telemetry::ROLLUP_BUCKET_MS * telemetry::ROLLUP_BUCKET_MS;
-    let outbox = test_outbox()?;
+    let outbox = Arc::new(Outbox::open(
+        std::path::Path::new(":memory:"),
+        OutboxConfig {
+            ram_bytes: 1024,
+            disk_bytes: 1024,
+        },
+    )?);
+    outbox.push(DEST_HUB, KIND_TELEMETRY, "x".repeat(1025))?;
     let (tx, rx) = mpsc::channel(8);
     let _state = spawn_node(&hub_address, rig_key, "rig-b", Arc::clone(&outbox), rx)?;
     outbox.push(DEST_HUB, KIND_TELEMETRY, sample_payload(base, 10.0))?;
@@ -1161,6 +1179,7 @@ async fn admitted_viewer_gets_cockpit_snapshot_status_and_telemetry() -> Result<
     };
     let rig = snapshot.nodes.iter().find(|node| node.entry.node_id == rig_id);
     ensure!(rig.is_some_and(|node| node.connected), "rig-b must show connected: {snapshot:?}");
+    ensure!(rig.is_some_and(|node| node.shed_total == Some(1)), "shed count missing: {rig:?}");
     ensure!(
         rig.is_some_and(|node| node.latest.as_ref().is_some_and(|payload| payload.taken_at_ms == base + 1_000)),
         "rig-b latest sample: {rig:?}"
@@ -1168,6 +1187,10 @@ async fn admitted_viewer_gets_cockpit_snapshot_status_and_telemetry() -> Result<
     let streamed: usize = fanout.iter().map(|batch| batch.samples.len()).sum();
     ensure!(streamed == 2, "telemetry fanout to the viewer: {fanout:?}");
     ensure!(fanout.iter().all(|batch| batch.node_id == rig_id), "fanout attribution: {fanout:?}");
+    ensure!(
+        fanout.iter().any(|batch| batch.shed_total == Some(1)),
+        "shed count missing from live telemetry: {fanout:?}"
+    );
 
     hub_state.maintain_telemetry(now_ms()).context("maintain telemetry")?;
     send_frame(&mut ws, &mut seq, &cockpit_id, Message::CockpitRequest).await?;
@@ -1208,6 +1231,7 @@ async fn viewer_workflow_submit_is_stored_and_validated() -> Result<()> {
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
+        storage_address: None,
     };
     let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
     let (event_tx, mut event_rx) = mpsc::channel(128);
@@ -1322,6 +1346,105 @@ async fn connect_peer(hub_address: &str, key: &NodeKey, viewer: bool) -> Result<
         anyhow::bail!("peer handshake: expected a welcome");
     };
     Ok((ws, seq))
+}
+
+#[tokio::test]
+async fn cockpit_operator_lists_and_opens_run_files_through_hub() -> Result<()> {
+    use aankh_protocol::RunFile;
+    use aankh_protocol::RunFileRequest;
+    use aankh_protocol::RunFilesRequest;
+
+    let root = scratch_dir("cockpit-provenance")?;
+    let roster = open_roster(&root)?;
+    let hub_key = NodeKey::generate();
+    let cockpit_key = NodeKey::generate();
+    roster.admit(&entry(&hub_key, "hub"))?;
+    roster.admit(&operator_entry(&cockpit_key, "cockpit"))?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let hub_address = tls::format_address(&listener.local_addr()?.to_string(), &hub_key.public_hex());
+
+    let storage_dir = root.join("storage");
+    std::fs::create_dir(&storage_dir)?;
+    let store = Arc::new(wire::storage::StorageStore::open(&wire::storage::db_path(&storage_dir))?);
+    store.set_roster(&roster.entries()?)?;
+    store.set_hub_ids([hub_key.node_id()]);
+    store.set_hub_record(&HubRecord {
+        node_id: hub_key.node_id(),
+        address: hub_address.clone(),
+        epoch: hub::INITIAL_EPOCH,
+    })?;
+    store.write_artifact("run-1", "report/result.txt", b"proof from storage")?;
+    let storage = TcpListener::bind(("127.0.0.1", 0)).await?;
+    let storage_key = NodeKey::generate();
+    let storage_address = tls::format_address(&storage.local_addr()?.to_string(), &storage_key.public_hex());
+    let storage_task = tokio::spawn(async move { wire::storage::serve(storage, store, &storage_key).await });
+    let (_dispatch, dispatch_rx) = mpsc::channel(4);
+    let (event_tx, _events) = mpsc::channel(4);
+    let (shutdown, shutdown_rx) = tokio::sync::watch::channel(false);
+    let identity = hub::HubIdentity {
+        node_id: hub_key.node_id(),
+        key: hub_key,
+        epoch: hub::INITIAL_EPOCH,
+        storage_address: Some(storage_address),
+    };
+    let hub_task = tokio::spawn(hub::serve_with_listener(
+        listener,
+        roster,
+        identity,
+        open_hub_state(&root)?,
+        dispatch_rx,
+        event_tx,
+        shutdown_rx,
+    ));
+
+    let (mut ws, mut seq) = connect_peer(&hub_address, &cockpit_key, true).await?;
+    let cockpit_id = cockpit_key.node_id();
+    let run_id = "run-1".to_owned();
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &cockpit_id,
+        Message::RunFileRequest(RunFileRequest {
+            run_id: run_id.clone(),
+            file: RunFile::Events,
+        }),
+    )
+    .await?;
+    ensure!(
+        matches!(recv_frame(&mut ws).await?, Message::RunReadError(_)),
+        "missing file should return a recoverable error"
+    );
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &cockpit_id,
+        Message::RunFilesRequest(RunFilesRequest { run_id: run_id.clone() }),
+    )
+    .await?;
+    let file = RunFile::Artifact {
+        segments: vec!["report".to_owned(), "result.txt".to_owned()],
+    };
+    let listing = recv_frame(&mut ws).await?;
+    ensure!(matches!(listing, Message::RunFiles(listing) if listing.run_id == run_id && listing.files == [file.clone()]));
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &cockpit_id,
+        Message::RunFileRequest(RunFileRequest {
+            run_id: run_id.clone(),
+            file: file.clone(),
+        }),
+    )
+    .await?;
+    let opened = recv_frame(&mut ws).await?;
+    ensure!(
+        matches!(opened, Message::RunFileData(data) if data.run_id == run_id && data.file == file && data.bytes == aankh_protocol::hex::encode(b"proof from storage") && !data.truncated)
+    );
+
+    shutdown.send(true)?;
+    hub_task.await??;
+    storage_task.abort();
+    Ok(())
 }
 
 #[tokio::test]
@@ -1802,6 +1925,7 @@ async fn operator_journey_from_admission_to_completed_run() -> Result<()> {
         node_id: hub_key.node_id(),
         epoch: hub::INITIAL_EPOCH,
         key: hub_key.clone(),
+        storage_address: None,
     };
     let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
     let (event_tx, event_rx) = mpsc::channel(128);
@@ -2001,6 +2125,8 @@ async fn operator_journey_from_admission_to_completed_run() -> Result<()> {
     ensure!(run.state == "completed", "final run state: {run:?}");
     let build = run.steps.iter().find(|step| step.step_id == "build").context("build step missing")?;
     ensure!(build.state == "completed" && build.attempts == 1, "build step ended {build:?}");
+    let drained = wait_until(|| outbox.pending(DEST_HUB, KIND_STEP, 1).is_ok_and(|rows| rows.is_empty()), TEST_TIMEOUT).await;
+    ensure!(drained, "the Node retained its durably applied result after the prefix ACK");
     Ok(())
 }
 
@@ -2068,6 +2194,11 @@ async fn operator_frames_from_a_node_and_node_frames_from_a_viewer_are_refused()
         Message::Revoke(Revoke { node_id: hub_key.node_id() }),
         Message::CockpitRequest,
         Message::RunsRequest,
+        Message::RunFilesRequest(aankh_protocol::RunFilesRequest { run_id: "run-1".to_owned() }),
+        Message::RunFileRequest(aankh_protocol::RunFileRequest {
+            run_id: "run-1".to_owned(),
+            file: aankh_protocol::RunFile::Events,
+        }),
         Message::LabRequest,
         Message::LabUpdate(LabUpdate {
             tiers: vec!["large".to_owned()],
@@ -2112,6 +2243,7 @@ async fn operator_frames_from_a_node_and_node_frames_from_a_viewer_are_refused()
                 seq: 1,
                 payload: sample_payload(1_000, 10.0),
             }],
+            shed_total: None,
         }),
     )
     .await?;

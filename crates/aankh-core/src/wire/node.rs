@@ -49,6 +49,7 @@ use aankh_protocol::RosterUpdate;
 use aankh_protocol::SeqState;
 use aankh_protocol::StepDispatch;
 use aankh_protocol::StepResult;
+use aankh_protocol::StepResultDelivery;
 use aankh_protocol::StoragePressure;
 use aankh_protocol::TelemetryBatch;
 use aankh_protocol::WeightFetchResult;
@@ -436,11 +437,15 @@ async fn session(
     let entries = roster.len();
     *lock(&state.roster) = roster;
     info!(hub = %hub_address, entries, epoch = welcome_epoch, "hub backbone established");
-    drain_step_results(&mut ws, welcome_epoch, &node_id, &mut seq, outbox).await?;
+    let mut result_cursor = 0;
+    drain_step_results(&mut ws, welcome_epoch, &node_id, &mut seq, outbox, &mut result_cursor).await?;
     let mut pressure_tick = tokio::time::interval(PRESSURE_REPORT_INTERVAL);
     pressure_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut authority_tick = tokio::time::interval(Duration::from_secs(1));
     authority_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut result_tick = tokio::time::interval(Duration::from_secs(1));
+    result_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    result_tick.tick().await;
     loop {
         tokio::select! {
             incoming = recv_envelope(&mut ws) => {
@@ -461,11 +466,7 @@ async fn session(
                         info!(added = update.added.len(), revoked = update.revoked.len(), "roster update applied");
                     }
                     Message::Ack(ack) => {
-                        let kind = match ack.kind.as_str() {
-                            "step" => KIND_STEP,
-                            _ => KIND_TELEMETRY,
-                        };
-                        let removed = outbox.acknowledge(DEST_HUB, kind, ack.up_to)?;
+                        let removed = acknowledge_hub(outbox, &ack.kind, ack.up_to)?;
                         tracing::debug!(removed, up_to = ack.up_to, kind = %ack.kind, "hub acked outbox rows");
                     }
                     Message::StepDispatch(dispatch) => {
@@ -541,15 +542,15 @@ async fn session(
                     None => return Ok(SessionOutcome::Established),
                 }
             }
+            _ = result_tick.tick() => {
+                confirm_authority(config, hub_address, welcome_epoch, &hub_node_id).await?;
+                drain_step_results(&mut ws, welcome_epoch, &node_id, &mut seq, outbox, &mut result_cursor).await?;
+            }
             result = result_rx.recv() => {
                 match result {
-                    Ok(result) => {
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
                         confirm_authority(config, hub_address, welcome_epoch, &hub_node_id).await?;
-                        let envelope = envelope_for(state.epoch(), &node_id, &mut seq, Message::StepResult(result));
-                        send_envelope(&mut ws, &envelope).await?;
-                    },
-                    Err(broadcast::error::RecvError::Lagged(count)) => {
-                        tracing::debug!(count, "step result stream lagged; pending rows redeliver on the next session");
+                        drain_step_results(&mut ws, welcome_epoch, &node_id, &mut seq, outbox, &mut result_cursor).await?;
                     },
                     Err(broadcast::error::RecvError::Closed) => return Ok(SessionOutcome::Established),
                 }
@@ -595,23 +596,36 @@ fn pressure_sample(store: &storage::StorageStore) -> Option<StoragePressure> {
     })
 }
 
-async fn drain_step_results<S>(ws: &mut WebSocketStream<S>, epoch: u64, node_id: &str, seq: &mut SeqState, outbox: &Outbox) -> Result<()>
+fn acknowledge_hub(outbox: &Outbox, kind: &str, id: u64) -> Result<u64> {
+    match kind {
+        "step_prefix" => outbox.acknowledge(DEST_HUB, KIND_STEP, id),
+        "telemetry" => outbox.acknowledge(DEST_HUB, KIND_TELEMETRY, id),
+        _ => Ok(0),
+    }
+}
+
+async fn drain_step_results<S>(ws: &mut WebSocketStream<S>, epoch: u64, node_id: &str, seq: &mut SeqState, outbox: &Outbox, cursor: &mut u64) -> Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let pending = outbox.pending(DEST_HUB, KIND_STEP, MAX_STEP_REDIVERIES)?;
+    let mut pending = outbox.pending_after(DEST_HUB, KIND_STEP, *cursor, MAX_STEP_REDIVERIES)?;
+    if pending.is_empty() && *cursor != 0 {
+        *cursor = 0;
+        pending = outbox.pending_after(DEST_HUB, KIND_STEP, 0, MAX_STEP_REDIVERIES)?;
+    }
     for (id, payload) in pending {
         let mut result: StepResult = match serde_json::from_str(&payload) {
             Ok(result) => result,
             Err(error) => {
-                error!(%error, id, "pending step result unparseable; dropping the row");
-                outbox.acknowledge(DEST_HUB, KIND_STEP, id)?;
+                error!(%error, id, "pending step result is invalid; retaining it for recovery");
+                *cursor = id;
                 continue;
             }
         };
         result.outbox_id = id;
-        let envelope = envelope_for(epoch, node_id, seq, Message::StepResult(result));
+        let envelope = envelope_for(epoch, node_id, seq, Message::StepResult(StepResultDelivery { previous: *cursor, result }));
         send_envelope(ws, &envelope).await?;
+        *cursor = id;
     }
     Ok(())
 }
@@ -630,17 +644,21 @@ fn apply_update(state: &NodeState, update: &RosterUpdate) {
 }
 
 async fn publish_step_result(outbox: &Outbox, result_tx: &broadcast::Sender<StepResult>, mut result: StepResult) {
-    match serde_json::to_string(&result) {
-        Ok(text) => match outbox.push_reliable(DEST_HUB, KIND_STEP, text).await {
-            Ok(id) => {
-                result.outbox_id = id;
-                if let Err(error) = result_tx.send(result) {
-                    tracing::debug!(%error, "no live session for the step result; pending redelivery covers it");
+    loop {
+        match serde_json::to_string(&result) {
+            Ok(text) => match outbox.push_reliable(DEST_HUB, KIND_STEP, text).await {
+                Ok(id) => {
+                    result.outbox_id = id;
+                    if let Err(error) = result_tx.send(result) {
+                        tracing::debug!(%error, "no live session for the step result; pending redelivery covers it");
+                    }
+                    return;
                 }
-            }
-            Err(error) => error!(%error, "step result not queued"),
-        },
-        Err(error) => error!(%error, "step result not serializable"),
+                Err(error) => error!(%error, "step result not queued; retrying"),
+            },
+            Err(error) => error!(%error, "step result not serializable; retrying"),
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -649,6 +667,238 @@ mod tests {
     use super::*;
     use aankh_protocol::Challenge;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn legacy_result_acks_are_ignored_and_prefix_preserves_later_rows() -> Result<()> {
+        let outbox = Outbox::open(
+            std::path::Path::new(":memory:"),
+            crate::outbox::OutboxConfig {
+                ram_bytes: 10_000,
+                disk_bytes: 10_000,
+            },
+        )?;
+        let first = outbox.push(DEST_HUB, KIND_STEP, "first".into())?;
+        let second = outbox.push(DEST_HUB, KIND_STEP, "second".into())?;
+        outbox.commit()?;
+        assert_eq!(acknowledge_hub(&outbox, "step", second)?, 0);
+        assert_eq!(acknowledge_hub(&outbox, "step_exact", second)?, 0);
+        assert_eq!(acknowledge_hub(&outbox, "step_prefix", first)?, 1);
+        assert_eq!(outbox.pending(DEST_HUB, KIND_STEP, 10)?, vec![(second, "second".into())]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pending_results_replay_in_order_after_restart_without_deleting_other_rows() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("aankh-result-replay-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let config = crate::outbox::OutboxConfig {
+            ram_bytes: 10_000,
+            disk_bytes: 10_000,
+        };
+        let outbox = Outbox::open(&path, config.clone())?;
+        let result = StepResult {
+            run_id: "run".into(),
+            step_id: "first".into(),
+            attempt: 1,
+            dispatch_id: "dispatch".into(),
+            output: Some("first".into()),
+            port: None,
+            error: None,
+            request: None,
+            outbox_id: 0,
+        };
+        let first = outbox.push(DEST_HUB, KIND_STEP, serde_json::to_string(&result)?)?;
+        let second = outbox.push(
+            DEST_HUB,
+            KIND_STEP,
+            serde_json::to_string(&StepResult {
+                step_id: "second".into(),
+                ..result
+            })?,
+        )?;
+        outbox.commit()?;
+        drop(outbox);
+        let outbox = Outbox::open(&path, config.clone())?;
+        let (client, server) = tokio::io::duplex(16_384);
+        let mut client = WebSocketStream::from_raw_socket(client, tokio_tungstenite::tungstenite::protocol::Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, tokio_tungstenite::tungstenite::protocol::Role::Server, None).await;
+        drain_step_results(&mut client, 1, "node", &mut SeqState::default(), &outbox, &mut 0).await?;
+        let first_frame = recv_envelope(&mut server).await?.context("first result missing")?;
+        let second_frame = recv_envelope(&mut server).await?.context("second result missing")?;
+        assert!(
+            matches!(first_frame.payload, Message::StepResult(StepResultDelivery { previous: 0, result }) if result.outbox_id == first && result.step_id == "first")
+        );
+        assert!(
+            matches!(second_frame.payload, Message::StepResult(StepResultDelivery { previous, result }) if previous == first && result.outbox_id == second && result.step_id == "second")
+        );
+        drop(outbox);
+        let outbox = Outbox::open(&path, config)?;
+        assert_eq!(outbox.pending(DEST_HUB, KIND_STEP, 10)?.len(), 2);
+        assert_eq!(acknowledge_hub(&outbox, "step_prefix", second)?, 2);
+        assert!(outbox.pending(DEST_HUB, KIND_STEP, 10)?.is_empty());
+        drop(outbox);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejected_results_do_not_starve_later_pending_results() -> Result<()> {
+        let outbox = Outbox::open(
+            std::path::Path::new(":memory:"),
+            crate::outbox::OutboxConfig {
+                ram_bytes: 100_000,
+                disk_bytes: 100_000,
+            },
+        )?;
+        let result = StepResult {
+            run_id: "run".into(),
+            step_id: "step".into(),
+            attempt: 1,
+            dispatch_id: "dispatch".into(),
+            output: Some("output".into()),
+            port: None,
+            error: None,
+            request: None,
+            outbox_id: 0,
+        };
+        for _ in 0..=MAX_STEP_REDIVERIES {
+            outbox.push(DEST_HUB, KIND_STEP, serde_json::to_string(&result)?)?;
+        }
+        outbox.commit()?;
+        let (client, server) = tokio::io::duplex(100_000);
+        let mut client = WebSocketStream::from_raw_socket(client, tokio_tungstenite::tungstenite::protocol::Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, tokio_tungstenite::tungstenite::protocol::Role::Server, None).await;
+        let mut cursor = 0;
+        let mut seq = SeqState::default();
+        drain_step_results(&mut client, 1, "node", &mut seq, &outbox, &mut cursor).await?;
+        for expected in 1..=MAX_STEP_REDIVERIES {
+            assert!(
+                matches!(recv_envelope(&mut server).await?.context("result missing")?.payload, Message::StepResult(StepResultDelivery { result, .. }) if result.outbox_id == expected as u64)
+            );
+        }
+        drain_step_results(&mut client, 1, "node", &mut seq, &outbox, &mut cursor).await?;
+        assert!(
+            matches!(recv_envelope(&mut server).await?.context("later result missing")?.payload, Message::StepResult(StepResultDelivery { result, .. }) if result.outbox_id == (MAX_STEP_REDIVERIES + 1) as u64)
+        );
+        assert_eq!(outbox.pending(DEST_HUB, KIND_STEP, 100)?.len(), MAX_STEP_REDIVERIES + 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn malformed_result_remains_queued_without_blocking_a_valid_result() -> Result<()> {
+        let outbox = Outbox::open(
+            std::path::Path::new(":memory:"),
+            crate::outbox::OutboxConfig {
+                ram_bytes: 10_000,
+                disk_bytes: 10_000,
+            },
+        )?;
+        let invalid = outbox.push(DEST_HUB, KIND_STEP, "invalid".into())?;
+        let result = StepResult {
+            run_id: "run".into(),
+            step_id: "step".into(),
+            attempt: 1,
+            dispatch_id: "dispatch".into(),
+            output: Some("output".into()),
+            port: None,
+            error: None,
+            request: None,
+            outbox_id: 0,
+        };
+        let valid = outbox.push(DEST_HUB, KIND_STEP, serde_json::to_string(&result)?)?;
+        outbox.commit()?;
+        let (client, server) = tokio::io::duplex(16_384);
+        let mut client = WebSocketStream::from_raw_socket(client, tokio_tungstenite::tungstenite::protocol::Role::Client, None).await;
+        let mut server = WebSocketStream::from_raw_socket(server, tokio_tungstenite::tungstenite::protocol::Role::Server, None).await;
+        drain_step_results(&mut client, 1, "node", &mut SeqState::default(), &outbox, &mut 0).await?;
+        assert!(
+            matches!(recv_envelope(&mut server).await?.context("valid result missing")?.payload, Message::StepResult(StepResultDelivery { previous, result }) if previous == invalid && result.outbox_id == valid)
+        );
+        assert_eq!(outbox.pending(DEST_HUB, KIND_STEP, 10)?.len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failed_result_commit_keeps_result_until_storage_recovers() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("aankh-result-failure-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let outbox = Outbox::open(
+            &path,
+            crate::outbox::OutboxConfig {
+                ram_bytes: 1,
+                disk_bytes: 10_000,
+            },
+        )?;
+        let db = rusqlite::Connection::open(&path)?;
+        db.execute_batch("CREATE TRIGGER fail_result BEFORE INSERT ON outbox BEGIN SELECT RAISE(FAIL, 'injected'); END;")?;
+        let (tx, mut rx) = broadcast::channel(4);
+        let result = StepResult {
+            run_id: "run".into(),
+            step_id: "step".into(),
+            attempt: 1,
+            dispatch_id: "dispatch".into(),
+            output: Some("output".into()),
+            port: None,
+            error: None,
+            request: None,
+            outbox_id: 0,
+        };
+        {
+            let pending = publish_step_result(&outbox, &tx, result);
+            tokio::pin!(pending);
+            assert!(futures_util::poll!(pending.as_mut()).is_pending());
+            assert!(outbox.pending(DEST_HUB, KIND_STEP, 10)?.is_empty());
+            db.execute_batch("DROP TRIGGER fail_result;")?;
+            tokio::time::timeout(Duration::from_secs(3), &mut pending).await?;
+        }
+        let delivered = rx.recv().await?;
+        let rows = outbox.pending(DEST_HUB, KIND_STEP, 10)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, delivered.outbox_id);
+        assert_eq!(serde_json::from_str::<StepResult>(&rows[0].1)?.output.as_deref(), Some("output"));
+        drop(db);
+        drop(outbox);
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_hub_version_gate_refuses_upgraded_node_before_results() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let hub_key = NodeKey::generate();
+        let address = tls::format_address(&listener.local_addr()?.to_string(), &hub_key.public_hex());
+        let acceptor = tls::acceptor(&hub_key)?;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut ws = tls::accept(&acceptor, stream, None).await?;
+            let mut seq = SeqState::default();
+            let frame = next_frame(&mut ws, &mut seq, "hello").await?;
+            let Message::Hello(hello) = frame.payload else {
+                anyhow::bail!("expected hello")
+            };
+            anyhow::ensure!(aankh_protocol::version_major(hello.protocol_version) != aankh_protocol::version_major(1 << 16));
+            let refusal = Message::Refused(aankh_protocol::Refused {
+                code: RefusalCode::VersionMismatch,
+            });
+            send_envelope(&mut ws, &envelope_for(1, &hub_key.node_id(), &mut seq, refusal)).await?;
+            anyhow::ensure!(!matches!(recv_envelope(&mut ws).await, Ok(Some(_))), "node sent a frame after refusal");
+            Ok::<_, anyhow::Error>(())
+        });
+        let config = NodeClientConfig {
+            hub_address: address.clone(),
+            storage_address: None,
+            node_key: NodeKey::generate(),
+            name: None,
+            tags: vec![],
+            weights: None,
+            pressure: None,
+        };
+        let (ws, _, response) = handshake(&address, &config, Duration::from_secs(3)).await?;
+        assert!(matches!(response.payload, Message::Refused(refused) if refused.code == RefusalCode::VersionMismatch));
+        drop(ws);
+        server.await??;
+        Ok(())
+    }
 
     #[tokio::test]
     async fn handshake_times_out_while_waiting_for_challenge_or_welcome() -> Result<()> {

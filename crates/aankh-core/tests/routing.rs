@@ -220,8 +220,17 @@ fn send(event_tx: &mpsc::Sender<HubEvent>, result: StepResult) -> Result<()> {
     send_from(event_tx, NODE, result)
 }
 
-fn send_from(event_tx: &mpsc::Sender<HubEvent>, node_id: &str, result: StepResult) -> Result<()> {
-    event_tx.try_send(HubEvent::StepResult(node_id.to_owned(), result)).context("send step result")
+fn send_from(event_tx: &mpsc::Sender<HubEvent>, node_id: &str, mut result: StepResult) -> Result<()> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    result.outbox_id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (reply, _received) = tokio::sync::oneshot::channel();
+    event_tx
+        .try_send(HubEvent::DurableStepResult {
+            sender: node_id.to_owned(),
+            result,
+            reply,
+        })
+        .context("send step result")
 }
 
 fn ok(dispatch: &StepDispatch, output: &str) -> StepResult {

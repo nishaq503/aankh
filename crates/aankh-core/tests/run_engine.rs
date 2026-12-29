@@ -58,8 +58,17 @@ fn send(event_tx: &mpsc::Sender<HubEvent>, result: StepResult) -> Result<()> {
     send_from(event_tx, NODE, result)
 }
 
-fn send_from(event_tx: &mpsc::Sender<HubEvent>, node_id: &str, result: StepResult) -> Result<()> {
-    event_tx.try_send(HubEvent::StepResult(node_id.to_owned(), result)).context("send step result")
+fn send_from(event_tx: &mpsc::Sender<HubEvent>, node_id: &str, mut result: StepResult) -> Result<()> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    result.outbox_id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (reply, _received) = tokio::sync::oneshot::channel();
+    event_tx
+        .try_send(HubEvent::DurableStepResult {
+            sender: node_id.to_owned(),
+            result,
+            reply,
+        })
+        .context("send step result")
 }
 
 fn fake_engine(name: &str, health: HealthRecord, models: Vec<ModelInfo>) -> EngineRecord {
@@ -253,6 +262,388 @@ fn dep(from: &str, to: &str) -> EdgeDef {
         minimum: None,
         budget: None,
     }
+}
+
+#[tokio::test]
+async fn failed_submission_rolls_back_run_steps_budgets_and_provenance() -> Result<()> {
+    let harness = Harness::new("submission-atomic")?;
+    let (engine, _events, task) = harness.build_engine(1)?;
+    let db = rusqlite::Connection::open(db_path(&harness.root))?;
+    db.execute_batch("CREATE TRIGGER fail_submission BEFORE INSERT ON scheduler_provenance BEGIN SELECT RAISE(FAIL, 'injected'); END;")?;
+    let workflow = Workflow {
+        steps: vec![step_def("first", "prompt")],
+        edges: vec![],
+    };
+    assert!(engine.submit(&workflow).is_err());
+    assert!(harness.hub_state.open_runs()?.is_empty());
+    assert!(harness.hub_state.pending_scheduler_provenance(10)?.is_empty());
+    db.execute_batch("DROP TRIGGER fail_submission;")?;
+    let run_id = engine.submit(&workflow)?;
+    let run = harness.hub_state.load_run(&run_id)?.context("submitted run missing")?;
+    assert_eq!(run.steps.len(), 1);
+    assert_eq!(harness.hub_state.pending_scheduler_provenance(10)?.len(), 1);
+    task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_result_failure_does_not_dispatch_and_replay_is_safe() -> Result<()> {
+    let mut harness = Harness::new("durable-rollback")?;
+    let (engine, event_tx, _engine_task) = harness.build_engine(2)?;
+    connect(&event_tx)?;
+    let workflow = Workflow {
+        steps: vec![step_def("first", "first"), step_def("second", "second")],
+        edges: vec![dep("first", "second")],
+    };
+    let run_id = engine.submit(&workflow)?;
+    let dispatch = harness.next_dispatch().await?;
+    let mut result = ok(&dispatch, "committed output");
+    result.outbox_id = 1;
+    let before = harness.hub_state.pending_scheduler_provenance(100)?.len();
+    let db = rusqlite::Connection::open(db_path(&harness.root))?;
+    db.execute_batch("CREATE TRIGGER fail_scheduler_provenance BEFORE INSERT ON scheduler_provenance BEGIN SELECT RAISE(FAIL, 'injected'); END;")?;
+    let (reply, received) = tokio::sync::oneshot::channel();
+    event_tx
+        .send(HubEvent::DurableStepResult {
+            sender: NODE.into(),
+            result: result.clone(),
+            reply,
+        })
+        .await?;
+    assert!(received.await?.is_err());
+    assert_eq!(harness.step(&run_id, "first")?.context("first missing")?.state, StepState::Running);
+    assert_eq!(harness.hub_state.pending_scheduler_provenance(100)?.len(), before);
+    harness.no_more_dispatches(Duration::from_millis(100)).await?;
+    db.execute_batch("DROP TRIGGER fail_scheduler_provenance;")?;
+    let (reply, received) = tokio::sync::oneshot::channel();
+    event_tx
+        .send(HubEvent::DurableStepResult {
+            sender: NODE.into(),
+            result: result.clone(),
+            reply,
+        })
+        .await?;
+    assert!(received.await??);
+    let next = harness.next_dispatch().await?;
+    assert_eq!(next.step_id, "second");
+    assert_eq!(next.context.as_deref(), Some("committed output"));
+    let count = harness.hub_state.pending_scheduler_provenance(100)?.len();
+    let (reply, received) = tokio::sync::oneshot::channel();
+    event_tx
+        .send(HubEvent::DurableStepResult {
+            sender: NODE.into(),
+            result,
+            reply,
+        })
+        .await?;
+    assert!(received.await??);
+    assert_eq!(harness.hub_state.pending_scheduler_provenance(100)?.len(), count);
+    harness.no_more_dispatches(Duration::from_millis(100)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncommitted_result_is_applied_after_hub_restart() -> Result<()> {
+    let mut harness = Harness::new("durable-uncommitted-restart")?;
+    let (engine, event_tx, engine_task) = harness.build_engine(2)?;
+    connect(&event_tx)?;
+    let run_id = engine.submit(&Workflow {
+        steps: vec![step_def("first", "first"), step_def("second", "second")],
+        edges: vec![dep("first", "second")],
+    })?;
+    let dispatch = harness.next_dispatch().await?;
+    let mut result = ok(&dispatch, "after restart");
+    result.outbox_id = 900_005;
+    engine_task.abort();
+    drop(engine);
+    drop(event_tx);
+    harness.hub_state = Arc::new(HubState::open(&db_path(&harness.root))?);
+    let (_engine, event_tx, _task) = harness.build_engine(2)?;
+    connect(&event_tx)?;
+    let (reply, received) = tokio::sync::oneshot::channel();
+    event_tx
+        .send(HubEvent::DurableStepResult {
+            sender: NODE.into(),
+            result,
+            reply,
+        })
+        .await?;
+    assert!(received.await??);
+    let next = harness.next_dispatch().await?;
+    assert_eq!(next.run_id, run_id);
+    assert_eq!(next.step_id, "second");
+    assert_eq!(next.context.as_deref(), Some("after restart"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn committed_result_restarts_unpublished_dispatch() -> Result<()> {
+    let mut harness = Harness::new("durable-dispatch-restart")?;
+    let (engine, event_tx, engine_task) = harness.build_engine(2)?;
+    connect(&event_tx)?;
+    let run_id = engine.submit(&Workflow {
+        steps: vec![step_def("first", "first"), step_def("second", "second")],
+        edges: vec![dep("first", "second")],
+    })?;
+    let dispatch = harness.next_dispatch().await?;
+    let mut result = ok(&dispatch, "committed");
+    result.outbox_id = 900_003;
+    for (sender, candidate) in [
+        ("wrong-node", result.clone()),
+        (
+            NODE,
+            StepResult {
+                attempt: result.attempt + 1,
+                ..result.clone()
+            },
+        ),
+        (
+            NODE,
+            StepResult {
+                dispatch_id: "wrong-dispatch".into(),
+                ..result.clone()
+            },
+        ),
+    ] {
+        let (reply, received) = tokio::sync::oneshot::channel();
+        event_tx
+            .send(HubEvent::DurableStepResult {
+                sender: sender.into(),
+                result: candidate,
+                reply,
+            })
+            .await?;
+        assert!(!received.await??);
+    }
+    let db = rusqlite::Connection::open(db_path(&harness.root))?;
+    db.execute_batch("CREATE TRIGGER fail_second_dispatch BEFORE INSERT ON run_steps WHEN NEW.step_id = 'second' AND NEW.state = 'running' BEGIN SELECT RAISE(FAIL, 'injected'); END;")?;
+    let (reply, received) = tokio::sync::oneshot::channel();
+    event_tx
+        .send(HubEvent::DurableStepResult {
+            sender: NODE.into(),
+            result: result.clone(),
+            reply,
+        })
+        .await?;
+    assert!(received.await??);
+    harness.no_more_dispatches(Duration::from_millis(100)).await?;
+    assert_eq!(harness.step(&run_id, "second")?.context("second missing")?.state, StepState::Queued);
+    let count = harness.hub_state.pending_scheduler_provenance(100)?.len();
+    let (reply, received) = tokio::sync::oneshot::channel();
+    let forged = StepResult {
+        output: Some("different".into()),
+        ..result.clone()
+    };
+    event_tx
+        .send(HubEvent::DurableStepResult {
+            sender: NODE.into(),
+            result: forged,
+            reply,
+        })
+        .await?;
+    assert!(!received.await??);
+    assert_eq!(harness.hub_state.pending_scheduler_provenance(100)?.len(), count);
+    engine_task.abort();
+    drop(engine);
+    drop(event_tx);
+    db.execute_batch("DROP TRIGGER fail_second_dispatch;")?;
+    drop(db);
+    harness.hub_state = Arc::new(HubState::open(&db_path(&harness.root))?);
+    let (_engine, event_tx, _task) = harness.build_engine(2)?;
+    connect(&event_tx)?;
+    let (reply, received) = tokio::sync::oneshot::channel();
+    event_tx
+        .send(HubEvent::DurableStepResult {
+            sender: NODE.into(),
+            result,
+            reply,
+        })
+        .await?;
+    assert!(received.await??);
+    let next = harness.next_dispatch().await?;
+    assert_eq!(next.step_id, "second");
+    assert_eq!(next.context.as_deref(), Some("committed"));
+    assert_eq!(harness.hub_state.pending_scheduler_provenance(100)?.len(), count + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_request_rolls_back_decision_and_replays_after_restart() -> Result<()> {
+    let mut harness = Harness::new("durable-request")?;
+    let (engine, event_tx, engine_task) = harness.build_engine(2)?;
+    connect(&event_tx)?;
+    let run_id = engine.submit(&Workflow {
+        steps: vec![step_def("first", "first")],
+        edges: vec![],
+    })?;
+    let dispatch = harness.next_dispatch().await?;
+    let mut result = ok(&dispatch, "unused");
+    result.outbox_id = 900_001;
+    result.output = None;
+    result.request = Some("please clarify".into());
+    let before = harness.hub_state.pending_scheduler_provenance(100)?.len();
+    let db = rusqlite::Connection::open(db_path(&harness.root))?;
+    db.execute_batch("CREATE TRIGGER fail_request_exchange BEFORE INSERT ON hitl_exchanges BEGIN SELECT RAISE(FAIL, 'injected'); END;")?;
+    let (reply, received) = tokio::sync::oneshot::channel();
+    event_tx
+        .send(HubEvent::DurableStepResult {
+            sender: NODE.into(),
+            result: result.clone(),
+            reply,
+        })
+        .await?;
+    assert!(received.await?.is_err());
+    assert!(harness.hub_state.pending_decisions(&run_id)?.is_empty());
+    assert_eq!(harness.step(&run_id, "first")?.context("first missing")?.state, StepState::Running);
+    assert_eq!(harness.hub_state.pending_scheduler_provenance(100)?.len(), before);
+    harness.no_more_dispatches(Duration::from_millis(100)).await?;
+    db.execute_batch("DROP TRIGGER fail_request_exchange;")?;
+    let (reply, received) = tokio::sync::oneshot::channel();
+    event_tx
+        .send(HubEvent::DurableStepResult {
+            sender: NODE.into(),
+            result: result.clone(),
+            reply,
+        })
+        .await?;
+    assert!(received.await??);
+    let decisions = harness.hub_state.pending_decisions(&run_id)?;
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(harness.hub_state.exchanges(&decisions[0].decision_id)?.len(), 1);
+    let count = harness.hub_state.pending_scheduler_provenance(100)?.len();
+    engine_task.abort();
+    drop(engine);
+    drop(event_tx);
+    drop(db);
+    harness.hub_state = Arc::new(HubState::open(&db_path(&harness.root))?);
+    let (_engine, event_tx, _task) = harness.build_engine(2)?;
+    let (reply, received) = tokio::sync::oneshot::channel();
+    event_tx
+        .send(HubEvent::DurableStepResult {
+            sender: NODE.into(),
+            result,
+            reply,
+        })
+        .await?;
+    assert!(received.await??);
+    assert_eq!(harness.hub_state.pending_decisions(&run_id)?.len(), 1);
+    assert_eq!(harness.hub_state.exchanges(&decisions[0].decision_id)?.len(), 1);
+    assert_eq!(harness.hub_state.pending_scheduler_provenance(100)?.len(), count);
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_result_rolls_back_new_gates_and_workers() -> Result<()> {
+    for (name, kind, trigger) in [
+        (
+            "durable-new-gate",
+            StepKind::Hitl,
+            "CREATE TRIGGER fail_effect BEFORE INSERT ON hitl_decisions BEGIN SELECT RAISE(FAIL, 'injected'); END;",
+        ),
+        (
+            "durable-new-worker",
+            StepKind::Pool,
+            "CREATE TRIGGER fail_effect BEFORE INSERT ON run_steps WHEN NEW.step_id = 'next#1' BEGIN SELECT RAISE(FAIL, 'injected'); END;",
+        ),
+    ] {
+        let mut harness = Harness::new(name)?;
+        let (engine, event_tx, _task) = harness.build_engine(2)?;
+        connect(&event_tx)?;
+        let mut next = step_def("next", "next");
+        next.kind = kind;
+        if kind == StepKind::Pool {
+            next.cap = Some(1);
+        }
+        let run_id = engine.submit(&Workflow {
+            steps: vec![step_def("source", "source"), next],
+            edges: vec![dep("source", "next")],
+        })?;
+        let dispatch = harness.next_dispatch().await?;
+        let mut result = ok(&dispatch, "work");
+        result.outbox_id = 900_004;
+        let db = rusqlite::Connection::open(db_path(&harness.root))?;
+        db.execute_batch(trigger)?;
+        let (reply, received) = tokio::sync::oneshot::channel();
+        event_tx
+            .send(HubEvent::DurableStepResult {
+                sender: NODE.into(),
+                result: result.clone(),
+                reply,
+            })
+            .await?;
+        assert!(received.await?.is_err());
+        assert_eq!(harness.step(&run_id, "source")?.context("source missing")?.state, StepState::Running);
+        assert_eq!(harness.step(&run_id, "next")?.context("next missing")?.state, StepState::Queued);
+        assert!(harness.step(&run_id, "next#1")?.is_none());
+        assert!(harness.hub_state.pending_decisions(&run_id)?.is_empty());
+        harness.no_more_dispatches(Duration::from_millis(100)).await?;
+        db.execute_batch("DROP TRIGGER fail_effect;")?;
+        let (reply, received) = tokio::sync::oneshot::channel();
+        event_tx
+            .send(HubEvent::DurableStepResult {
+                sender: NODE.into(),
+                result,
+                reply,
+            })
+            .await?;
+        assert!(received.await??);
+        if kind == StepKind::Pool {
+            assert_eq!(harness.next_dispatch().await?.step_id, "next#1");
+        } else {
+            assert_eq!(harness.hub_state.pending_decisions(&run_id)?.len(), 1);
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_worker_fanin_rolls_back_before_dispatch() -> Result<()> {
+    let mut harness = Harness::new("durable-worker")?;
+    let (engine, event_tx, _task) = harness.build_engine(2)?;
+    connect(&event_tx)?;
+    let mut pool = step_def("pool", "pool");
+    pool.kind = StepKind::Pool;
+    pool.cap = Some(1);
+    let run_id = engine.submit(&Workflow {
+        steps: vec![step_def("source", "source"), pool, step_def("merge", "merge")],
+        edges: vec![dep("source", "pool"), dep("pool", "merge")],
+    })?;
+    let source = harness.next_dispatch().await?;
+    send(&event_tx, ok(&source, "work"))?;
+    let worker = harness.next_dispatch().await?;
+    assert_eq!(worker.step_id, "pool#1");
+    let mut result = ok(&worker, "worker output");
+    result.outbox_id = 900_002;
+    let before = harness.hub_state.pending_scheduler_provenance(100)?.len();
+    let db = rusqlite::Connection::open(db_path(&harness.root))?;
+    db.execute_batch("CREATE TRIGGER fail_worker_provenance BEFORE INSERT ON scheduler_provenance BEGIN SELECT RAISE(FAIL, 'injected'); END;")?;
+    let (reply, received) = tokio::sync::oneshot::channel();
+    event_tx
+        .send(HubEvent::DurableStepResult {
+            sender: NODE.into(),
+            result: result.clone(),
+            reply,
+        })
+        .await?;
+    assert!(received.await?.is_err());
+    assert_eq!(harness.step(&run_id, "pool#1")?.context("worker missing")?.state, StepState::Running);
+    assert_eq!(harness.step(&run_id, "pool")?.context("pool missing")?.state, StepState::Running);
+    assert_eq!(harness.hub_state.pending_scheduler_provenance(100)?.len(), before);
+    harness.no_more_dispatches(Duration::from_millis(100)).await?;
+    db.execute_batch("DROP TRIGGER fail_worker_provenance;")?;
+    let (reply, received) = tokio::sync::oneshot::channel();
+    event_tx
+        .send(HubEvent::DurableStepResult {
+            sender: NODE.into(),
+            result,
+            reply,
+        })
+        .await?;
+    assert!(received.await??);
+    let merge = harness.next_dispatch().await?;
+    assert_eq!(merge.step_id, "merge");
+    assert_eq!(merge.context.as_deref(), Some("worker output"));
+    Ok(())
 }
 
 #[tokio::test]
@@ -871,6 +1262,10 @@ async fn restart_reconciles_and_redelivered_result_lands_once() -> Result<()> {
     harness.no_more_dispatches(Duration::from_millis(300)).await?;
     let lone = harness.step(&run_id, "lone")?.context("lone step missing")?;
     ensure!(lone.state == StepState::Completed && lone.attempts == 1, "lone ended {lone:?}");
+    let provenance = harness.hub_state.pending_scheduler_provenance(100)?;
+    assert!(provenance.iter().any(
+        |(_, message)| matches!(message, Message::RunTranscript(transcript) if transcript.content == "prompt:\nlone\n\noutput:\nrecovered after restart")
+    ));
     Ok(())
 }
 

@@ -61,8 +61,17 @@ fn connect(event_tx: &mpsc::Sender<HubEvent>) -> Result<()> {
     event_tx.try_send(HubEvent::NodeConnected(NODE.to_owned())).context("send connect event")
 }
 
-fn send(event_tx: &mpsc::Sender<HubEvent>, result: StepResult) -> Result<()> {
-    event_tx.try_send(HubEvent::StepResult(NODE.to_owned(), result)).context("send step result")
+fn send(event_tx: &mpsc::Sender<HubEvent>, mut result: StepResult) -> Result<()> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    result.outbox_id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let (reply, _received) = tokio::sync::oneshot::channel();
+    event_tx
+        .try_send(HubEvent::DurableStepResult {
+            sender: NODE.to_owned(),
+            result,
+            reply,
+        })
+        .context("send step result")
 }
 
 fn fake_engine(name: &str, health: HealthRecord, models: Vec<ModelInfo>) -> EngineRecord {
@@ -558,7 +567,7 @@ async fn recovery_edit_resumes_with_replacement_definition() -> Result<()> {
     harness.wait_run_state(&run_id, RunState::AwaitingDecision).await?;
     let decision = wait_decision(&harness, &run_id, DecisionKind::Recovery).await?;
 
-    let edited = r#"{"step": [{"id": "beta", "kind": "inference", "prompt": "beta"}], "edge": []}"#;
+    let edited = r#"{"step": [{"id": "beta", "kind": "inference", "prompt": "beta"}], "edge": [{"from": "beta", "to": "beta", "port": "again", "budget": 2}]}"#;
     let resolved = resolve(
         &harness,
         &decision.decision_id,
@@ -574,18 +583,30 @@ async fn recovery_edit_resumes_with_replacement_definition() -> Result<()> {
 
     let beta = harness.next_dispatch().await?;
     ensure!(beta.step_id == "beta", "edited run dispatched {}", beta.step_id);
+    send(&event_tx, port(&beta, "again", "draft"))?;
+    let beta = harness.next_dispatch().await?;
+    ensure!(
+        beta.step_id == "beta" && beta.context.as_deref() == Some("draft"),
+        "edited loop did not refire with its output"
+    );
     let stored = harness.hub_state.load_run(&run_id)?.context("edited run missing")?;
     ensure!(stored.record.definition == edited, "edited definition was not persisted");
+    ensure!(stored.budgets == [(0, 1)], "edited loop budget was not decremented");
     engine_task.abort();
     let _ = engine_task.await;
     drop(engine);
     drop(event_tx);
     let (_engine, event_tx, _engine_task) = harness.build_engine(2)?;
     connect(&event_tx)?;
-    send(&event_tx, ok(&beta, "done"))?;
-    harness.wait_run_state(&run_id, RunState::Completed).await?;
+    send(&event_tx, port(&beta, "again", "still incomplete"))?;
+    harness.wait_run_state(&run_id, RunState::CompletedWithFailures).await?;
     ensure!(harness.step(&run_id, "alpha")?.is_none(), "stale alpha row survived the edit");
     ensure!(harness.step(&run_id, "gamma")?.is_none(), "stale gamma row survived the edit");
+    let stored = harness.hub_state.load_run(&run_id)?.context("restarted edited run missing")?;
+    ensure!(
+        stored.record.definition == edited && stored.budgets == [(0, 0)],
+        "restarted edited loop did not exhaust its remaining budget"
+    );
     Ok(())
 }
 

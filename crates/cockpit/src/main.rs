@@ -3,10 +3,17 @@ use tauri::Emitter;
 use tauri::Manager;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use aankh_core::identity::NodeKey;
+use aankh_protocol::Message;
+use aankh_protocol::RunFile;
+use aankh_protocol::RunFileData;
+use aankh_protocol::RunFileRequest;
+use aankh_protocol::RunFiles;
+use aankh_protocol::RunFilesRequest;
 use aankh_protocol::cockpit::RunsSnapshot;
 use cockpit::editor;
 use cockpit::key;
@@ -55,6 +62,8 @@ fn main() {
             runs_refresh,
             run_detail,
             run_definition,
+            run_files,
+            run_file,
             hitl_resolve,
             hitl_reframe,
             lab_refresh,
@@ -123,7 +132,10 @@ async fn forward_events(app: tauri::AppHandle, url: String, mut events: mpsc::Re
                 "url": url,
             }),
             WireEvent::Snapshot(snapshot) => serde_json::to_value(view::snapshot_view(&snapshot)).unwrap_or_default(),
-            WireEvent::Telemetry(batch) => serde_json::to_value(view::live_update(&batch)).unwrap_or_default(),
+            WireEvent::Telemetry(batch) => match view::live_update(&batch) {
+                Some(live) => serde_json::to_value(live).unwrap_or_default(),
+                None => serde_json::json!({ "node_id": batch.node_id, "shed_total": batch.shed_total }),
+            },
             WireEvent::NodeStatus(status) => serde_json::to_value(&status).unwrap_or_default(),
             WireEvent::Lost { reason } => serde_json::json!({
                 "state": "reconnecting",
@@ -229,6 +241,42 @@ async fn run_definition(runs: tauri::State<'_, Runs>, run_id: String) -> Result<
         .find(|run| run.run_id == run_id)
         .ok_or_else(|| format!("run {run_id} is not in the snapshot"))?;
     Ok(run.definition.clone())
+}
+
+async fn read_run(connection: &Connection, request: Message) -> Result<Message, String> {
+    let (reply, response) = oneshot::channel();
+    connection
+        .commands
+        .lock()
+        .await
+        .as_ref()
+        .ok_or("Not connected to a Hub")?
+        .send(WireCommand::ReadRun { request, reply })
+        .map_err(|_| "The Hub link is closed".to_owned())?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), response)
+        .await
+        .map_err(|_| "The Hub did not answer the Run provenance request".to_owned())?
+        .map_err(|_| "The Hub link closed before returning Run provenance".to_owned())?
+}
+
+#[tauri::command]
+async fn run_files(connection: tauri::State<'_, Connection>, run_id: String) -> Result<RunFiles, String> {
+    match read_run(&connection, Message::RunFilesRequest(RunFilesRequest { run_id: run_id.clone() })).await? {
+        Message::RunFiles(result) if result.run_id == run_id => Ok(result),
+        _ => Err("The Hub returned an unexpected Run file list".to_owned()),
+    }
+}
+
+#[tauri::command]
+async fn run_file(connection: tauri::State<'_, Connection>, run_id: String, file: RunFile) -> Result<RunFileData, String> {
+    let request = Message::RunFileRequest(RunFileRequest {
+        run_id: run_id.clone(),
+        file: file.clone(),
+    });
+    match read_run(&connection, request).await? {
+        Message::RunFileData(result) if result.run_id == run_id && result.file == file => Ok(result),
+        _ => Err("The Hub returned an unexpected Run file".to_owned()),
+    }
 }
 
 #[tauri::command]

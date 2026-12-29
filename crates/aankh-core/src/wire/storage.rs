@@ -3,6 +3,7 @@ use std::io::Read;
 use std::io::Seek;
 use std::io::Write;
 use std::net::SocketAddr;
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -19,6 +20,9 @@ use std::time::UNIX_EPOCH;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
+use nix::dir::Dir;
+use nix::fcntl::OFlag;
+use nix::sys::stat::Mode;
 use rusqlite::Connection;
 use rusqlite::OptionalExtension;
 use rusqlite::params;
@@ -38,6 +42,7 @@ use tracing::info;
 use tracing::warn;
 
 use crate::hub_state::HubSnapshot;
+use crate::hub_state::HubState;
 use crate::identity::NodeKey;
 use crate::outbox::DEST_STORAGE;
 use crate::outbox::KIND_PROVENANCE;
@@ -74,6 +79,10 @@ use aankh_protocol::RefusalCode;
 use aankh_protocol::Refused;
 use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
+use aankh_protocol::RunFile;
+use aankh_protocol::RunFileData;
+use aankh_protocol::RunFiles;
+use aankh_protocol::SchedulerDelivery;
 use aankh_protocol::SeqState;
 use aankh_protocol::Stored;
 use aankh_protocol::WeightData;
@@ -92,6 +101,10 @@ const WEIGHT_FRAME_LIMIT: usize = 32 * 1024 * 1024;
 const MAX_WEIGHT_UPLOAD_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 const MAX_ACTIVE_UPLOADS: u64 = 32;
 const UPLOAD_IDLE_MS: u64 = 60 * 60 * 1000;
+const RUN_FILE_LIMIT: u64 = 256 * 1024;
+const RUN_TREE_LIMIT: usize = 512;
+const RUN_SCAN_LIMIT: usize = 2048;
+const RUN_DEPTH_LIMIT: usize = 16;
 
 const STORAGE_ID: &str = "storage";
 
@@ -169,6 +182,7 @@ pub struct StorageStore {
     staging_dir: PathBuf,
     runs_dir: PathBuf,
     uploads: Mutex<()>,
+    deliveries: Mutex<()>,
     floor_bytes: AtomicU64,
     pressure_bytes: AtomicU64,
     hub_ids: Mutex<BTreeSet<String>>,
@@ -218,6 +232,76 @@ fn private_write(path: &Path, data: &[u8]) -> Result<()> {
         .with_context(|| format!("open {}", path.display()))?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.write_all(data).with_context(|| format!("write {}", path.display()))
+}
+
+fn run_component(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 127 && value.trim() == value && value != "." && value != ".." && !value.contains(['/', '\0'])
+}
+
+fn decoded_key(name: &str) -> Option<String> {
+    let decoded = String::from_utf8(aankh_protocol::hex::decode(name.strip_prefix('k')?).ok()?).ok()?;
+    (safe_key(&decoded) == name).then_some(decoded)
+}
+
+fn open_run_dir(parent: &impl std::os::fd::AsFd, name: &str) -> Result<OwnedFd> {
+    Ok(nix::fcntl::openat(
+        parent,
+        name,
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?)
+}
+
+fn open_run_file(parent: &impl std::os::fd::AsFd, name: &str) -> Result<std::fs::File> {
+    let fd = nix::fcntl::openat(
+        parent,
+        name,
+        OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let file = std::fs::File::from(fd);
+    ensure!(file.metadata()?.is_file(), "run entry is not a regular file");
+    Ok(file)
+}
+
+fn run_names(dir: &impl std::os::fd::AsFd, scanned: &mut usize) -> Result<Vec<String>> {
+    let mut listing = Dir::openat(
+        dir,
+        ".",
+        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    let mut names = Vec::new();
+    for entry in listing.iter() {
+        let entry = entry?;
+        let Ok(name) = entry.file_name().to_str() else { continue };
+        if name == "." || name == ".." {
+            continue;
+        }
+        *scanned += 1;
+        ensure!(*scanned <= RUN_SCAN_LIMIT, "run tree exceeds scan limit");
+        names.push(name.to_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn collect_artifacts(dir: &OwnedFd, segments: &mut Vec<String>, files: &mut Vec<RunFile>, scanned: &mut usize) -> Result<()> {
+    for name in run_names(dir, scanned)? {
+        let Some(segment) = decoded_key(&name).filter(|segment| run_component(segment)) else {
+            continue;
+        };
+        segments.push(segment);
+        if let Ok(child) = open_run_dir(dir, &name) {
+            ensure!(segments.len() < RUN_DEPTH_LIMIT, "run tree exceeds depth limit");
+            collect_artifacts(&child, segments, files, scanned)?;
+        } else if open_run_file(dir, &name).is_ok() {
+            files.push(RunFile::Artifact { segments: segments.clone() });
+            ensure!(files.len() <= RUN_TREE_LIMIT, "run tree exceeds file limit");
+        }
+        segments.pop();
+    }
+    Ok(())
 }
 
 fn valid_weight_id(model: &str) -> bool {
@@ -280,6 +364,7 @@ impl StorageStore {
             staging_dir,
             runs_dir,
             uploads: Mutex::new(()),
+            deliveries: Mutex::new(()),
             floor_bytes: AtomicU64::new(floor_bytes),
             pressure_bytes: AtomicU64::new(pressure_bytes),
             hub_ids: Mutex::new(BTreeSet::new()),
@@ -790,7 +875,34 @@ impl StorageStore {
         if events.is_empty() {
             return Ok(());
         }
+        let _guard = self.deliveries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = self.run_dir(run_id)?;
+        let records = self.delivery_dir(run_id);
+        let baseline = records.join("baseline");
+        if baseline.exists() {
+            let paths = Self::delivery_records(&records, "event")?;
+            let last = paths.last().and_then(|path| path.file_name()).and_then(|name| name.to_str()).unwrap_or("");
+            let sequence = last.get(..20).and_then(|number| number.parse::<u64>().ok()).unwrap_or(0);
+            let counter = last
+                .get(28..48)
+                .filter(|_| last.as_bytes().get(27) == Some(&b'z'))
+                .and_then(|number| number.parse::<u64>().ok())
+                .unwrap_or(0)
+                .checked_add(1)
+                .context("legacy delivery counter exhausted")?;
+            let id = format!("z{counter:020}");
+            let delivery = SchedulerDelivery {
+                id: id.clone(),
+                sequence,
+                message: Box::new(Message::RunProvenance(aankh_protocol::RunProvenance {
+                    run_id: run_id.to_owned(),
+                    events: events.to_vec(),
+                })),
+            };
+            let path = records.join(format!("{sequence:020}-event-{id}.json"));
+            self.atomic_run_write(&path, &serde_json::to_vec(&delivery)?)?;
+            return self.materialize_events(&dir, &records);
+        }
         let path = dir.join("events.jsonl");
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -803,6 +915,144 @@ impl StorageStore {
             let line = serde_json::to_string(event).context("serialize provenance event")?;
             writeln!(file, "{line}").with_context(|| format!("append provenance event for {run_id}"))?;
         }
+        file.sync_all().context("sync provenance events")?;
+        self.sync_run_directories(&dir)
+    }
+
+    fn delivery_dir(&self, run_id: &str) -> PathBuf {
+        self.runs_dir.with_file_name("scheduler-deliveries").join(safe_key(run_id))
+    }
+
+    fn atomic_run_write(&self, path: &Path, data: &[u8]) -> Result<()> {
+        let parent = path.parent().context("materialized file has no parent")?;
+        private_dir(parent)?;
+        let temp = parent.join(format!(".{}.tmp", path.file_name().context("materialized file has no name")?.to_string_lossy()));
+        private_write(&temp, data)?;
+        std::fs::File::open(&temp)?.sync_all()?;
+        std::fs::rename(&temp, path)?;
+        self.sync_run_directories(parent)
+    }
+
+    fn delivery_records(records: &Path, kind: &str) -> Result<Vec<PathBuf>> {
+        let mut deliveries = Vec::new();
+        let marker = format!("-{kind}-");
+        for entry in std::fs::read_dir(records)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|extension| extension == "json")
+                && path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| stem.contains(&marker))
+            {
+                deliveries.push(path);
+            }
+        }
+        deliveries.sort();
+        Ok(deliveries)
+    }
+
+    fn materialize_events(&self, dir: &Path, records: &Path) -> Result<()> {
+        let temp = dir.join(".events.jsonl.tmp");
+        let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(&temp)?;
+        let mut baseline = std::fs::File::open(records.join("baseline"))?;
+        std::io::copy(&mut baseline, &mut file)?;
+        for path in Self::delivery_records(records, "event")? {
+            let delivery: SchedulerDelivery = serde_json::from_reader(std::fs::File::open(path)?)?;
+            if let Message::RunProvenance(provenance) = *delivery.message {
+                for event in provenance.events {
+                    serde_json::to_writer(&mut file, &event)?;
+                    file.write_all(b"\n")?;
+                }
+            }
+        }
+        file.sync_all()?;
+        std::fs::rename(temp, dir.join("events.jsonl"))?;
+        self.sync_run_directories(dir)
+    }
+
+    fn store_scheduler_delivery(&self, delivery: &SchedulerDelivery) -> Result<()> {
+        ensure!(
+            delivery.sequence > 0 && delivery.id.len() == 32 && delivery.id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "invalid delivery identity"
+        );
+        let (run_id, kind) = match delivery.message.as_ref() {
+            Message::RunProvenance(value) => (&value.run_id, "event"),
+            Message::RunTranscript(value) => {
+                ensure!(!value.step_id.trim().is_empty(), "transcript step id is empty");
+                (&value.run_id, "transcript")
+            }
+            Message::RunArtifact(value) => {
+                ensure!(
+                    value
+                        .path
+                        .split('/')
+                        .all(|segment| !segment.trim().is_empty() && segment.trim() != "." && segment.trim() != ".."),
+                    "unsafe artifact path"
+                );
+                aankh_protocol::hex::decode(&value.bytes).map_err(|error| anyhow::anyhow!("invalid artifact bytes: {error}"))?;
+                (&value.run_id, "artifact")
+            }
+            _ => anyhow::bail!("invalid scheduler delivery"),
+        };
+        let _guard = self.deliveries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = self.run_dir(run_id)?;
+        let records = self.delivery_dir(run_id);
+        private_dir(&records)?;
+        let baseline = records.join("baseline");
+        if !baseline.exists() {
+            let existing = match std::fs::read(dir.join("events.jsonl")) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(error) => return Err(error.into()),
+            };
+            self.atomic_run_write(&baseline, &existing)?;
+        }
+        let record = records.join(format!("{:020}-{kind}-{}.json", delivery.sequence, delivery.id));
+        let suffix = format!("-{}.json", delivery.id);
+        for entry in std::fs::read_dir(&records)? {
+            let path = entry?.path();
+            if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(&suffix)) {
+                ensure!(path == record, "delivery identity reused with different sequence or kind");
+            }
+        }
+        let encoded = serde_json::to_vec(delivery)?;
+        if record.exists() {
+            ensure!(std::fs::read(&record)? == encoded, "delivery identity reused with different content");
+        } else {
+            self.atomic_run_write(&record, &encoded)?;
+        }
+        match delivery.message.as_ref() {
+            Message::RunProvenance(_) => self.materialize_events(&dir, &records)?,
+            Message::RunTranscript(current) => {
+                for path in Self::delivery_records(&records, "transcript")?.into_iter().rev() {
+                    let item: SchedulerDelivery = serde_json::from_reader(std::fs::File::open(path)?)?;
+                    if let Message::RunTranscript(value) = *item.message
+                        && value.step_id == current.step_id
+                        && value.attempt == current.attempt
+                    {
+                        let path = dir.join("transcripts").join(format!("{}-a{}.txt", safe_key(&value.step_id), value.attempt));
+                        self.atomic_run_write(&path, value.content.as_bytes())?;
+                        break;
+                    }
+                }
+            }
+            Message::RunArtifact(current) => {
+                for path in Self::delivery_records(&records, "artifact")?.into_iter().rev() {
+                    let item: SchedulerDelivery = serde_json::from_reader(std::fs::File::open(path)?)?;
+                    if let Message::RunArtifact(value) = *item.message
+                        && value.path == current.path
+                    {
+                        let mut path = dir.join("files");
+                        for segment in value.path.split('/') {
+                            path.push(safe_key(segment.trim()));
+                        }
+                        self.atomic_run_write(
+                            &path,
+                            &aankh_protocol::hex::decode(&value.bytes).map_err(|error| anyhow::anyhow!("invalid artifact bytes: {error}"))?,
+                        )?;
+                        break;
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
         Ok(())
     }
 
@@ -812,7 +1062,8 @@ impl StorageStore {
         private_dir(&dir)?;
         let path = dir.join(format!("{}-a{attempt}.txt", safe_key(step_id)));
         private_write(&path, content.as_bytes())?;
-        Ok(())
+        std::fs::File::open(&path)?.sync_all().context("sync transcript")?;
+        self.sync_run_directories(&dir)
     }
 
     pub fn write_artifact(&self, run_id: &str, path: &str, data: &[u8]) -> Result<()> {
@@ -832,17 +1083,106 @@ impl StorageStore {
             }
         }
         private_write(&target, data)?;
-        Ok(())
+        std::fs::File::open(&target)?.sync_all().context("sync artifact")?;
+        let parent = target.parent().context("artifact has no parent directory")?;
+        self.sync_run_directories(parent)
+    }
+
+    fn sync_run_directories(&self, directory: &Path) -> Result<()> {
+        let root = self.runs_dir.parent().context("run directory has no parent")?;
+        for path in directory.ancestors() {
+            std::fs::File::open(path)?
+                .sync_all()
+                .with_context(|| format!("sync run directory {}", path.display()))?;
+            if path == root {
+                return Ok(());
+            }
+        }
+        anyhow::bail!("run directory is outside storage root")
+    }
+
+    fn open_run(&self, run_id: &str) -> Result<OwnedFd> {
+        ensure!(!run_id.trim().is_empty() && run_id.len() <= 127, "invalid run id");
+        let root = nix::fcntl::open(
+            &self.runs_dir,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        open_run_dir(&root, &safe_key(run_id))
+    }
+
+    fn run_files(&self, run_id: &str) -> Result<Vec<RunFile>> {
+        let dir = self.open_run(run_id)?;
+        let mut files = Vec::new();
+        let mut scanned = 0;
+        if open_run_file(&dir, "events.jsonl").is_ok() {
+            files.push(RunFile::Events);
+        }
+        if let Ok(transcripts) = open_run_dir(&dir, "transcripts") {
+            for name in run_names(&transcripts, &mut scanned)? {
+                let Some((step, attempt)) = name.strip_suffix(".txt").and_then(|name| name.rsplit_once("-a")) else {
+                    continue;
+                };
+                let Some(step_id) = decoded_key(step).filter(|step| !step.trim().is_empty() && step.len() <= 127) else {
+                    continue;
+                };
+                let Ok(attempt) = attempt.parse::<u32>() else { continue };
+                if name != format!("{}-a{attempt}.txt", safe_key(&step_id)) || open_run_file(&transcripts, &name).is_err() {
+                    continue;
+                }
+                files.push(RunFile::Transcript { step_id, attempt });
+                ensure!(files.len() <= RUN_TREE_LIMIT, "run tree exceeds file limit");
+            }
+        }
+        if let Ok(artifacts) = open_run_dir(&dir, "files") {
+            collect_artifacts(&artifacts, &mut Vec::new(), &mut files, &mut scanned)?;
+        }
+        Ok(files)
+    }
+
+    fn read_run_file(&self, run_id: &str, file: &RunFile) -> Result<(Vec<u8>, bool)> {
+        let mut dir = self.open_run(run_id)?;
+        let name = match file {
+            RunFile::Events => "events.jsonl".to_owned(),
+            RunFile::Transcript { step_id, attempt } => {
+                ensure!(!step_id.trim().is_empty() && step_id.len() <= 127, "invalid step id");
+                dir = open_run_dir(&dir, "transcripts")?;
+                format!("{}-a{attempt}.txt", safe_key(step_id))
+            }
+            RunFile::Artifact { segments } => {
+                ensure!(
+                    !segments.is_empty() && segments.len() <= RUN_DEPTH_LIMIT && segments.iter().all(|s| run_component(s)),
+                    "invalid artifact identity"
+                );
+                dir = open_run_dir(&dir, "files")?;
+                for segment in &segments[..segments.len() - 1] {
+                    dir = open_run_dir(&dir, &safe_key(segment))?;
+                }
+                safe_key(&segments[segments.len() - 1])
+            }
+        };
+        let file = open_run_file(&dir, &name)?;
+        let mut bytes = Vec::new();
+        file.take(RUN_FILE_LIMIT + 1).read_to_end(&mut bytes)?;
+        let limit = usize::try_from(RUN_FILE_LIMIT)?;
+        let truncated = bytes.len() > limit;
+        bytes.truncate(limit);
+        Ok((bytes, truncated))
     }
 
     pub fn purge_run(&self, run_id: &str) -> Result<bool> {
+        let _guard = self.deliveries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = self.runs_dir.join(safe_key(run_id));
-        if !dir.exists() {
-            return Ok(false);
+        let existed = dir.exists();
+        let records = self.delivery_dir(run_id);
+        if records.exists() {
+            std::fs::remove_dir_all(records)?;
         }
-        std::fs::remove_dir_all(&dir).with_context(|| format!("purge run tree {}", dir.display()))?;
-        info!(run_id, "run provenance purged by operator decision");
-        Ok(true)
+        if existed {
+            std::fs::remove_dir_all(&dir).with_context(|| format!("purge run tree {}", dir.display()))?;
+            info!(run_id, "run provenance purged by operator decision");
+        }
+        Ok(existed)
     }
 
     pub fn purge_weight(&self, model: &str) -> Result<bool> {
@@ -1161,6 +1501,26 @@ fn dispatch(store: &StorageStore, hello: &Hello, epoch: u64, payload: Message) -
                 name: use_request.model,
             }))
         }
+        Message::RunFilesRequest(request) => {
+            let files = with_current_hub(store, node_id, epoch, || store.run_files(&request.run_id))?;
+            Ok(Message::RunFiles(RunFiles { run_id: request.run_id, files }))
+        }
+        Message::RunFileRequest(request) => {
+            let (bytes, truncated) = with_current_hub(store, node_id, epoch, || store.read_run_file(&request.run_id, &request.file))?;
+            Ok(Message::RunFileData(RunFileData {
+                run_id: request.run_id,
+                file: request.file,
+                bytes: aankh_protocol::hex::encode(&bytes),
+                truncated,
+            }))
+        }
+        Message::SchedulerDelivery(delivery) => {
+            with_current_hub(store, node_id, epoch, || store.store_scheduler_delivery(&delivery))?;
+            Ok(Message::Stored(Stored {
+                kind: "scheduler_delivery".to_owned(),
+                name: delivery.id,
+            }))
+        }
         Message::RunProvenance(provenance) => {
             with_current_hub(store, node_id, epoch, || store.append_provenance(&provenance.run_id, &provenance.events))?;
             Ok(Message::Stored(Stored {
@@ -1313,6 +1673,21 @@ pub enum CasOutcome {
     Swapped(u64),
     Conflict,
     Refused(RefusalCode),
+}
+
+pub async fn read_run(storage_address: &str, key: &NodeKey, epoch: u64, request: Message, timeout: Duration) -> Result<Message> {
+    ensure!(
+        matches!(request, Message::RunFilesRequest(_) | Message::RunFileRequest(_)),
+        "invalid run read request"
+    );
+    let exchange = async {
+        let (mut ws, mut seq, node_id) = authenticated_session(storage_address, key).await?;
+        send_envelope(&mut ws, &envelope_for(epoch, &node_id, &mut seq, request)).await?;
+        let response = next_frame(&mut ws, &mut seq, "storage run response").await?;
+        let _ = ws.close(None).await;
+        Ok::<Message, anyhow::Error>(response.payload)
+    };
+    tokio::time::timeout(timeout, exchange).await.context("storage run read timed out")?
 }
 
 pub async fn discover(storage_address: &str, key: &NodeKey, timeout: Duration) -> Result<Option<HubRecord>> {
@@ -1545,6 +1920,37 @@ pub async fn push_loop(storage_address: &str, key: &NodeKey, outbox: Arc<Outbox>
     }
 }
 
+pub async fn push_scheduler_once(storage_address: &str, key: &NodeKey, epoch: u64, state: &HubState) -> Result<bool> {
+    let pending = state.pending_scheduler_deliveries(PUSH_BATCH)?;
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    tokio::time::timeout(CLIENT_TIMEOUT, async {
+        let (mut ws, mut seq, node_id) = authenticated_session(storage_address, key).await?;
+        let mut delivered = false;
+        for (sequence, id, message) in pending {
+            let delivery = SchedulerDelivery {
+                id: id.clone(),
+                sequence,
+                message: Box::new(message),
+            };
+            send_envelope(&mut ws, &envelope_for(epoch, &node_id, &mut seq, Message::SchedulerDelivery(delivery))).await?;
+            let response = next_frame(&mut ws, &mut seq, "scheduler delivery response").await?;
+            match response.payload {
+                Message::Stored(stored) if stored.kind == "scheduler_delivery" && stored.name == id => {
+                    state.acknowledge_scheduler_provenance(sequence)?;
+                    delivered = true;
+                }
+                Message::Refused(refused) => anyhow::bail!("storage refused scheduler delivery: {}", refused.code),
+                other => anyhow::bail!("storage sent {other:?} instead of the scheduler delivery receipt"),
+            }
+        }
+        Ok(delivered)
+    })
+    .await
+    .context("scheduler delivery timed out")?
+}
+
 pub async fn push_once(storage_address: &str, key: &NodeKey, outbox: &Outbox) -> Result<bool> {
     let mut queued: Vec<(String, u64, String)> = Vec::new();
     for kind in [KIND_PROVENANCE, KIND_WEIGHTS] {
@@ -1558,7 +1964,11 @@ pub async fn push_once(storage_address: &str, key: &NodeKey, outbox: &Outbox) ->
     let (mut ws, mut seq, node_id) = authenticated_session(storage_address, key).await?;
     let mut delivered = false;
     let mut aborted: BTreeSet<String> = BTreeSet::new();
+    let mut stale_provenance = false;
     for (kind, id, payload) in queued {
+        if stale_provenance && kind == KIND_PROVENANCE {
+            continue;
+        }
         let parsed = if kind == KIND_PROVENANCE {
             serde_json::from_str::<(u64, Message)>(&payload)
         } else {
@@ -1567,10 +1977,21 @@ pub async fn push_once(storage_address: &str, key: &NodeKey, outbox: &Outbox) ->
         let (epoch, message) = match parsed {
             Ok(message) => message,
             Err(error) => {
+                if kind == KIND_PROVENANCE {
+                    warn!(%error, id, "pending provenance is invalid; retaining it for recovery");
+                    continue;
+                }
                 warn!(%error, id, "storage push row unparseable; dropping the row");
-                outbox.acknowledge(DEST_STORAGE, &kind, id)?;
+                outbox.acknowledge_one(DEST_STORAGE, &kind, id)?;
                 continue;
             }
+        };
+        let expected_provenance = match &message {
+            Message::RunProvenance(value) if kind == KIND_PROVENANCE => Some(("provenance", value.run_id.clone())),
+            Message::RunTranscript(value) if kind == KIND_PROVENANCE => Some(("transcript", value.run_id.clone())),
+            Message::RunArtifact(value) if kind == KIND_PROVENANCE => Some(("artifact", value.run_id.clone())),
+            _ if kind == KIND_PROVENANCE => anyhow::bail!("unexpected pending provenance message"),
+            _ => None,
         };
         let upload_model = match &message {
             Message::WeightPut(put) => Some(put.model.clone()),
@@ -1582,8 +2003,10 @@ pub async fn push_once(storage_address: &str, key: &NodeKey, outbox: &Outbox) ->
         }
         let response = next_frame(&mut ws, &mut seq, "storage push response").await?;
         match response.payload {
-            Message::Refused(refused) if kind == KIND_PROVENANCE && refused.code == RefusalCode::StaleAuthority => {
-                outbox.acknowledge(DEST_STORAGE, &kind, id)?;
+            Message::Refused(refused) if kind == KIND_PROVENANCE && matches!(refused.code, RefusalCode::StaleAuthority | RefusalCode::NotAuthorized) => {
+                warn!(id, "storage refused stale provenance; keeping it for recovery");
+                stale_provenance = true;
+                (ws, seq, _) = authenticated_session(storage_address, key).await?;
             }
             Message::Refused(refused) if refused.code == RefusalCode::Malformed => {
                 let Some(model) = upload_model else {
@@ -1605,11 +2028,20 @@ pub async fn push_once(storage_address: &str, key: &NodeKey, outbox: &Outbox) ->
                 return Ok(delivered);
             }
             Message::Stored(stored) => {
-                outbox.acknowledge(DEST_STORAGE, &kind, id)?;
+                if let Some((expected_kind, expected_name)) = expected_provenance {
+                    anyhow::ensure!(
+                        stored.kind == expected_kind && stored.name == expected_name,
+                        "storage returned a mismatched provenance acknowledgment"
+                    );
+                }
+                outbox.acknowledge_one(DEST_STORAGE, &kind, id)?;
                 delivered = true;
                 debug!(%kind, id, name = %stored.name, "storage push row acknowledged");
             }
             other => {
+                if kind == KIND_PROVENANCE {
+                    anyhow::bail!("storage returned an unexpected provenance response: {other:?}");
+                }
                 outbox.acknowledge(DEST_STORAGE, &kind, id)?;
                 delivered = true;
                 debug!(?other, %kind, id, "storage push row accepted");

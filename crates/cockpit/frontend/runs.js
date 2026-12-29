@@ -3,6 +3,7 @@ const runsState = {
   detail: null,
   detailRunId: null,
   selectedStep: null,
+  provenance: null,
   modal: null,
   reframeNote: null,
 };
@@ -233,13 +234,92 @@ function onHitlOutcome(outcome) {
 }
 
 async function loadRunDetail(runId) {
+  if (runsState.detailRunId !== runId) {
+    runsState.provenance = null;
+    runsState.detail = null;
+    runsState.selectedStep = null;
+    $("runs-detail").classList.add("hidden");
+  }
+  runsState.detailRunId = runId;
   try {
-    runsState.detail = await tauri.core.invoke("run_detail", { runId });
-    runsState.detailRunId = runId;
-    renderRunDetail(runsState.detail);
+    const detail = await tauri.core.invoke("run_detail", { runId });
+    if (runsState.detailRunId !== runId) return;
+    runsState.detail = detail;
+    renderRunDetail(detail);
   } catch (error) {
     setStatus(`run detail failed: ${error}`);
   }
+}
+
+function provenanceFileName(file) {
+  if (file.kind === "events") return "Events";
+  if (file.kind === "transcript")
+    return `${file.step_id} · attempt ${file.attempt}`;
+  return file.segments.join("/");
+}
+
+function provenanceText(data) {
+  const hex = data.bytes;
+  if (hex.length % 2 || /[^0-9a-f]/i.test(hex))
+    throw new Error("Invalid file data");
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < bytes.length; i++)
+    bytes[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  let decoded = null;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+  }
+  if (decoded !== null && !decoded.includes("\0"))
+    return { text: decoded, binary: false };
+  return { text: hex.match(/.{1,64}/g)?.join("\n") || "", binary: true };
+}
+
+async function browseProvenance(runId, file) {
+  const state = (runsState.provenance ||= { runId, files: null });
+  if (state.loading) return;
+  state.loading = true;
+  state.error = null;
+  state.opened = null;
+  renderRunDetail(runsState.detail);
+  try {
+    if (file) {
+      const data = await tauri.core.invoke("run_file", { runId, file });
+      state.opened = {
+        name: provenanceFileName(file),
+        ...provenanceText(data),
+        truncated: data.truncated,
+      };
+    } else {
+      const data = await tauri.core.invoke("run_files", { runId });
+      state.files = data.files;
+    }
+  } catch (error) {
+    state.error = String(error);
+  } finally {
+    state.loading = false;
+    if (runsState.provenance === state && runsState.detailRunId === runId)
+      renderRunDetail(runsState.detail);
+  }
+}
+
+function provenanceHtml(runId) {
+  const state = runsState.provenance;
+  if (state?.runId !== runId) return "";
+  const status = state.loading
+    ? "Loading Run provenance…"
+    : state.error || (state.files?.length === 0 ? "No stored files for this Run." : "");
+  const files = state.files?.length
+    ? `<ul>${state.files.map((file, index) => `<li><button type="button" class="btn" data-run-file="${index}" ${state.loading ? "disabled" : ""}>${wfEsc(provenanceFileName(file))}</button></li>`).join("")}</ul>`
+    : "";
+  const opened = state.opened
+    ? `<h5>${wfEsc(state.opened.name)}${state.opened.binary ? ' <span class="muted">· hex preview</span>' : ""}</h5>${state.opened.truncated ? '<p class="muted">Showing the first 256 KiB.</p>' : ""}<pre tabindex="0">${wfEsc(state.opened.text)}</pre>`
+    : "";
+  return `<section class="run-provenance" aria-label="Run provenance">
+    <p role="status" class="${state.error ? "hitl-error" : "muted"}">${wfEsc(status)}</p>
+    ${files}${opened}
+  </section>`;
 }
 
 function runBounds(detail) {
@@ -310,9 +390,11 @@ function renderRunDetail(detail) {
       <h3 class="mono" title="${wfEsc(detail.run_id)}">${wfEsc(shortText(detail.run_id))}</h3>
       <span class="state-dot state-${wfEsc(detail.state)}"></span>${wfEsc(detail.state_label)}
       <span class="editor-bar-gap"></span>
+      <button class="btn" type="button" data-browse-provenance>Browse provenance</button>
       <button class="btn" type="button" data-close-detail>close</button>
     </header>
-    <p class="hitl-error">${wfEsc(detail.definition_error)}</p>`;
+    <p class="hitl-error">${wfEsc(detail.definition_error)}</p>
+    ${provenanceHtml(detail.run_id)}`;
     return;
   }
   const bounds = runBounds(detail);
@@ -323,6 +405,7 @@ function renderRunDetail(detail) {
     <h3 class="mono" title="${wfEsc(detail.run_id)}">${wfEsc(shortText(detail.run_id))}</h3>
     <span class="state-dot state-${wfEsc(detail.state)}"></span>${wfEsc(detail.state_label)}
     <span class="editor-bar-gap"></span>
+    <button class="btn" type="button" data-browse-provenance>Browse provenance</button>
     <button class="btn" type="button" data-close-detail>close</button>
   </header>
   <div class="detail-body">
@@ -334,7 +417,7 @@ function renderRunDetail(detail) {
     </div>
     <aside class="run-panel" aria-label="step details">${runPanelHtml(detail)}</aside>
   </div>
-  ${workers}`;
+  ${workers}${provenanceHtml(detail.run_id)}`;
 }
 
 async function initRuns() {
@@ -349,7 +432,18 @@ async function initRuns() {
       runsState.detail = null;
       runsState.detailRunId = null;
       runsState.selectedStep = null;
+      runsState.provenance = null;
       $("runs-detail").classList.add("hidden");
+      return;
+    }
+    if (event.target.closest("[data-browse-provenance]")) {
+      browseProvenance(runsState.detail.run_id);
+      return;
+    }
+    const fileButton = event.target.closest("[data-run-file]");
+    if (fileButton) {
+      const file = runsState.provenance?.files?.[fileButton.dataset.runFile];
+      if (file) browseProvenance(runsState.detail.run_id, file);
       return;
     }
     const node = event.target.closest("[data-step]");

@@ -30,6 +30,8 @@ pub struct CockpitNode {
     pub connected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest: Option<SamplePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shed_total: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,6 +53,8 @@ pub struct SeriesPoint {
 pub struct CockpitTelemetry {
     pub node_id: String,
     pub samples: Vec<SamplePayload>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shed_total: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

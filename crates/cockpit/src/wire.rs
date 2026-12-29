@@ -7,7 +7,9 @@ use futures_util::StreamExt;
 use tokio::io::AsyncRead;
 use tokio::io::AsyncWrite;
 use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::sync::watch;
+use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
@@ -59,13 +61,19 @@ pub enum WireEvent {
     Roster(RosterOutcome),
 }
 
-#[derive(Debug, Clone)]
+type RunReadReply = oneshot::Sender<Result<Message, String>>;
+
+#[derive(Debug)]
 pub enum WireCommand {
     SubmitWorkflow {
         name: String,
         definition: String,
     },
     RequestRuns,
+    ReadRun {
+        request: Message,
+        reply: RunReadReply,
+    },
     ResolveHitl {
         decision_id: String,
         choice: String,
@@ -178,7 +186,9 @@ async fn session(
     send_frame(&mut ws, &mut seq, epoch, &node_id, Message::RunsRequest).await?;
     let mut refresh = tokio::time::interval(REFRESH_INTERVAL);
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut run_read: Option<(Instant, RunReadReply)> = None;
     loop {
+        let run_read_deadline = run_read.as_ref().map(|(deadline, _)| *deadline);
         tokio::select! {
             incoming = recv_frame(&mut ws) => {
                 let envelope = incoming.context("read hub frame")?;
@@ -213,6 +223,15 @@ async fn session(
                     Message::RunsSnapshot(snapshot) => {
                         let _ = events.send(WireEvent::Runs(snapshot)).await;
                     }
+                    response @ (Message::RunFiles(_) | Message::RunFileData(_) | Message::RunReadError(_)) => {
+                        if let Some((_, reply)) = run_read.take() {
+                            let result = match response {
+                                Message::RunReadError(error) => Err(error.reason),
+                                response => Ok(response),
+                            };
+                            let _ = reply.send(result);
+                        }
+                    }
                     Message::HitlResolved(resolved) => {
                         let _ = events.send(WireEvent::HitlResolved { decision_id: resolved.decision_id }).await;
                     }
@@ -242,6 +261,16 @@ async fn session(
                     _ => {}
                 }
             }
+            () = async {
+                if let Some(deadline) = run_read_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                }
+            }, if run_read_deadline.is_some() => {
+                if let Some((_, reply)) = run_read.take() {
+                    let _ = reply.send(Err("The Hub did not answer the Run provenance request".to_owned()));
+                }
+                anyhow::bail!("Run provenance request timed out");
+            }
             _ = refresh.tick() => {
                 send_frame(&mut ws, &mut seq, epoch, &node_id, Message::CockpitRequest).await?;
             }
@@ -262,6 +291,17 @@ async fn session(
                     }
                     WireCommand::RequestRuns => {
                         send_frame(&mut ws, &mut seq, epoch, &node_id, Message::RunsRequest).await?;
+                    }
+                    WireCommand::ReadRun { request, reply } => {
+                        if reply.is_closed() {
+                            continue;
+                        }
+                        if run_read.is_some() {
+                            let _ = reply.send(Err("Another Run provenance request is still in progress".to_owned()));
+                            continue;
+                        }
+                        send_frame(&mut ws, &mut seq, epoch, &node_id, request).await?;
+                        run_read = Some((Instant::now() + Duration::from_secs(8), reply));
                     }
                     WireCommand::ResolveHitl { decision_id, choice, note, model, role, definition } => {
                         send_frame(
@@ -416,6 +456,7 @@ mod tests {
                             entry: roster_entry(),
                             connected: true,
                             latest: None,
+                            shed_total: None,
                         }],
                         high_water: vec![],
                         series: vec![],
@@ -428,6 +469,7 @@ mod tests {
                         Message::CockpitTelemetry(CockpitTelemetry {
                             node_id: NODE_ID.to_owned(),
                             samples: vec![],
+                            shed_total: None,
                         }),
                     )
                     .await?;
@@ -452,6 +494,27 @@ mod tests {
                 }
                 Message::RunsRequest => {
                     send_envelope(&mut ws, HUB_EPOCH, Message::RunsSnapshot(sample_runs_snapshot())).await?;
+                }
+                Message::RunFilesRequest(request) => {
+                    send_envelope(
+                        &mut ws,
+                        HUB_EPOCH,
+                        Message::RunFiles(aankh_protocol::RunFiles {
+                            run_id: request.run_id,
+                            files: vec![aankh_protocol::RunFile::Events],
+                        }),
+                    )
+                    .await?;
+                }
+                Message::RunFileRequest(_) => {
+                    send_envelope(
+                        &mut ws,
+                        HUB_EPOCH,
+                        Message::RunReadError(aankh_protocol::RunReadError {
+                            reason: "Storage unavailable".to_owned(),
+                        }),
+                    )
+                    .await?;
                 }
                 Message::HitlResolve(resolve) => {
                     if resolve.choice == "approve" {
@@ -585,6 +648,48 @@ mod tests {
         shutdown_tx.send(true).context("shutdown send")?;
         client.await.context("client join")?;
         hub.await.context("hub join")??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn viewer_receives_run_file_results_without_disconnect() -> Result<()> {
+        use aankh_protocol::RunFile;
+        use aankh_protocol::RunFileRequest;
+        use aankh_protocol::RunFilesRequest;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let hub_key = NodeKey::generate();
+        let url = hub_address(&hub_key, listener.local_addr()?.port());
+        let (events_tx, mut events_rx) = mpsc::channel(64);
+        let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (viewer_tx, _viewer_rx) = oneshot::channel();
+        let hub = tokio::spawn(fake_hub(listener, hub_key, viewer_tx));
+        let client = tokio::spawn(run(url, NodeKey::generate(), events_tx, commands_rx, shutdown_rx));
+        ensure!(matches!(next_event(&mut events_rx).await?, WireEvent::Connected { .. }));
+
+        let run_id = "run-1".to_owned();
+        let (reply, response) = oneshot::channel();
+        commands_tx.send(WireCommand::ReadRun {
+            request: Message::RunFileRequest(RunFileRequest {
+                run_id: run_id.clone(),
+                file: RunFile::Events,
+            }),
+            reply,
+        })?;
+        ensure!(matches!(timeout(Duration::from_secs(2), response).await??, Err(reason) if reason == "Storage unavailable"));
+        let (reply, response) = oneshot::channel();
+        commands_tx.send(WireCommand::ReadRun {
+            request: Message::RunFilesRequest(RunFilesRequest { run_id: run_id.clone() }),
+            reply,
+        })?;
+        ensure!(
+            matches!(timeout(Duration::from_secs(2), response).await??, Ok(Message::RunFiles(files)) if files.run_id == run_id && files.files == [RunFile::Events])
+        );
+
+        shutdown_tx.send(true)?;
+        client.await?;
+        hub.await??;
         Ok(())
     }
 

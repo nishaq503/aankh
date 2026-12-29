@@ -41,6 +41,9 @@ use aankh_protocol::RefusalCode;
 use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::RunArtifact;
+use aankh_protocol::RunFile;
+use aankh_protocol::RunFileRequest;
+use aankh_protocol::RunFilesRequest;
 use aankh_protocol::RunProvenance;
 use aankh_protocol::RunTranscript;
 use aankh_protocol::SeqState;
@@ -103,6 +106,9 @@ fn empty_snapshot(registry: Vec<RosterEntry>) -> Result<String> {
         rollups: Vec::new(),
         telemetry_durable: Vec::new(),
         workflow_defs: Vec::new(),
+        scheduler_result_receipts: Vec::new(),
+        scheduler_provenance: Vec::new(),
+        scheduler_provenance_sequence: 0,
     };
     serde_json::to_string(&snapshot).context("serialize the snapshot")
 }
@@ -881,6 +887,200 @@ async fn start_registry(body: Vec<u8>) -> Result<String> {
 }
 
 #[tokio::test]
+async fn run_reads_require_current_hub_and_never_follow_links() -> Result<()> {
+    use aankh_protocol::ProvenanceEvent;
+    use std::os::unix::fs::symlink;
+    let root = scratch_dir("run-read")?;
+    let storage = start_storage(&root, "run-read").await?;
+    let hub = NodeKey::generate();
+    let peer = NodeKey::generate();
+    storage.store.set_hub_ids([hub.node_id()]);
+    storage.store.set_roster(&[entry(&hub, "hub"), entry(&peer, "peer")])?;
+    storage.store.set_hub_record(&HubRecord {
+        node_id: hub.node_id(),
+        address: hub_address(&hub),
+        epoch: 5,
+    })?;
+    storage.store.append_provenance(
+        "run",
+        &[ProvenanceEvent {
+            at_ms: 1,
+            kind: "started".into(),
+            detail: "ready".into(),
+        }],
+    )?;
+    storage.store.write_transcript("run", "step/one", 2, "transcript")?;
+    storage.store.write_artifact("run", "out/report.txt", b"report")?;
+    storage.store.write_artifact("run", "large", &vec![b'x'; 256 * 1024 + 1])?;
+    let files_dir = root.join("storage-run-read").join("runs").join(weights::safe_key("run")).join("files");
+    let outside = root.join("outside");
+    std::fs::create_dir(&outside)?;
+    std::fs::write(outside.join(weights::safe_key("secret")), b"outside secret")?;
+    symlink(&outside, files_dir.join(weights::safe_key("link")))?;
+    symlink(outside.join(weights::safe_key("secret")), files_dir.join(weights::safe_key("file-link")))?;
+    let browse = || Message::RunFilesRequest(RunFilesRequest { run_id: "run".into() });
+    let Message::RunFiles(list) = wire::storage::read_run(&storage.address, &hub, 5, browse(), CLIENT_TIMEOUT).await? else {
+        anyhow::bail!("current hub could not list run files");
+    };
+    let transcript = RunFile::Transcript {
+        step_id: "step/one".into(),
+        attempt: 2,
+    };
+    let artifact = RunFile::Artifact {
+        segments: vec!["out".into(), "report.txt".into()],
+    };
+    let large = RunFile::Artifact {
+        segments: vec!["large".into()],
+    };
+    ensure!(
+        list.files == vec![RunFile::Events, transcript.clone(), large.clone(), artifact.clone()],
+        "unexpected run files: {:?}",
+        list.files
+    );
+    let event_response = wire::storage::read_run(
+        &storage.address,
+        &hub,
+        5,
+        Message::RunFileRequest(RunFileRequest {
+            run_id: "run".into(),
+            file: RunFile::Events,
+        }),
+        CLIENT_TIMEOUT,
+    )
+    .await?;
+    let Message::RunFileData(events) = event_response else {
+        anyhow::bail!("event read refused");
+    };
+    ensure!(String::from_utf8(aankh_protocol::hex::decode(&events.bytes)?)?.contains("ready"));
+    for (file, expected) in [(transcript, &b"transcript"[..]), (artifact, &b"report"[..])] {
+        let response = wire::storage::read_run(
+            &storage.address,
+            &hub,
+            5,
+            Message::RunFileRequest(RunFileRequest {
+                run_id: "run".into(),
+                file: file.clone(),
+            }),
+            CLIENT_TIMEOUT,
+        )
+        .await?;
+        let Message::RunFileData(data) = response else {
+            anyhow::bail!("file read refused");
+        };
+        ensure!(data.file == file && !data.truncated && aankh_protocol::hex::decode(&data.bytes)? == expected);
+    }
+    let response = wire::storage::read_run(
+        &storage.address,
+        &hub,
+        5,
+        Message::RunFileRequest(RunFileRequest {
+            run_id: "run".into(),
+            file: large,
+        }),
+        CLIENT_TIMEOUT,
+    )
+    .await?;
+    let Message::RunFileData(data) = response else {
+        anyhow::bail!("large file read refused");
+    };
+    ensure!(data.truncated && data.bytes.len() == 2 * 256 * 1024);
+    for segments in [vec!["link", "secret"], vec!["file-link"], vec!["..", "outside"]] {
+        let request = Message::RunFileRequest(RunFileRequest {
+            run_id: "run".into(),
+            file: RunFile::Artifact {
+                segments: segments.into_iter().map(str::to_owned).collect(),
+            },
+        });
+        ensure!(matches!(
+            wire::storage::read_run(&storage.address, &hub, 5, request, CLIENT_TIMEOUT).await?,
+            Message::Refused(_)
+        ));
+    }
+    ensure!(
+        matches!(wire::storage::read_run(&storage.address, &hub, 4, browse(), CLIENT_TIMEOUT).await?, Message::Refused(refused) if refused.code == RefusalCode::StaleAuthority)
+    );
+    ensure!(
+        matches!(wire::storage::read_run(&storage.address, &peer, 5, browse(), CLIENT_TIMEOUT).await?, Message::Refused(refused) if refused.code == RefusalCode::NotAuthorized)
+    );
+    storage.store.set_roster(&[entry(&peer, "peer")])?;
+    ensure!(
+        matches!(wire::storage::read_run(&storage.address, &hub, 5, browse(), CLIENT_TIMEOUT).await?, Message::Refused(refused) if refused.code == RefusalCode::NotAuthorized)
+    );
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_tree_listing_refuses_oversized_trees_and_linked_roots() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let root = scratch_dir("run-read-bounds")?;
+    let storage = start_storage(&root, "run-read-bounds").await?;
+    let hub = NodeKey::generate();
+    storage.store.set_hub_ids([hub.node_id()]);
+    storage.store.set_roster(&[entry(&hub, "hub")])?;
+    storage.store.set_hub_record(&HubRecord {
+        node_id: hub.node_id(),
+        address: hub_address(&hub),
+        epoch: 1,
+    })?;
+    for index in 0..513 {
+        storage.store.write_artifact("many", &format!("file-{index}"), b"x")?;
+    }
+    let request = |run_id: &str| Message::RunFilesRequest(RunFilesRequest { run_id: run_id.into() });
+    ensure!(matches!(
+        wire::storage::read_run(&storage.address, &hub, 1, request("many"), CLIENT_TIMEOUT).await?,
+        Message::Refused(_)
+    ));
+    let run_root = root.join("storage-run-read-bounds").join("runs");
+    symlink(run_root.join(weights::safe_key("many")), run_root.join(weights::safe_key("linked")))?;
+    ensure!(matches!(
+        wire::storage::read_run(&storage.address, &hub, 1, request("linked"), CLIENT_TIMEOUT).await?,
+        Message::Refused(_)
+    ));
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn stale_provenance_remains_in_outbox() -> Result<()> {
+    use aankh_core::outbox::KIND_PROVENANCE;
+    let root = scratch_dir("stale-provenance")?;
+    let storage = start_storage(&root, "provenance").await?;
+    let key = NodeKey::generate();
+    storage.store.set_roster(&[entry(&key, "up")])?;
+    storage.store.set_hub_ids([key.node_id()]);
+    storage.store.set_hub_record(&HubRecord {
+        node_id: key.node_id(),
+        address: "hub".into(),
+        epoch: 2,
+    })?;
+    let outbox = Outbox::open(
+        Path::new(":memory:"),
+        OutboxConfig {
+            ram_bytes: 10_000,
+            disk_bytes: 10_000,
+        },
+    )?;
+    let message = Message::RunArtifact(RunArtifact {
+        run_id: "run".into(),
+        path: "out.txt".into(),
+        bytes: "64617461".into(),
+    });
+    let id = outbox.push(DEST_STORAGE, KIND_PROVENANCE, serde_json::to_string(&(1u64, message))?)?;
+    let weight = Message::WeightUse(WeightUse {
+        model: content_id(b"model"),
+        in_use: true,
+    });
+    outbox.push(DEST_STORAGE, KIND_WEIGHTS, serde_json::to_string(&weight)?)?;
+    outbox.commit()?;
+    assert!(wire::storage::push_once(&storage.address, &key, &outbox).await?);
+    assert_eq!(outbox.pending(DEST_STORAGE, KIND_PROVENANCE, 10)?[0].0, id);
+    assert!(outbox.pending(DEST_STORAGE, KIND_WEIGHTS, 10)?.is_empty());
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn run_provenance_flushes_to_the_storage_run_tree() -> Result<()> {
     use aankh_core::outbox::KIND_PROVENANCE;
     use aankh_protocol::ProvenanceEvent;
@@ -963,6 +1163,206 @@ async fn run_provenance_flushes_to_the_storage_run_tree() -> Result<()> {
     let reopened = wire::storage::StorageStore::open(&wire::storage::db_path(&data_dir)).context("reopen storage")?;
     let runs = reopened.list_runs().context("list run trees after restart")?;
     ensure!(runs.len() == 1 && runs[0].files == 3, "the run record must survive a storage restart: {runs:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduler_delivery_preserves_legacy_provenance_log() -> Result<()> {
+    use aankh_protocol::ProvenanceEvent;
+    use aankh_protocol::SchedulerDelivery;
+    let root = scratch_dir("scheduler-legacy")?;
+    let storage = start_storage(&root, "scheduler-legacy").await?;
+    let key = NodeKey::generate();
+    storage.store.set_roster(&[entry(&key, "hub")])?;
+    storage.store.set_hub_ids([key.node_id()]);
+    storage.store.set_hub_record(&HubRecord {
+        node_id: key.node_id(),
+        address: hub_address(&key),
+        epoch: 1,
+    })?;
+    let make = |kind: &str| RunProvenance {
+        run_id: "run".into(),
+        events: vec![ProvenanceEvent {
+            at_ms: 1,
+            kind: kind.into(),
+            detail: "value".into(),
+        }],
+    };
+    let mut client = raw_client(&storage.address, &key).await?;
+    request_at_epoch(&mut client, 1, Message::RunProvenance(make("old"))).await?;
+    assert!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    let record = SchedulerDelivery {
+        id: "0123456789abcdef0123456789abcdef".into(),
+        sequence: 1,
+        message: Box::new(Message::RunProvenance(make("durable"))),
+    };
+    request_at_epoch(&mut client, 1, Message::SchedulerDelivery(record.clone())).await?;
+    assert!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    request_at_epoch(&mut client, 1, Message::RunProvenance(make("legacy"))).await?;
+    assert!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    request_at_epoch(&mut client, 1, Message::SchedulerDelivery(record)).await?;
+    assert!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    let path = root.join("storage-scheduler-legacy/runs").join(weights::safe_key("run")).join("events.jsonl");
+    let events = std::fs::read_to_string(path)?;
+    assert_eq!(events.lines().count(), 3);
+    assert!(events.find("old") < events.find("durable") && events.find("durable") < events.find("legacy"));
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn scheduler_delivery_replays_after_commit_loss_restart_and_write_failure() -> Result<()> {
+    use aankh_core::hub_state::HubState;
+    use aankh_protocol::ProvenanceEvent;
+    use aankh_protocol::SchedulerDelivery;
+
+    let root = scratch_dir("scheduler-replay")?;
+    let mut storage = start_storage(&root, "scheduler-replay").await?;
+    let key = NodeKey::generate();
+    storage.store.set_roster(&[entry(&key, "hub")])?;
+    storage.store.set_hub_ids([key.node_id()]);
+    storage.store.set_hub_record(&HubRecord {
+        node_id: key.node_id(),
+        address: hub_address(&key),
+        epoch: 1,
+    })?;
+    let hub_path = root.join("hub.sqlite");
+    let hub = HubState::open(&hub_path)?;
+    let event = Message::RunProvenance(RunProvenance {
+        run_id: "run".into(),
+        events: vec![ProvenanceEvent {
+            at_ms: 1,
+            kind: "committed".into(),
+            detail: "once".into(),
+        }],
+    });
+    let id = "00112233445566778899aabbccddeeff".to_owned();
+    let db = rusqlite::Connection::open(&hub_path)?;
+    db.execute(
+        "INSERT INTO scheduler_provenance (payload_json) VALUES (?1)",
+        [serde_json::to_string(&(id.clone(), event.clone()))?],
+    )?;
+    let delivery = SchedulerDelivery {
+        id: id.clone(),
+        sequence: 1,
+        message: Box::new(event.clone()),
+    };
+    let mut client = raw_client(&storage.address, &key).await?;
+    request_at_epoch(&mut client, 1, Message::SchedulerDelivery(delivery.clone())).await?;
+    drop(client);
+    let run_dir = root.join("storage-scheduler-replay/runs").join(weights::safe_key("run"));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !run_dir.join("events.jsonl").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    let pending = hub.pending_scheduler_deliveries(10)?;
+    assert_eq!(pending.len(), 1);
+    drop(hub);
+    let hub = HubState::open(&hub_path)?;
+    assert_eq!(hub.pending_scheduler_deliveries(10)?, pending);
+    storage.task.abort();
+    storage = start_storage(&root, "scheduler-replay").await?;
+    storage.store.set_hub_ids([key.node_id()]);
+    assert!(wire::storage::push_scheduler_once(&storage.address, &key, 1, &hub).await?);
+    assert!(hub.pending_scheduler_deliveries(10)?.is_empty());
+    let events = std::fs::read_to_string(run_dir.join("events.jsonl"))?;
+    assert_eq!(events.lines().count(), 1);
+    assert!(events.contains("committed"));
+
+    let later = Message::RunProvenance(RunProvenance {
+        run_id: "run".into(),
+        events: vec![ProvenanceEvent {
+            at_ms: 2,
+            kind: "after".into(),
+            detail: "recovered".into(),
+        }],
+    });
+    let second_id = "ffeeddccbbaa99887766554433221100".to_owned();
+    db.execute(
+        "INSERT INTO scheduler_provenance (payload_json) VALUES (?1)",
+        [serde_json::to_string(&(second_id, later))?],
+    )?;
+    assert!(
+        wire::storage::push_scheduler_once(&tls::format_address("127.0.0.1:9", &key.public_hex()), &key, 1, &hub)
+            .await
+            .is_err()
+    );
+    let other = NodeKey::generate();
+    storage.store.set_hub_record(&HubRecord {
+        node_id: other.node_id(),
+        address: hub_address(&other),
+        epoch: 2,
+    })?;
+    assert!(wire::storage::push_scheduler_once(&storage.address, &key, 1, &hub).await.is_err());
+    assert_eq!(hub.pending_scheduler_deliveries(10)?.len(), 1);
+    storage.store.set_hub_record(&HubRecord {
+        node_id: key.node_id(),
+        address: hub_address(&key),
+        epoch: 1,
+    })?;
+    std::fs::create_dir(run_dir.join(".events.jsonl.tmp"))?;
+    assert!(wire::storage::push_scheduler_once(&storage.address, &key, 1, &hub).await.is_err());
+    assert_eq!(hub.pending_scheduler_deliveries(10)?.len(), 1);
+    std::fs::remove_dir(run_dir.join(".events.jsonl.tmp"))?;
+    storage.task.abort();
+    storage = start_storage(&root, "scheduler-replay").await?;
+    storage.store.set_hub_ids([key.node_id()]);
+    assert!(wire::storage::push_scheduler_once(&storage.address, &key, 1, &hub).await?);
+    let events = std::fs::read_to_string(run_dir.join("events.jsonl"))?;
+    assert_eq!(events.lines().count(), 2);
+    assert!(events.contains("committed") && events.contains("recovered"));
+
+    let mut client = raw_client(&storage.address, &key).await?;
+    request_at_epoch(&mut client, 1, Message::SchedulerDelivery(delivery)).await?;
+    assert!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    assert_eq!(std::fs::read_to_string(run_dir.join("events.jsonl"))?.lines().count(), 2);
+    for (sequence, identity, kind) in [
+        (9, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "later"),
+        (4, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "earlier"),
+    ] {
+        let event = Message::RunProvenance(RunProvenance {
+            run_id: "run".into(),
+            events: vec![ProvenanceEvent {
+                at_ms: sequence,
+                kind: kind.into(),
+                detail: "ordered".into(),
+            }],
+        });
+        let record = SchedulerDelivery {
+            id: identity.into(),
+            sequence,
+            message: Box::new(event),
+        };
+        request_at_epoch(&mut client, 1, Message::SchedulerDelivery(record)).await?;
+        assert!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    }
+    let ordered = std::fs::read_to_string(run_dir.join("events.jsonl"))?;
+    assert_eq!(ordered.lines().count(), 4);
+    assert!(ordered.find("earlier") < ordered.find("later"));
+    let artifact = |id: &str, sequence, bytes: &[u8]| SchedulerDelivery {
+        id: id.into(),
+        sequence,
+        message: Box::new(Message::RunArtifact(RunArtifact {
+            run_id: "run".into(),
+            path: "out.txt".into(),
+            bytes: aankh_protocol::hex::encode(bytes),
+        })),
+    };
+    let newer = artifact("cccccccccccccccccccccccccccccccc", 10, b"newer");
+    let older = artifact("dddddddddddddddddddddddddddddddd", 5, b"older");
+    for record in [newer.clone(), older.clone(), older] {
+        request_at_epoch(&mut client, 1, Message::SchedulerDelivery(record)).await?;
+        assert!(matches!(respond(&mut client).await?, Message::Stored(_)));
+    }
+    let artifact_path = run_dir.join("files").join(weights::safe_key("out.txt"));
+    assert_eq!(std::fs::read(&artifact_path)?, b"newer");
+    let changed = artifact(&newer.id, 10, b"different");
+    request_at_epoch(&mut client, 1, Message::SchedulerDelivery(changed)).await?;
+    assert!(matches!(respond(&mut client).await?, Message::Refused(_)));
+    assert_eq!(std::fs::read(artifact_path)?, b"newer");
+    storage.task.abort();
     Ok(())
 }
 
@@ -1211,6 +1611,95 @@ async fn download_respects_cache_floor() -> Result<()> {
 }
 
 #[tokio::test]
+#[ignore = "requires network access to a public Ollama artifact"]
+async fn ollama_native_registry_fetches_the_approved_model_layer() -> Result<()> {
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = Cleanup(scratch_dir("ollama-native")?);
+    let cache = weights::WeightCache::open(&root.0.join("node"), 0)?;
+    let source = aankh_protocol::SourceSpec {
+        registry: "https://registry.ollama.ai".to_owned(),
+        repo: "15M-AI/pico".to_owned(),
+        tag: Some("latest".to_owned()),
+        quant: None,
+        sha256: "9c379df31ff4869ea59011c8e96386137f3afc162a0c02b1dbada605edc1cafd".to_owned(),
+    };
+    let key = NodeKey::generate();
+    let path = weights::ensure_weight(&cache, None, None, &key, Some(&source), "pico")
+        .await
+        .context("cold native Ollama acquisition")?;
+    ensure!(std::fs::metadata(&path)?.len() == 68_431_680, "unexpected downloaded artifact size");
+    let offline_source = aankh_protocol::SourceSpec {
+        registry: "http://127.0.0.1:1".to_owned(),
+        ..source
+    };
+    ensure!(weights::ensure_weight(&cache, None, None, &key, Some(&offline_source), "pico").await? == path);
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires network access to a pinned public Hugging Face artifact"]
+async fn huggingface_cold_fetch_populates_node_and_storage_caches() -> Result<()> {
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let root = Cleanup(scratch_dir("huggingface-tier")?);
+    let storage = start_storage(&root.0, "huggingface-tier").await?;
+    let key = NodeKey::generate();
+    storage.store.set_roster(&[entry(&key, "node")])?;
+    let source = aankh_protocol::SourceSpec {
+        registry: "https://huggingface.co".to_owned(),
+        repo: "ggml-org/models".to_owned(),
+        tag: Some("499bc8821c6b12b4e53c5bffcb21ec206f212d81".to_owned()),
+        quant: Some("q4_0".to_owned()),
+        sha256: "66967fbece6dbe97886593fdbb73589584927e29119ec31f08090732d1861739".to_owned(),
+    };
+    let id = source.content_id().context("approved content id")?;
+    let outbox = Outbox::open(
+        Path::new(":memory:"),
+        OutboxConfig {
+            ram_bytes: 256,
+            disk_bytes: 256,
+        },
+    )?;
+    let first = weights::WeightCache::open(&root.0.join("node-one"), 0)?;
+    let path = weights::ensure_weight(&first, Some(&outbox), Some(&storage.address), &key, Some(&source), "tiny")
+        .await
+        .context("cold Hugging Face acquisition")?;
+    ensure!(std::fs::metadata(&path)?.len() == 19_077_344, "unexpected downloaded artifact size");
+    ensure!(
+        wire::storage::push_pending_weights(&storage.address, &key, &first).await?,
+        "weight upload failed"
+    );
+    ensure!(
+        storage.store.weight_list()?.iter().any(|row| row.model == id && row.size_bytes == 19_077_344),
+        "storage did not publish the approved artifact"
+    );
+    let offline_source = aankh_protocol::SourceSpec {
+        registry: "http://127.0.0.1:1".to_owned(),
+        ..source
+    };
+    let node_hit = weights::ensure_weight(&first, None, None, &key, Some(&offline_source), "tiny").await?;
+    ensure!(node_hit == path, "node cache was not reused");
+    let second = weights::WeightCache::open(&root.0.join("node-two"), 0)?;
+    let storage_hit = weights::ensure_weight(&second, None, Some(&storage.address), &key, Some(&offline_source), "tiny")
+        .await
+        .context("fetch from storage with registry unavailable")?;
+    ensure!(std::fs::metadata(storage_hit)?.len() == 19_077_344, "storage returned an incomplete artifact");
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn registry_pull_uploads_the_weight_to_the_storage_cache_tier() -> Result<()> {
     use aankh_core::weights::WeightCache;
     use aankh_protocol::SourceSpec;
@@ -1262,6 +1751,19 @@ async fn registry_pull_uploads_the_weight_to_the_storage_cache_tier() -> Result<
     ensure!(
         !cache.dir().join(".uploads").join(weights::safe_key(&content_id(&weight))).exists(),
         "a node cache hit must not re-upload"
+    );
+    cache.put(&content_id(&weight), b"corrupt cached weight")?;
+    let offline_spec = SourceSpec {
+        registry: "http://127.0.0.1:1".to_owned(),
+        ..spec.clone()
+    };
+    weights::ensure_weight(&cache, Some(&outbox), Some(&storage.address), &key, Some(&offline_spec), "tier-model")
+        .await
+        .context("repair cache from storage")?;
+    ensure!(std::fs::read(&path)? == weight, "storage must replace corrupted cached bytes");
+    ensure!(
+        !cache.dir().join(".uploads").join(weights::safe_key(&content_id(&weight))).exists(),
+        "a storage repair must not queue another upload"
     );
     let mut client = raw_client(&storage.address, &key).await?;
     request(

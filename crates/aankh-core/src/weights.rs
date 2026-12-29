@@ -377,10 +377,14 @@ pub async fn ensure_weight(
     let content_id = spec.content_id().context("weight source requires a lowercase SHA-256 digest")?;
     let path = cache.path_for(&content_id);
     if tokio::fs::try_exists(&path).await.context("inspect the weight cache")? {
-        let size_bytes = verify_weight(spec, &path).await.context("verify cached weight")?;
-        touch(&path)?;
-        debug!(model, size_bytes, "weight cache hit");
-        return Ok(path);
+        match verify_weight(spec, &path).await {
+            Ok(size_bytes) => {
+                touch(&path)?;
+                debug!(model, size_bytes, "weight cache hit");
+                return Ok(path);
+            }
+            Err(error) => debug!(%error, model, "cached weight failed verification; fetching a replacement"),
+        }
     }
     let _ = cache.evict()?;
     let staging = cache.dir().join(format!(
