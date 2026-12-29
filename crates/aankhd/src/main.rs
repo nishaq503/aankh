@@ -1,6 +1,7 @@
 mod admin;
 mod hitl;
 mod install;
+mod join;
 mod lab;
 mod promote;
 mod run;
@@ -33,6 +34,10 @@ pub enum Command {
     Revoke(admin::RevokeOptions),
     #[command(about = "List the hub roster")]
     Roster(admin::RosterOptions),
+    #[command(
+        about = "Manually register this node against a hub address: persist hub_address and register now, bypassing discovery (last-resort re-registration)"
+    )]
+    Join(join::JoinOptions),
     #[command(about = "Author the hub lab config: tier set and role mappings (run on the hub machine)")]
     Lab(lab::LabOptions),
     #[command(about = "Submit and inspect workflows on the hub (run on the hub machine)")]
@@ -58,6 +63,7 @@ fn main() -> anyhow::Result<()> {
         .init();
     match cli.command {
         Command::Run(args) => runtime()?.block_on(run::cmd(&args)),
+        Command::Join(args) => runtime()?.block_on(join::cmd(&args)),
         Command::Admit(args) => runtime()?.block_on(admin::admit(&args)),
         Command::Revoke(args) => runtime()?.block_on(admin::revoke(&args)),
         Command::Roster(args) => admin::roster(&args),

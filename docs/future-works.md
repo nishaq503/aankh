@@ -97,6 +97,7 @@ Deferred work gathered from v0.1 planning. An item lands here when a v0.1 decisi
 - **Admission address has no cockpit field.** The peer address is operator-supplied via `aankhd admit --address`; the cockpit admit form has no field for it yet (rides a later UI ticket). Origin: [issue #48](https://github.com/nishaq503/aankh/issues/48), 2026-12-29.
 
 - **Join resolution limits.** JoinRetry re-dials inline in the session loop (up to the handshake timeout per failed peer, the same shape as the fan-out delay above), and the proceed-degraded decision is in-memory only — a daemon restart re-runs the fan-out and re-reports, so the cockpit alert reappears. Persisting the decision or backgrounding the retry rides connection churn becoming a problem. Origin: [issue #49](https://github.com/nishaq503/aankh/issues/49), 2026-12-29.
+- **Manual join rewrites aankh.toml wholesale.** `aankhd join` persists hub_address by round-tripping the file through `toml::Value`, so comments and key order inside aankh.toml are lost on rewrite. Switch to surgical line editing (or toml_edit) if operators start annotating the config. Origin: [issue #50](https://github.com/nishaq503/aankh/issues/50), 2026-12-29.
 
 ## Adding items
 

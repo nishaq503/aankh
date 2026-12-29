@@ -337,6 +337,15 @@ pub async fn run(config: NodeClientConfig, state: Arc<NodeState>, outbox: Arc<Ou
     }
 }
 
+pub async fn register(config: &NodeClientConfig, hub_address: &str) -> Result<(u64, usize)> {
+    let (_, _, frame) = handshake(hub_address, config, tls::HANDSHAKE_TIMEOUT).await?;
+    match frame.payload {
+        Message::Welcome(Welcome { roster }) => Ok((frame.epoch, roster.len())),
+        Message::Refused(refused) => anyhow::bail!("hub refused the manual join: {}", refused.code),
+        other => anyhow::bail!("hub sent {other:?} instead of a welcome"),
+    }
+}
+
 async fn discover_hub(config: &NodeClientConfig) -> Result<Option<HubRecord>> {
     match &config.storage_address {
         Some(storage_address) => storage::discover(storage_address, &config.node_key, storage::CLIENT_TIMEOUT).await,

@@ -36,6 +36,25 @@ fn free_port() -> Result<u16> {
     Ok(port)
 }
 
+fn wait_until(mut condition: impl FnMut() -> bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if condition() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+fn wait_port(port: u16) -> Result<()> {
+    ensure!(
+        wait_until(|| TcpStream::connect(("127.0.0.1", port)).is_ok(), WAIT_TIMEOUT),
+        "aankhd never listened on port {port}"
+    );
+    Ok(())
+}
+
 struct HubRig {
     data_dir: PathBuf,
     hub_key_path: PathBuf,
@@ -608,6 +627,310 @@ async fn promote_cli_moves_the_hub_capability() -> Result<()> {
     }
     ensure!(stopped, "the old hub wire must stop serving after demotion");
 
+    drop(old_daemon);
+    storage_task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn manual_join_persists_the_hub_address_and_registers() -> Result<()> {
+    use std::sync::Arc;
+
+    use aankh_core::wire::storage;
+    use tokio::net::TcpListener;
+
+    let rig = HubRig::start("manual-join")?;
+    let hub_address = rig.hub_address()?;
+    let root = scratch_dir("manual-join-node")?;
+    let node_key_path = root.join("node-key");
+    let node_key = NodeKey::generate();
+    node_key.save(&node_key_path).context("save node key")?;
+
+    let status = rig
+        .command(&["admit", "--public-key", &node_key.public_hex(), "--name", "joiner"])?
+        .status()
+        .context("run admit")?;
+    ensure!(status.success(), "admit failed: {status}");
+
+    let storage_dir = root.join("storage");
+    std::fs::create_dir_all(&storage_dir).context("create storage dir")?;
+    let storage_key = NodeKey::generate();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("bind storage")?;
+    let storage_port = listener.local_addr().context("storage port")?.port();
+    let storage_address = tls::format_address(&format!("127.0.0.1:{storage_port}"), &storage_key.public_hex());
+    let storage_store = Arc::new(storage::StorageStore::open(&storage::db_path(&storage_dir)).context("open storage")?);
+    let storage_task = {
+        let storage_key = storage_key.clone();
+        tokio::spawn(async move {
+            let _ = storage::serve(listener, storage_store, &storage_key).await;
+        })
+    };
+
+    let config_path = root.join("aankh.toml");
+    std::fs::write(&config_path, format!("[node]\nstorage = \"{storage_address}\"\nname = \"joiner\"\n")).context("write node config")?;
+
+    let status = Command::new(AANKHD_BIN)
+        .args([
+            "join",
+            "--hub",
+            &hub_address,
+            "--config",
+            config_path.to_str().context("config path")?,
+            "--key-file",
+            node_key_path.to_str().context("key path")?,
+        ])
+        .status()
+        .context("run join")?;
+    ensure!(
+        status.success(),
+        "manual join must register against the explicit hub address with empty discovery: {status}"
+    );
+
+    let text = std::fs::read_to_string(&config_path).context("read node config")?;
+    ensure!(
+        text.contains(&format!("hub = \"{hub_address}\"")),
+        "the hub address must be persisted into aankh.toml: {text}"
+    );
+    let loaded = aankh_core::config::load(&config_path).context("reload the rewritten config")?;
+    ensure!(
+        loaded.node.hub.as_deref() == Some(hub_address.as_str()),
+        "the persisted hub address must parse back: {:?}",
+        loaded.node.hub
+    );
+
+    storage_task.abort();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn discover_after_session_overwrites_a_manually_joined_address() -> Result<()> {
+    use std::sync::Arc;
+
+    use aankh_core::promotion::HubClaim;
+    use aankh_core::promotion::epoch_path;
+    use aankh_core::promotion::read_last_epoch;
+    use aankh_core::promotion::save_claim;
+    use aankh_core::roster::RosterStore;
+    use aankh_core::wire::storage;
+    use aankh_protocol::HubRecord;
+    use tokio::net::TcpListener;
+
+    let root = scratch_dir("self-heal")?;
+    let storage_dir = root.join("storage");
+    std::fs::create_dir_all(&storage_dir).context("create storage dir")?;
+    let store = Arc::new(storage::StorageStore::open(&storage::db_path(&storage_dir)).context("open storage")?);
+    let old_key = NodeKey::generate();
+    let new_key = NodeKey::generate();
+    let node_key = NodeKey::generate();
+    let old_port = free_port().context("free port for the old hub")?;
+    let new_port = free_port().context("free port for the new hub")?;
+    let storage_key = NodeKey::generate();
+    let (storage_address, storage_task) = {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.context("bind storage")?;
+        let port = listener.local_addr().context("storage port")?.port();
+        let serve_key = storage_key.clone();
+        let serve_store = Arc::clone(&store);
+        let task = tokio::spawn(async move {
+            let _ = storage::serve(listener, serve_store, &serve_key).await;
+        });
+        (tls::format_address(&format!("127.0.0.1:{port}"), &storage_key.public_hex()), task)
+    };
+    let old_address = tls::format_address(&format!("127.0.0.1:{old_port}"), &old_key.public_hex());
+    let new_address = tls::format_address(&format!("127.0.0.1:{new_port}"), &new_key.public_hex());
+    store.set_hub_ids([old_key.node_id(), new_key.node_id()]);
+    store
+        .set_roster(&[
+            roster_entry(&old_key, "old-hub"),
+            roster_entry(&new_key, "new-hub"),
+            roster_entry(&node_key, "joiner"),
+        ])
+        .context("seed storage roster")?;
+
+    let old_data = root.join("old/var/lib/aankh");
+    std::fs::create_dir_all(&old_data).context("create old data dir")?;
+    let old_key_path = root.join("old/node-key");
+    old_key.save(&old_key_path).context("save old key")?;
+    {
+        let roster = RosterStore::open(&aankh_core::roster::db_path(&old_data)).context("open old roster")?;
+        roster.admit(&roster_entry(&old_key, "old-hub")).context("admit old hub")?;
+        roster.admit(&roster_entry(&node_key, "joiner")).context("admit joiner")?;
+        roster
+            .admit(&roster_entry(&new_key, "new-hub"))
+            .context("admit the promotion candidate to the old hub")?;
+    }
+    {
+        let hub_state = HubState::open(&db_path(&old_data)).context("open old hub state")?;
+        hub_state
+            .record_admission(&roster_entry(&old_key, "old-hub"))
+            .context("record old hub admission")?;
+        hub_state
+            .record_admission(&roster_entry(&new_key, "new-hub"))
+            .context("record the promotion candidate on the old hub")?;
+        hub_state
+            .record_admission(&roster_entry(&node_key, "joiner"))
+            .context("record joiner admission")?;
+    }
+    save_claim(
+        &old_data,
+        &HubClaim {
+            node_id: old_key.node_id(),
+            address: old_address.clone(),
+            epoch: 1,
+        },
+    )
+    .context("save old claim")?;
+    let old_config = root.join("old/aankh.toml");
+    std::fs::write(
+        &old_config,
+        format!("[node]\nstorage = \"{storage_address}\"\nname = \"old-hub\"\n\n[hub]\nbind = \"127.0.0.1:{old_port}\"\n"),
+    )
+    .context("write old config")?;
+    store
+        .set_hub_record(&HubRecord {
+            node_id: old_key.node_id(),
+            address: old_address.clone(),
+            epoch: 1,
+        })
+        .context("seed hub record")?;
+    let old_daemon = DaemonGuard(Some(
+        Command::new(AANKHD_BIN)
+            .args([
+                "run",
+                "--config",
+                old_config.to_str().context("old config path")?,
+                "--key-file",
+                old_key_path.to_str().context("old key path")?,
+                "--data-dir",
+                old_data.to_str().context("old data path")?,
+                "--env-file",
+                root.join("old/aankh.env").to_str().context("old env path")?,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawn old hub daemon")?,
+    ));
+    wait_port(old_port)?;
+
+    let new_data = root.join("new/var/lib/aankh");
+    std::fs::create_dir_all(&new_data).context("create new data dir")?;
+    let new_key_path = root.join("new/node-key");
+    new_key.save(&new_key_path).context("save new key")?;
+    {
+        let roster = RosterStore::open(&aankh_core::roster::db_path(&new_data)).context("open new roster")?;
+        roster.admit(&roster_entry(&new_key, "new-hub")).context("admit new hub")?;
+        roster.admit(&roster_entry(&node_key, "joiner")).context("admit joiner to the new hub")?;
+    }
+    {
+        let hub_state = HubState::open(&db_path(&new_data)).context("open new hub state")?;
+        hub_state
+            .record_admission(&roster_entry(&new_key, "new-hub"))
+            .context("record new hub admission")?;
+        hub_state
+            .record_admission(&roster_entry(&node_key, "joiner"))
+            .context("record joiner admission on the new hub")?;
+    }
+    save_claim(
+        &new_data,
+        &HubClaim {
+            node_id: new_key.node_id(),
+            address: new_address.clone(),
+            epoch: 2,
+        },
+    )
+    .context("save new claim")?;
+    let new_config = root.join("new/aankh.toml");
+    std::fs::write(
+        &new_config,
+        format!("[node]\nstorage = \"{storage_address}\"\nname = \"new-hub\"\n\n[hub]\nbind = \"127.0.0.1:{new_port}\"\n"),
+    )
+    .context("write new config")?;
+    let new_daemon = DaemonGuard(Some(
+        Command::new(AANKHD_BIN)
+            .args([
+                "run",
+                "--config",
+                new_config.to_str().context("new config path")?,
+                "--key-file",
+                new_key_path.to_str().context("new key path")?,
+                "--data-dir",
+                new_data.to_str().context("new data path")?,
+                "--env-file",
+                root.join("new/aankh.env").to_str().context("new env path")?,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawn new hub daemon")?,
+    ));
+
+    let node_data = root.join("node/var/lib/aankh");
+    std::fs::create_dir_all(&node_data).context("create node data dir")?;
+    let node_key_path = root.join("node/node-key");
+    node_key.save(&node_key_path).context("save node key")?;
+    let node_config = root.join("node/aankh.toml");
+    std::fs::write(&node_config, format!("[node]\nstorage = \"{storage_address}\"\nname = \"joiner\"\n")).context("write node config")?;
+
+    let status = Command::new(AANKHD_BIN)
+        .args([
+            "join",
+            "--hub",
+            &old_address,
+            "--config",
+            node_config.to_str().context("node config path")?,
+            "--key-file",
+            node_key_path.to_str().context("node key path")?,
+        ])
+        .status()
+        .context("run manual join")?;
+    ensure!(status.success(), "manual join against the old hub must succeed: {status}");
+
+    let node_daemon = DaemonGuard(Some(
+        Command::new(AANKHD_BIN)
+            .args([
+                "run",
+                "--config",
+                node_config.to_str().context("node config path")?,
+                "--key-file",
+                node_key_path.to_str().context("node key path")?,
+                "--data-dir",
+                node_data.to_str().context("node data path")?,
+                "--env-file",
+                root.join("node/aankh.env").to_str().context("node env path")?,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("spawn node daemon")?,
+    ));
+
+    let epoch_file = epoch_path(&node_data);
+    ensure!(
+        wait_until(|| read_last_epoch(&epoch_file).unwrap_or(0) == 1, WAIT_TIMEOUT),
+        "the node never established its first session with the manually joined hub"
+    );
+
+    store
+        .set_hub_record(&HubRecord {
+            node_id: new_key.node_id(),
+            address: new_address.clone(),
+            epoch: 2,
+        })
+        .context("move the current-hub record to the promoted hub")?;
+
+    ensure!(
+        wait_until(|| read_last_epoch(&epoch_file).unwrap_or(0) == 2, WAIT_TIMEOUT),
+        "the node never re-registered against the promoted hub after storage discovery redirected it"
+    );
+
+    let text = std::fs::read_to_string(&node_config).context("read node config")?;
+    ensure!(
+        text.contains(&format!("hub = \"{old_address}\"")),
+        "the self-heal is in-memory only; the stale explicit address must remain on disk: {text}"
+    );
+
+    drop(node_daemon);
+    drop(new_daemon);
     drop(old_daemon);
     storage_task.abort();
     Ok(())
