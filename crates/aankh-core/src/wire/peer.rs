@@ -67,9 +67,13 @@ async fn serve_loop(listener: TcpListener, acceptor: TlsAcceptor, roster: Arc<Ro
 }
 
 async fn confirm_session(stream: TcpStream, acceptor: TlsAcceptor, roster: Arc<RosterStore>, node_id: String, peer: SocketAddr) -> Result<()> {
-    let mut ws = tokio::time::timeout(tls::HANDSHAKE_TIMEOUT, tls::accept(&acceptor, stream, None))
+    tokio::time::timeout(tls::HANDSHAKE_TIMEOUT, confirm_exchange(stream, acceptor, roster, node_id, peer))
         .await
-        .context("peer handshake timed out")??;
+        .context("peer confirmation exchange timed out")?
+}
+
+async fn confirm_exchange(stream: TcpStream, acceptor: TlsAcceptor, roster: Arc<RosterStore>, node_id: String, peer: SocketAddr) -> Result<()> {
+    let mut ws = tls::accept(&acceptor, stream, None).await?;
     let mut seq = SeqState::default();
     let Some(hello_envelope) = recv_envelope(&mut ws).await.context("read peer hello")? else {
         refuse(&mut ws, &node_id, &mut seq, RefusalCode::ProtocolViolation).await;
@@ -127,10 +131,15 @@ where
 
 pub async fn confirm(entry: &RosterEntry, key: &NodeKey, name: Option<&str>, tags: &[String], timeout: Duration) -> PeerConfirmStatus {
     let node_id = entry.node_id.clone();
-    let outcome = match confirm_inner(entry, key, name, tags, timeout).await {
-        Ok(outcome) => outcome,
-        Err(error) => {
+    let dial = tokio::time::timeout(timeout, confirm_inner(entry, key, name, tags)).await;
+    let outcome = match dial {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(error)) => {
             debug!(%error, node_id = %node_id, "peer confirmation did not complete");
+            PeerConfirmOutcome::Unreachable
+        }
+        Err(_) => {
+            debug!(node_id = %node_id, "peer confirmation timed out");
             PeerConfirmOutcome::Unreachable
         }
     };
@@ -142,16 +151,14 @@ pub async fn confirm_all(entries: &[RosterEntry], key: &NodeKey, name: Option<&s
     futures_util::future::join_all(dials).await
 }
 
-async fn confirm_inner(entry: &RosterEntry, key: &NodeKey, name: Option<&str>, tags: &[String], timeout: Duration) -> Result<PeerConfirmOutcome> {
+async fn confirm_inner(entry: &RosterEntry, key: &NodeKey, name: Option<&str>, tags: &[String]) -> Result<PeerConfirmOutcome> {
     let address = entry.address.as_deref().context("roster entry carries no dial address")?;
     let pinned = tls::parse_address(address)?;
     anyhow::ensure!(
         aankh_protocol::hex::encode(&pinned.public_key) == entry.public_key,
         "peer dial address does not pin the roster key"
     );
-    let mut ws = tokio::time::timeout(timeout, tls::connect(address, None))
-        .await
-        .context("peer dial timed out")??;
+    let mut ws = tls::connect(address, None).await?;
     let self_node_id = key.node_id();
     let mut seq = SeqState::default();
     let mut hello = Hello {

@@ -43,10 +43,12 @@ use aankh_protocol::Envelope;
 use aankh_protocol::Hello;
 use aankh_protocol::HubRecord;
 use aankh_protocol::JoinAction;
+use aankh_protocol::JoinReport;
 use aankh_protocol::JoinResolve;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::PeerConfirmOutcome;
+use aankh_protocol::PeerConfirmStatus;
 use aankh_protocol::RefusalCode;
 use aankh_protocol::Revoke;
 use aankh_protocol::Role;
@@ -2209,6 +2211,21 @@ async fn revocation_between_challenge_and_auth_denies_the_session() -> Result<()
     Ok(())
 }
 
+async fn next_join_report<S>(ws: &mut WebSocketStream<S>) -> Result<JoinReport>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio::time::timeout(TEST_TIMEOUT, async {
+        loop {
+            if let Message::JoinReport(report) = recv_frame(ws).await? {
+                return Ok(report);
+            }
+        }
+    })
+    .await
+    .context("timed out waiting for a join report")?
+}
+
 #[tokio::test]
 async fn join_fanout_confirms_every_peer_and_reports_to_the_cockpit() -> Result<()> {
     let root = scratch_dir("join-confirm")?;
@@ -2268,12 +2285,8 @@ async fn join_fanout_confirms_every_peer_and_reports_to_the_cockpit() -> Result<
         "peer outcomes: {report:?}"
     );
 
-    let reported = loop {
-        match recv_frame(&mut ws).await? {
-            Message::JoinReport(candidate) if candidate.node_id == joiner_id => break candidate,
-            _ => {}
-        }
-    };
+    let reported = next_join_report(&mut ws).await?;
+    ensure!(reported.node_id == joiner_id, "cockpit report identity: {reported:?}");
     ensure!(reported.peers.len() == 2, "cockpit peer statuses: {reported:?}");
     ensure!(
         reported.peers.iter().all(|peer| peer.outcome == PeerConfirmOutcome::Confirmed),
@@ -2340,11 +2353,38 @@ async fn peer_channel_refuses_a_key_outside_the_roster() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn peer_confirmation_times_out_when_a_dialer_goes_silent() -> Result<()> {
+    let port = free_port()?;
+    let peer_key = NodeKey::generate();
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind silent peer")?;
+    let acceptor = tls::acceptor(&peer_key).context("build silent peer acceptor")?;
+    tokio::spawn(async move {
+        while let Ok((stream, _peer)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut ws) = tls::accept(&acceptor, stream, None).await {
+                    while ws.next().await.is_some() {}
+                }
+            });
+        }
+    });
+    let address = tls::format_address(&format!("127.0.0.1:{port}"), &peer_key.public_hex());
+    let target = entry_at(&peer_key, "silent-peer", &address);
+    let status = wire::peer::confirm(&target, &NodeKey::generate(), Some("joiner"), &[], Duration::from_millis(500)).await;
+    ensure!(
+        status.outcome == PeerConfirmOutcome::Unreachable,
+        "a peer that completes TLS but never answers must time out: {status:?}"
+    );
+    Ok(())
+}
+
 struct JoinFailureFixture {
     roster: Arc<RosterStore>,
     hub_state: Arc<HubState>,
     hub_address: String,
     peer2_key: NodeKey,
+    peer2_port: u16,
     joiner_key: NodeKey,
     cockpit_key: NodeKey,
 }
@@ -2360,7 +2400,8 @@ async fn join_failure_fixture(name: &str) -> Result<JoinFailureFixture> {
     let cockpit_key = NodeKey::generate();
     roster.admit(&operator_entry(&hub_key, "hub-rig")).context("self-admit hub")?;
     let (peer1_address, _peer1) = start_peer(Arc::clone(&roster), &peer1_key).await?;
-    let dead_address = tls::format_address(&format!("127.0.0.1:{}", free_port()?), &peer2_key.public_hex());
+    let peer2_port = free_port()?;
+    let dead_address = tls::format_address(&format!("127.0.0.1:{peer2_port}"), &peer2_key.public_hex());
     roster.admit(&entry_at(&peer1_key, "peer-1", &peer1_address)).context("admit peer-1")?;
     roster.admit(&entry_at(&peer2_key, "peer-2", &dead_address)).context("admit peer-2")?;
     roster.admit(&entry(&joiner_key, "joiner")).context("admit joiner")?;
@@ -2371,6 +2412,7 @@ async fn join_failure_fixture(name: &str) -> Result<JoinFailureFixture> {
         hub_state,
         hub_address,
         peer2_key,
+        peer2_port,
         joiner_key,
         cockpit_key,
     })
@@ -2435,6 +2477,12 @@ async fn join_proceed_degraded_completes_the_join_and_keeps_the_unreachable_mark
     let (mut ws, mut seq) = connect_peer(&fixture.hub_address, &fixture.cockpit_key, true).await?;
     let (state, _outgoing) = spawn_joined_node(&fixture.hub_address, fixture.joiner_key.clone()).await?;
     ensure!(!state.join_complete(), "a down peer must block join completion");
+    let initial = next_join_report(&mut ws).await?;
+    ensure!(initial.node_id == joiner_id, "report identity: {initial:?}");
+    ensure!(
+        initial.peers.iter().any(|peer| peer.outcome == PeerConfirmOutcome::Unreachable),
+        "the initial report must carry the unreachable mark: {initial:?}"
+    );
     send_frame(
         &mut ws,
         &mut seq,
@@ -2453,16 +2501,29 @@ async fn join_proceed_degraded_completes_the_join_and_keeps_the_unreachable_mark
         peer2.is_some_and(|peer| peer.outcome == PeerConfirmOutcome::Unreachable),
         "the failed peer must stay marked unreachable: {report:?}"
     );
-    let marked = loop {
-        match recv_frame(&mut ws).await? {
-            Message::JoinReport(candidate) if candidate.node_id == joiner_id => break candidate,
-            _ => {}
-        }
-    };
+    let listener = TcpListener::bind(("127.0.0.1", fixture.peer2_port)).await.context("bind recovered peer")?;
+    let serve_roster = Arc::clone(&fixture.roster);
+    let serve_key = fixture.peer2_key.clone();
+    tokio::spawn(async move {
+        let _ = wire::peer::serve(listener, serve_roster, &serve_key).await;
+    });
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &fixture.cockpit_key.node_id(),
+        Message::JoinResolve(JoinResolve {
+            node_id: joiner_id.clone(),
+            action: JoinAction::Retry,
+        }),
+    )
+    .await?;
+    let repaired = next_join_report(&mut ws).await?;
+    ensure!(repaired.node_id == joiner_id, "repaired report identity: {repaired:?}");
     ensure!(
-        marked.peers.iter().any(|peer| peer.outcome == PeerConfirmOutcome::Unreachable),
-        "the cockpit alert must carry the unreachable mark: {marked:?}"
+        repaired.peers.iter().all(|peer| peer.outcome == PeerConfirmOutcome::Confirmed),
+        "a successful retry must re-report every peer as confirmed: {repaired:?}"
     );
+    ensure!(state.join_complete(), "join must stay complete after the repair");
     Ok(())
 }
 
@@ -2539,6 +2600,85 @@ async fn join_retry_reconfirms_a_peer_that_recovered() -> Result<()> {
     ensure!(
         re_reported.peers.iter().all(|peer| peer.outcome == PeerConfirmOutcome::Confirmed),
         "the cockpit must receive the repaired report: {re_reported:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_report_claiming_another_node_is_dropped_before_viewers() -> Result<()> {
+    let root = scratch_dir("join-report-forge")?;
+    let roster = open_roster(&root)?;
+    let hub_key = NodeKey::generate();
+    let sender_key = NodeKey::generate();
+    let sender_id = sender_key.node_id();
+    let victim_key = NodeKey::generate();
+    let victim_id = victim_key.node_id();
+    let cockpit_key = NodeKey::generate();
+    roster.admit(&operator_entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    roster.admit(&entry(&sender_key, "sender")).context("admit sender")?;
+    roster.admit(&entry(&victim_key, "victim")).context("admit victim")?;
+    roster.admit(&operator_entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
+    let hub_address = start_hub(Arc::clone(&roster), &hub_key, open_hub_state(&root)?).await?;
+    let (mut viewer, _) = connect_peer(&hub_address, &cockpit_key, true).await?;
+    let (mut node, mut node_seq) = connect_peer(&hub_address, &sender_key, false).await?;
+    let forged = JoinReport {
+        node_id: victim_id.clone(),
+        peers: vec![PeerConfirmStatus {
+            node_id: victim_id.clone(),
+            outcome: PeerConfirmOutcome::Confirmed,
+        }],
+    };
+    send_frame(&mut node, &mut node_seq, &sender_id, Message::JoinReport(forged)).await?;
+    let genuine = JoinReport {
+        node_id: sender_id.clone(),
+        peers: vec![PeerConfirmStatus {
+            node_id: victim_id,
+            outcome: PeerConfirmOutcome::Unreachable,
+        }],
+    };
+    send_frame(&mut node, &mut node_seq, &sender_id, Message::JoinReport(genuine)).await?;
+    let first = next_join_report(&mut viewer).await?;
+    ensure!(first.node_id == sender_id, "a forged report must never reach the viewers: {first:?}");
+    ensure!(
+        first.peers.iter().all(|peer| peer.outcome == PeerConfirmOutcome::Unreachable),
+        "the forwarded report must be the sender's own: {first:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoking_a_node_purges_its_buffered_dispatches() -> Result<()> {
+    let root = scratch_dir("revoke-purge")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let worker_key = NodeKey::generate();
+    let worker_id = worker_key.node_id();
+    let operator_key = NodeKey::generate();
+    roster.admit(&operator_entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    roster.admit(&entry(&worker_key, "worker")).context("admit worker")?;
+    roster.admit(&operator_entry(&operator_key, "operator")).context("admit operator")?;
+    let hub_address = start_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
+    let dispatch = StepDispatch {
+        run_id: "run-1".to_owned(),
+        step_id: "step-1".to_owned(),
+        attempt: 1,
+        dispatch_id: "dispatch-1".to_owned(),
+        prompt: "work".to_owned(),
+        context: None,
+        model: None,
+        engine: None,
+        source: None,
+    };
+    hub_state.buffer_dispatch(&worker_id, &dispatch)?;
+    let key = ("run-1".to_owned(), "step-1".to_owned());
+    ensure!(hub_state.buffered_dispatch_keys()?.contains(&key), "the dispatch must start buffered");
+    let (mut ws, mut seq) = connect_peer(&hub_address, &operator_key, false).await?;
+    send_frame(&mut ws, &mut seq, &operator_key.node_id(), Message::Revoke(Revoke { node_id: worker_id })).await?;
+    let purged = wait_until(|| hub_state.buffered_dispatch_keys().is_ok_and(|keys| !keys.contains(&key)), TEST_TIMEOUT).await;
+    ensure!(
+        purged,
+        "revoking a node must purge its buffered dispatches; otherwise its steps stay orphan-exempt forever"
     );
     Ok(())
 }

@@ -886,6 +886,13 @@ impl HubState {
             .collect()
     }
 
+    pub fn purge_buffered_dispatches(&self, node_id: &str) -> Result<()> {
+        let conn = lock(&self.conn);
+        conn.execute("DELETE FROM buffered_dispatch WHERE node_id = ?1", params![node_id])
+            .with_context(|| format!("purge buffered dispatches for {node_id}"))?;
+        Ok(())
+    }
+
     pub fn buffered_dispatch_keys(&self) -> Result<HashSet<(String, String)>> {
         let conn = lock(&self.conn);
         let mut stmt = conn

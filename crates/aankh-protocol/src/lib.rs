@@ -247,6 +247,7 @@ pub struct PeerConfirmStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PeerConfirmOutcome {
     Confirmed,
     Unreachable,
@@ -881,6 +882,33 @@ mod tests {
             let Ok(parsed) = parsed else { return };
             assert_eq!(parsed, envelope);
         }
+    }
+
+    #[test]
+    fn peer_confirm_outcome_wire_shape_is_snake_case() {
+        let outcomes = [
+            (PeerConfirmOutcome::Confirmed, "\"confirmed\""),
+            (PeerConfirmOutcome::Unreachable, "\"unreachable\""),
+            (PeerConfirmOutcome::Refused(RefusalCode::NotAdmitted), "{\"refused\":\"not_admitted\"}"),
+        ];
+        for (outcome, expected) in outcomes {
+            let text = serde_json::to_string(&outcome);
+            assert!(text.is_ok(), "{text:?}");
+            assert_eq!(text.unwrap_or_default(), expected);
+            let parsed: Result<PeerConfirmOutcome, _> = serde_json::from_str(expected);
+            assert_eq!(parsed.ok(), Some(outcome));
+        }
+        let report: Result<JoinReport, _> = serde_json::from_str(r#"{"node_id":"joiner","peers":[{"node_id":"peer-a","outcome":{"refused":"not_admitted"}}]}"#);
+        assert_eq!(
+            report.ok(),
+            Some(JoinReport {
+                node_id: "joiner".to_owned(),
+                peers: vec![PeerConfirmStatus {
+                    node_id: "peer-a".to_owned(),
+                    outcome: PeerConfirmOutcome::Refused(RefusalCode::NotAdmitted),
+                }],
+            })
+        );
     }
 
     #[test]

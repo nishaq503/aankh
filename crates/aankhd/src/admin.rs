@@ -12,6 +12,7 @@ use aankh_core::identity::NodeKey;
 use aankh_core::promotion;
 use aankh_core::roster::RosterStore;
 use aankh_core::roster::db_path;
+use aankh_core::wire;
 use aankh_core::wire::admin::AdminOutcome;
 use aankh_core::wire::admin::run_admin;
 use aankh_protocol::derive_node_id;
@@ -62,6 +63,9 @@ pub struct RosterOptions {
 }
 
 pub async fn admit(opts: &AdmitOptions) -> Result<()> {
+    if let Some(address) = opts.address.as_deref() {
+        wire::tls::parse_address(address).context("parse the node wire address")?;
+    }
     let key = NodeKey::load(&opts.key_file).with_context(|| format!("load node key {}", opts.key_file.display()))?;
     let hub_address = resolve_hub_address(opts.hub.as_deref(), &opts.config, &key)?;
     let node_id = derive_node_id(&decode_public_key(&opts.public_key)?);

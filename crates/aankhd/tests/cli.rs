@@ -250,6 +250,21 @@ fn admit_against_a_dead_hub_fails() -> Result<()> {
 }
 
 #[test]
+fn admit_rejects_a_malformed_node_address() -> Result<()> {
+    let rig = HubRig::start("bad-address")?;
+    let newcomer = NodeKey::generate();
+    let newcomer_id = newcomer.node_id();
+    let status = rig
+        .command(&["admit", "--public-key", &newcomer.public_hex(), "--address", "not-an-address"])?
+        .status()
+        .context("run admit")?;
+    ensure!(!status.success(), "admit with a malformed --address must fail");
+    let listing = rig.roster_output()?;
+    ensure!(!listing.contains(&newcomer_id), "the malformed admission must not reach the roster: {listing}");
+    Ok(())
+}
+
+#[test]
 fn hub_registry_holds_self_admission() -> Result<()> {
     let rig = HubRig::start("registry")?;
     let hub_key = NodeKey::load(&rig.hub_key_path).context("load hub key")?;

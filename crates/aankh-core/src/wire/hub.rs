@@ -756,6 +756,9 @@ where
                     if let Err(error) = ctx.hub_state.record_revocation(&revoke.node_id) {
                         error!(%error, node_id = %revoke.node_id, "registry revocation mirror failed");
                     }
+                    if let Err(error) = ctx.hub_state.purge_buffered_dispatches(&revoke.node_id) {
+                        error!(%error, node_id = %revoke.node_id, "buffered dispatch purge failed");
+                    }
                     ctx.changed.notify_waiters();
                     info!(node_id = %revoke.node_id, "roster revocation");
                     let revoked = revoke.node_id.clone();
@@ -1029,6 +1032,10 @@ where
             }
         },
         Message::JoinReport(report) if !viewer => {
+            if report.node_id != node_id {
+                warn!(reported = %report.node_id, sender = %node_id, "join report identity mismatch; dropping");
+                return true;
+            }
             let failed = report.peers.iter().filter(|peer| peer.outcome != PeerConfirmOutcome::Confirmed).count();
             info!(node_id = %report.node_id, failed, "join peer confirmation report received");
             let handles = lock(&ctx.handles);
