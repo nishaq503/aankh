@@ -729,7 +729,7 @@ impl RunEngine {
         for (run_id, step_id) in due {
             self.dispatch_due(&mut inner, &run_id, &step_id);
         }
-        let orphans: Vec<(String, String, String)> = {
+        let mut orphans: Vec<(String, String, String)> = {
             let mut orphans = Vec::new();
             for (run_id, run) in &inner.runs {
                 if run.state.is_terminal() {
@@ -746,6 +746,16 @@ impl RunEngine {
             }
             orphans
         };
+        if !orphans.is_empty() {
+            let buffered = match self.hub_state.buffered_dispatch_keys() {
+                Ok(keys) => keys,
+                Err(error) => {
+                    warn!(%error, "buffered dispatch scan failed");
+                    HashSet::new()
+                }
+            };
+            orphans.retain(|(_, run_id, step_id)| !buffered.contains(&(run_id.clone(), step_id.clone())));
+        }
         for (node_id, run_id, step_id) in orphans {
             self.orphan_step(&mut inner, &node_id, &run_id, &step_id);
         }

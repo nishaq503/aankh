@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -35,6 +36,7 @@ use crate::telemetry::SeriesRow;
 use aankh_protocol::Role;
 use aankh_protocol::RosterEntry;
 use aankh_protocol::SourceSpec;
+use aankh_protocol::StepDispatch;
 use aankh_protocol::telemetry::HighWaterMark;
 use aankh_protocol::telemetry::SamplePayload;
 
@@ -127,6 +129,13 @@ CREATE TABLE IF NOT EXISTS workflow_defs (
     definition TEXT NOT NULL,
     created_ms INTEGER NOT NULL,
     updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS buffered_dispatch (
+    seq INTEGER PRIMARY KEY,
+    node_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    step_id TEXT NOT NULL,
+    frame TEXT NOT NULL
 );
 ";
 
@@ -843,6 +852,51 @@ impl HubState {
         conn.execute("DELETE FROM run_steps WHERE run_id = ?1 AND step_id = ?2", params![run_id, step_id])
             .with_context(|| format!("delete step {step_id} of run {run_id}"))?;
         Ok(())
+    }
+
+    pub fn buffer_dispatch(&self, node_id: &str, dispatch: &StepDispatch) -> Result<()> {
+        let frame = serde_json::to_string(dispatch).context("serialize buffered dispatch")?;
+        let conn = lock(&self.conn);
+        conn.execute(
+            "INSERT INTO buffered_dispatch (node_id, run_id, step_id, frame) VALUES (?1, ?2, ?3, ?4)",
+            params![node_id, dispatch.run_id, dispatch.step_id, frame],
+        )
+        .with_context(|| format!("buffer dispatch for {node_id}"))?;
+        Ok(())
+    }
+
+    pub fn take_buffered_dispatches(&self, node_id: &str) -> Result<Vec<StepDispatch>> {
+        let mut conn = lock(&self.conn);
+        let tx = conn.transaction().with_context(|| format!("begin buffered dispatch flush for {node_id}"))?;
+        let frames: Vec<String> = {
+            let mut stmt = tx
+                .prepare("SELECT frame FROM buffered_dispatch WHERE node_id = ?1 ORDER BY seq")
+                .with_context(|| format!("prepare buffered dispatch flush for {node_id}"))?;
+            stmt.query_map(params![node_id], |row| row.get(0))
+                .with_context(|| format!("scan buffered dispatches for {node_id}"))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .with_context(|| format!("read buffered dispatches for {node_id}"))?
+        };
+        tx.execute("DELETE FROM buffered_dispatch WHERE node_id = ?1", params![node_id])
+            .with_context(|| format!("clear buffered dispatches for {node_id}"))?;
+        tx.commit().with_context(|| format!("commit buffered dispatch flush for {node_id}"))?;
+        frames
+            .iter()
+            .map(|frame| serde_json::from_str(frame).context("deserialize buffered dispatch"))
+            .collect()
+    }
+
+    pub fn buffered_dispatch_keys(&self) -> Result<HashSet<(String, String)>> {
+        let conn = lock(&self.conn);
+        let mut stmt = conn
+            .prepare("SELECT run_id, step_id FROM buffered_dispatch")
+            .context("prepare buffered dispatch scan")?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+            .context("scan buffered dispatches")?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .context("read buffered dispatch keys")
+            .map(|keys| keys.into_iter().collect())
     }
 
     pub fn save_workflow_def(&self, name: &str, definition: &str) -> Result<()> {

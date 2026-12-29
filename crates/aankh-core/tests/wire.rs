@@ -2542,3 +2542,274 @@ async fn join_retry_reconfirms_a_peer_that_recovered() -> Result<()> {
     );
     Ok(())
 }
+
+struct DispatchHub {
+    address: String,
+    dispatch_tx: mpsc::Sender<(String, Message)>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    serve: tokio::task::JoinHandle<()>,
+}
+
+async fn start_dispatch_hub(roster: Arc<RosterStore>, hub_key: &NodeKey, hub_state: Arc<HubState>) -> Result<DispatchHub> {
+    let port = free_port()?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind hub listener")?;
+    let identity = hub::HubIdentity {
+        node_id: hub_key.node_id(),
+        epoch: hub::INITIAL_EPOCH,
+        key: hub_key.clone(),
+    };
+    let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
+    let (event_tx, mut event_rx) = mpsc::channel(128);
+    tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let serve = tokio::spawn(async move {
+        let _ = hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx, shutdown_rx).await;
+    });
+    let address = tls::format_address(&format!("127.0.0.1:{port}"), &hub_key.public_hex());
+    Ok(DispatchHub {
+        address,
+        dispatch_tx,
+        shutdown_tx,
+        serve,
+    })
+}
+
+fn buffered_test_dispatch(run_id: &str, step_id: &str, dispatch_id: &str) -> StepDispatch {
+    StepDispatch {
+        run_id: run_id.to_owned(),
+        step_id: step_id.to_owned(),
+        attempt: 1,
+        dispatch_id: dispatch_id.to_owned(),
+        prompt: "Build it.".to_owned(),
+        context: None,
+        model: None,
+        engine: Some("fake-engine".to_owned()),
+        source: None,
+    }
+}
+
+fn seed_dispatched_step(hub_state: &HubState, run_id: &str, step_id: &str, node_id: &str, dispatch_id: &str) -> Result<()> {
+    use aankh_core::run::RunState;
+    use aankh_core::run::StepOrigin;
+    use aankh_core::run::StepRecord;
+    use aankh_core::run::StepState;
+
+    let definition = serde_json::json!({
+        "step": [{ "id": step_id, "kind": "inference", "prompt": "Build it." }],
+        "edge": []
+    })
+    .to_string();
+    let mut record = StepRecord::new(step_id, StepOrigin::Authored);
+    record.state = StepState::Running;
+    record.node_id = Some(node_id.to_owned());
+    record.dispatch_id = Some(dispatch_id.to_owned());
+    record.attempts = 1;
+    hub_state
+        .insert_run(run_id, &definition, RunState::Running)
+        .with_context(|| format!("insert run {run_id}"))?;
+    hub_state
+        .insert_steps(run_id, std::slice::from_ref(&record))
+        .with_context(|| format!("insert steps for {run_id}"))?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dispatch_to_a_disconnected_node_buffers_and_flushes_on_resume() -> Result<()> {
+    let root = scratch_dir("buffer-flush")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let rig_key = NodeKey::generate();
+    let rig_id = rig_key.node_id();
+    roster.admit(&entry(&hub_key, "hub-rig")).context("admit hub")?;
+    roster.admit(&entry(&rig_key, "rig-b")).context("admit rig")?;
+    let hub = start_dispatch_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
+    seed_dispatched_step(&hub_state, "run-buffer", "step-1", &rig_id, "dispatch-1")?;
+
+    hub.dispatch_tx
+        .send((
+            rig_id.clone(),
+            Message::StepDispatch(buffered_test_dispatch("run-buffer", "step-1", "dispatch-1")),
+        ))
+        .await
+        .context("queue dispatch")?;
+    let buffered = wait_until(
+        || {
+            hub_state
+                .buffered_dispatch_keys()
+                .is_ok_and(|keys| keys.contains(&("run-buffer".to_owned(), "step-1".to_owned())))
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+    ensure!(buffered, "a dispatch to a disconnected node must be buffered in hub state");
+
+    let (mut ws, _seq) = connect_peer(&hub.address, &rig_key, false).await?;
+    let delivered = loop {
+        match recv_frame(&mut ws).await? {
+            Message::StepDispatch(dispatch) => break dispatch,
+            Message::RosterUpdate(_) | Message::CockpitNodeStatus(_) => {}
+            other => anyhow::bail!("unexpected frame {other:?}"),
+        }
+    };
+    ensure!(
+        delivered.run_id == "run-buffer" && delivered.step_id == "step-1" && delivered.dispatch_id == "dispatch-1",
+        "flushed dispatch: {delivered:?}"
+    );
+    let drained = hub_state.buffered_dispatch_keys().context("read buffer after flush")?;
+    ensure!(drained.is_empty(), "the buffer must drain once the dispatch is delivered: {drained:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn buffered_dispatch_survives_a_hub_restart() -> Result<()> {
+    let root = scratch_dir("buffer-restart")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let rig_key = NodeKey::generate();
+    let rig_id = rig_key.node_id();
+    roster.admit(&entry(&hub_key, "hub-rig")).context("admit hub")?;
+    roster.admit(&entry(&rig_key, "rig-b")).context("admit rig")?;
+    let hub = start_dispatch_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
+    seed_dispatched_step(&hub_state, "run-restart", "step-1", &rig_id, "dispatch-1")?;
+    hub.dispatch_tx
+        .send((
+            rig_id.clone(),
+            Message::StepDispatch(buffered_test_dispatch("run-restart", "step-1", "dispatch-1")),
+        ))
+        .await
+        .context("queue dispatch")?;
+    let buffered = wait_until(
+        || {
+            hub_state
+                .buffered_dispatch_keys()
+                .is_ok_and(|keys| keys.contains(&("run-restart".to_owned(), "step-1".to_owned())))
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+    ensure!(buffered, "the dispatch must be buffered before the restart");
+
+    hub.shutdown_tx.send(true).context("shut the hub down")?;
+    hub.serve.await.context("join the hub serve task")?;
+    drop(hub_state);
+    let hub_state = open_hub_state(&root)?;
+    let survived = hub_state.buffered_dispatch_keys().context("read the buffer after restart")?;
+    ensure!(
+        survived.contains(&("run-restart".to_owned(), "step-1".to_owned())),
+        "a hub restart must not lose the buffered dispatch: {survived:?}"
+    );
+
+    let hub = start_dispatch_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
+    let (mut ws, _seq) = connect_peer(&hub.address, &rig_key, false).await?;
+    let delivered = loop {
+        match recv_frame(&mut ws).await? {
+            Message::StepDispatch(dispatch) => break dispatch,
+            Message::RosterUpdate(_) | Message::CockpitNodeStatus(_) => {}
+            other => anyhow::bail!("unexpected frame {other:?}"),
+        }
+    };
+    ensure!(delivered.dispatch_id == "dispatch-1", "flushed dispatch after restart: {delivered:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_cancelled_runs_buffered_dispatch_is_dropped_at_flush() -> Result<()> {
+    use aankh_core::run::RunState;
+    use aankh_core::run::StepState;
+
+    let root = scratch_dir("buffer-cancel")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let rig_key = NodeKey::generate();
+    let rig_id = rig_key.node_id();
+    roster.admit(&entry(&hub_key, "hub-rig")).context("admit hub")?;
+    roster.admit(&entry(&rig_key, "rig-b")).context("admit rig")?;
+    let hub = start_dispatch_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
+    seed_dispatched_step(&hub_state, "run-cancel", "step-1", &rig_id, "dispatch-1")?;
+    hub.dispatch_tx
+        .send((
+            rig_id.clone(),
+            Message::StepDispatch(buffered_test_dispatch("run-cancel", "step-1", "dispatch-1")),
+        ))
+        .await
+        .context("queue dispatch")?;
+    let buffered = wait_until(
+        || {
+            hub_state
+                .buffered_dispatch_keys()
+                .is_ok_and(|keys| keys.contains(&("run-cancel".to_owned(), "step-1".to_owned())))
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+    ensure!(buffered, "the dispatch must be buffered before the cancel");
+
+    hub_state.update_run_state("run-cancel", RunState::Cancelled).context("cancel the run")?;
+    let loaded = hub_state.load_run("run-cancel").context("load the run for cancel")?.context("run missing")?;
+    let mut step = loaded.steps.into_iter().find(|step| step.step_id == "step-1").context("step missing")?;
+    step.state = StepState::Cancelled;
+    hub_state.upsert_step("run-cancel", &step).context("cancel the step")?;
+
+    let (mut ws, _seq) = connect_peer(&hub.address, &rig_key, false).await?;
+    let dropped = wait_until(|| hub_state.buffered_dispatch_keys().is_ok_and(|keys| keys.is_empty()), TEST_TIMEOUT).await;
+    ensure!(dropped, "a cancelled run's buffered dispatch must be dropped at flush");
+    let extra_key = NodeKey::generate();
+    roster.admit(&entry(&extra_key, "rig-c")).context("admit rig-c")?;
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), recv_frame(&mut ws)).await {
+            Ok(Ok(Message::StepDispatch(dispatch))) => anyhow::bail!("a cancelled run's buffered dispatch must not be delivered: {dispatch:?}"),
+            Ok(Ok(Message::RosterUpdate(_))) => break,
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => return Err(error),
+            Err(_) => anyhow::bail!("no roster update arrived to probe the resumed session"),
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_buffered_dispatch_does_not_age_out_into_an_orphan_failure() -> Result<()> {
+    use aankh_core::run::RunEngine;
+    use aankh_core::run::RunEngineConfig;
+    use aankh_core::run::StepState;
+
+    let root = scratch_dir("buffer-orphan")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    roster.admit(&entry(&hub_key, "hub-rig")).context("admit hub")?;
+    seed_dispatched_step(&hub_state, "run-orphan", "step-1", "rig-gone", "dispatch-1")?;
+    hub_state
+        .buffer_dispatch("rig-gone", &buffered_test_dispatch("run-orphan", "step-1", "dispatch-1"))
+        .context("buffer the dispatch")?;
+
+    let config = RunEngineConfig {
+        tick: Duration::from_millis(20),
+        retry_delay: Duration::from_millis(10),
+        orphan_grace: Duration::from_millis(500),
+        node_step_cap: 2,
+    };
+    let (dispatch_tx, dispatch_rx) = mpsc::channel(128);
+    let (event_tx, event_rx) = mpsc::channel(128);
+    let _dispatch_rx = dispatch_rx;
+    let _event_tx = event_tx;
+    let engine = Arc::new(RunEngine::new(Arc::clone(&hub_state), config, dispatch_tx).context("build engine")?);
+    tokio::spawn(Arc::clone(&engine).run(event_rx));
+
+    tokio::time::sleep(Duration::from_millis(2_000)).await;
+    let loaded = hub_state.load_run("run-orphan").context("load the run")?.context("run missing")?;
+    let step = loaded.steps.iter().find(|step| step.step_id == "step-1").context("step missing")?;
+    ensure!(
+        step.state == StepState::Running && step.node_id.as_deref() == Some("rig-gone") && step.attempts == 1,
+        "a buffered dispatch must not age out: {step:?}"
+    );
+    let buffered = hub_state.buffered_dispatch_keys().context("read the buffer")?;
+    ensure!(
+        buffered.contains(&("run-orphan".to_owned(), "step-1".to_owned())),
+        "the buffered dispatch must still be held: {buffered:?}"
+    );
+    Ok(())
+}

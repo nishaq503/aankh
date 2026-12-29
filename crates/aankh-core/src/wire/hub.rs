@@ -93,6 +93,7 @@ use aankh_protocol::RosterEntry;
 use aankh_protocol::RosterOutcome;
 use aankh_protocol::RosterUpdate;
 use aankh_protocol::SeqState;
+use aankh_protocol::StepDispatch;
 use aankh_protocol::StepResult;
 use aankh_protocol::StoragePressure;
 use aankh_protocol::WeightFetchResult;
@@ -294,6 +295,10 @@ async fn serve_loop(listener: TcpListener, wire: HubWire) {
                             for handle in handles.iter().filter(|handle| handle.node_id == node_id && !handle.viewer) {
                                 let _ = handle.disconnect.send_replace(true);
                             }
+                        }
+                    } else if let Message::StepDispatch(dispatch) = &message {
+                        if let Err(error) = hub_state.buffer_dispatch(&node_id, dispatch) {
+                            warn!(node_id = %node_id, %error, "dispatch buffering failed");
                         }
                     } else {
                         warn!(node_id = %node_id, "dispatch target not connected");
@@ -592,6 +597,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
             rx: mut inbox,
             mut disconnect_rx,
         } = self;
+        if !viewer {
+            flush_buffered_dispatches(&ctx, &mut ws, &mut seq, &node_id).await;
+        }
         let mut shutdown = ctx.shutdown.clone();
         let run = async {
             loop {
@@ -648,6 +656,45 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Channel<S> {
             if ctx.event_tx.send(HubEvent::NodeDisconnected(node_id)).await.is_err() {
                 warn!("engine event channel closed before disconnect notification");
             }
+        }
+    }
+}
+
+async fn flush_buffered_dispatches<S>(ctx: &ConnContext, ws: &mut WebSocketStream<S>, seq: &mut SeqState, node_id: &str)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let buffered = match ctx.hub_state.take_buffered_dispatches(node_id) {
+        Ok(buffered) => buffered,
+        Err(error) => {
+            warn!(node_id = %node_id, %error, "buffered dispatch flush failed");
+            return;
+        }
+    };
+    for dispatch in buffered {
+        if !buffered_dispatch_deliverable(ctx, &dispatch) {
+            info!(node_id = %node_id, run_id = %dispatch.run_id, step_id = %dispatch.step_id, "buffered dispatch dropped at flush");
+            continue;
+        }
+        let envelope = envelope_for(ctx.identity.epoch, &ctx.identity.node_id, seq, Message::StepDispatch(dispatch));
+        if send_envelope(ws, &envelope).await.is_err() {
+            break;
+        }
+    }
+}
+
+fn buffered_dispatch_deliverable(ctx: &ConnContext, dispatch: &StepDispatch) -> bool {
+    match ctx.hub_state.load_run(&dispatch.run_id) {
+        Ok(Some(loaded)) => {
+            !loaded.record.state.is_terminal()
+                && loaded.steps.iter().any(|step| {
+                    step.step_id == dispatch.step_id && !step.state.is_terminal() && step.dispatch_id.as_deref() == Some(dispatch.dispatch_id.as_str())
+                })
+        }
+        Ok(None) => false,
+        Err(error) => {
+            warn!(run_id = %dispatch.run_id, %error, "buffered dispatch validation failed");
+            false
         }
     }
 }
