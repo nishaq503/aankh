@@ -17,6 +17,9 @@ use aankh_protocol::Admit;
 use aankh_protocol::Auth;
 use aankh_protocol::Envelope;
 use aankh_protocol::Hello;
+use aankh_protocol::JoinAction;
+use aankh_protocol::JoinReport;
+use aankh_protocol::JoinResolve;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::Revoke;
@@ -57,6 +60,7 @@ pub enum WireEvent {
     Lab(LabSnapshot),
     LabOutcome { applied: bool, reason: Option<String> },
     Roster(RosterOutcome),
+    Join(JoinReport),
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +91,10 @@ pub enum WireCommand {
     },
     RevokeNode {
         node_id: String,
+    },
+    ResolveJoin {
+        node_id: String,
+        action: JoinAction,
     },
 }
 
@@ -236,6 +244,9 @@ async fn session(
                     Message::LabOutcome(outcome) => {
                         let _ = events.send(WireEvent::LabOutcome { applied: outcome.applied, reason: outcome.reason }).await;
                     }
+                    Message::JoinReport(report) => {
+                        let _ = events.send(WireEvent::Join(report)).await;
+                    }
                     Message::RosterAck(ack) => {
                         let _ = events.send(WireEvent::Roster(ack.outcome)).await;
                     }
@@ -288,6 +299,9 @@ async fn session(
                     }
                     WireCommand::RevokeNode { node_id: target_id } => {
                         send_frame(&mut ws, &mut seq, *known_epoch, &node_id, Message::Revoke(Revoke { node_id: target_id })).await?;
+                    }
+                    WireCommand::ResolveJoin { node_id: target_id, action } => {
+                        send_frame(&mut ws, &mut seq, *known_epoch, &node_id, Message::JoinResolve(JoinResolve { node_id: target_id, action })).await?;
                     }
                 }
             }

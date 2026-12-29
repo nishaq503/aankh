@@ -42,6 +42,8 @@ use aankh_protocol::Challenge;
 use aankh_protocol::Envelope;
 use aankh_protocol::Hello;
 use aankh_protocol::HubRecord;
+use aankh_protocol::JoinAction;
+use aankh_protocol::JoinResolve;
 use aankh_protocol::Message;
 use aankh_protocol::PROTOCOL_VERSION;
 use aankh_protocol::PeerConfirmOutcome;
@@ -2334,6 +2336,209 @@ async fn peer_channel_refuses_a_key_outside_the_roster() -> Result<()> {
     ensure!(
         status.outcome == PeerConfirmOutcome::Refused(RefusalCode::NotAdmitted),
         "rogue dial outcome: {status:?}"
+    );
+    Ok(())
+}
+
+struct JoinFailureFixture {
+    roster: Arc<RosterStore>,
+    hub_state: Arc<HubState>,
+    hub_address: String,
+    peer2_key: NodeKey,
+    joiner_key: NodeKey,
+    cockpit_key: NodeKey,
+}
+
+async fn join_failure_fixture(name: &str) -> Result<JoinFailureFixture> {
+    let root = scratch_dir(name)?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let peer1_key = NodeKey::generate();
+    let peer2_key = NodeKey::generate();
+    let joiner_key = NodeKey::generate();
+    let cockpit_key = NodeKey::generate();
+    roster.admit(&operator_entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    let (peer1_address, _peer1) = start_peer(Arc::clone(&roster), &peer1_key).await?;
+    let dead_address = tls::format_address(&format!("127.0.0.1:{}", free_port()?), &peer2_key.public_hex());
+    roster.admit(&entry_at(&peer1_key, "peer-1", &peer1_address)).context("admit peer-1")?;
+    roster.admit(&entry_at(&peer2_key, "peer-2", &dead_address)).context("admit peer-2")?;
+    roster.admit(&entry(&joiner_key, "joiner")).context("admit joiner")?;
+    roster.admit(&operator_entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
+    let hub_address = start_hub(Arc::clone(&roster), &hub_key, Arc::clone(&hub_state)).await?;
+    Ok(JoinFailureFixture {
+        roster,
+        hub_state,
+        hub_address,
+        peer2_key,
+        joiner_key,
+        cockpit_key,
+    })
+}
+
+async fn spawn_joined_node(hub_address: &str, key: NodeKey) -> Result<(Arc<node::NodeState>, mpsc::Sender<TelemetryBatch>)> {
+    let (tx, rx) = mpsc::channel(8);
+    let state = spawn_node(hub_address, key, "joiner", test_outbox()?, rx)?;
+    let established = wait_until(|| state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
+    ensure!(established, "joiner never welcomed: refusal {:?}", state.last_refusal());
+    let reported = wait_until(|| state.join_report().is_some(), TEST_TIMEOUT).await;
+    ensure!(reported, "join report never arrived: refusal {:?}", state.last_refusal());
+    Ok((state, tx))
+}
+
+#[tokio::test]
+async fn join_abort_revokes_the_introduction_and_returns_the_node_to_discovery() -> Result<()> {
+    let fixture = join_failure_fixture("join-abort").await?;
+    let joiner_id = fixture.joiner_key.node_id();
+    let (mut ws, mut seq) = connect_peer(&fixture.hub_address, &fixture.cockpit_key, true).await?;
+    let (state, _outgoing) = spawn_joined_node(&fixture.hub_address, fixture.joiner_key.clone()).await?;
+    let report = state.join_report().context("join report missing")?;
+    ensure!(!state.join_complete(), "a down peer must block join completion");
+    ensure!(
+        report.peers.iter().any(|peer| peer.outcome == PeerConfirmOutcome::Unreachable),
+        "peer-2 must be unreachable: {report:?}"
+    );
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &fixture.cockpit_key.node_id(),
+        Message::Revoke(Revoke { node_id: joiner_id.clone() }),
+    )
+    .await?;
+    loop {
+        if let Message::RosterAck(RosterAck {
+            outcome: RosterOutcome::Revoked(revoked),
+        }) = recv_frame(&mut ws).await?
+        {
+            ensure!(revoked == joiner_id, "revoked identity mismatch: {revoked}");
+            break;
+        }
+    }
+    let roster_clean = fixture.roster.entries()?.iter().all(|entry| entry.node_id != joiner_id);
+    ensure!(roster_clean, "abort must drop the joiner from the roster");
+    let registry_clean = fixture.hub_state.registry_entries()?.iter().all(|entry| entry.node_id != joiner_id);
+    ensure!(registry_clean, "abort must drop the joiner from the registry");
+    let unadmitted = wait_until(|| state.last_refusal() == Some(RefusalCode::NotAdmitted), TEST_TIMEOUT).await;
+    ensure!(
+        unadmitted,
+        "the aborted node must return to un-admitted discovery retry: refusal {:?}",
+        state.last_refusal()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_proceed_degraded_completes_the_join_and_keeps_the_unreachable_mark() -> Result<()> {
+    let fixture = join_failure_fixture("join-degraded").await?;
+    let joiner_id = fixture.joiner_key.node_id();
+    let peer2_id = fixture.peer2_key.node_id();
+    let (mut ws, mut seq) = connect_peer(&fixture.hub_address, &fixture.cockpit_key, true).await?;
+    let (state, _outgoing) = spawn_joined_node(&fixture.hub_address, fixture.joiner_key.clone()).await?;
+    ensure!(!state.join_complete(), "a down peer must block join completion");
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &fixture.cockpit_key.node_id(),
+        Message::JoinResolve(JoinResolve {
+            node_id: joiner_id.clone(),
+            action: JoinAction::ProceedDegraded,
+        }),
+    )
+    .await?;
+    let completed = wait_until(|| state.join_complete(), TEST_TIMEOUT).await;
+    ensure!(completed, "proceed degraded must complete the join: {:?}", state.join_report());
+    let report = state.join_report().context("join report missing")?;
+    let peer2 = report.peers.iter().find(|peer| peer.node_id == peer2_id);
+    ensure!(
+        peer2.is_some_and(|peer| peer.outcome == PeerConfirmOutcome::Unreachable),
+        "the failed peer must stay marked unreachable: {report:?}"
+    );
+    let marked = loop {
+        match recv_frame(&mut ws).await? {
+            Message::JoinReport(candidate) if candidate.node_id == joiner_id => break candidate,
+            _ => {}
+        }
+    };
+    ensure!(
+        marked.peers.iter().any(|peer| peer.outcome == PeerConfirmOutcome::Unreachable),
+        "the cockpit alert must carry the unreachable mark: {marked:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn join_retry_reconfirms_a_peer_that_recovered() -> Result<()> {
+    let root = scratch_dir("join-retry")?;
+    let roster = open_roster(&root)?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_key = NodeKey::generate();
+    let peer1_key = NodeKey::generate();
+    let peer2_key = NodeKey::generate();
+    let peer2_id = peer2_key.node_id();
+    let joiner_key = NodeKey::generate();
+    let joiner_id = joiner_key.node_id();
+    let cockpit_key = NodeKey::generate();
+    roster.admit(&operator_entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    let (peer1_address, _peer1) = start_peer(Arc::clone(&roster), &peer1_key).await?;
+    let peer2_port = free_port()?;
+    let peer2_address = tls::format_address(&format!("127.0.0.1:{peer2_port}"), &peer2_key.public_hex());
+    roster.admit(&entry_at(&peer1_key, "peer-1", &peer1_address)).context("admit peer-1")?;
+    roster.admit(&entry_at(&peer2_key, "peer-2", &peer2_address)).context("admit peer-2")?;
+    roster.admit(&entry(&joiner_key, "joiner")).context("admit joiner")?;
+    roster.admit(&operator_entry(&cockpit_key, "cockpit")).context("admit cockpit")?;
+    let hub_address = start_hub(Arc::clone(&roster), &hub_key, hub_state).await?;
+    let (mut ws, mut seq) = connect_peer(&hub_address, &cockpit_key, true).await?;
+    let (state, _outgoing) = spawn_joined_node(&hub_address, joiner_key.clone()).await?;
+    let report = state.join_report().context("join report missing")?;
+    let peer2 = report.peers.iter().find(|peer| peer.node_id == peer2_id);
+    ensure!(
+        peer2.is_some_and(|peer| peer.outcome == PeerConfirmOutcome::Unreachable),
+        "peer-2 must start unreachable: {report:?}"
+    );
+    let listener = TcpListener::bind(("127.0.0.1", peer2_port)).await.context("bind recovered peer")?;
+    let serve_roster = Arc::clone(&roster);
+    let serve_key = peer2_key.clone();
+    tokio::spawn(async move {
+        let _ = wire::peer::serve(listener, serve_roster, &serve_key).await;
+    });
+    send_frame(
+        &mut ws,
+        &mut seq,
+        &cockpit_key.node_id(),
+        Message::JoinResolve(JoinResolve {
+            node_id: joiner_id.clone(),
+            action: JoinAction::Retry,
+        }),
+    )
+    .await?;
+    let reconfirmed = wait_until(
+        || {
+            state
+                .join_report()
+                .is_some_and(|report| report.peers.iter().all(|peer| peer.outcome == PeerConfirmOutcome::Confirmed))
+        },
+        TEST_TIMEOUT,
+    )
+    .await;
+    ensure!(reconfirmed, "retry must reconfirm the recovered peer: {:?}", state.join_report());
+    ensure!(state.join_complete(), "join must complete after a successful retry");
+    let re_reported = loop {
+        match recv_frame(&mut ws).await? {
+            Message::JoinReport(candidate)
+                if candidate.node_id == joiner_id
+                    && candidate
+                        .peers
+                        .iter()
+                        .any(|peer| peer.node_id == peer2_id && peer.outcome == PeerConfirmOutcome::Confirmed) =>
+            {
+                break candidate;
+            }
+            _ => {}
+        }
+    };
+    ensure!(
+        re_reported.peers.iter().all(|peer| peer.outcome == PeerConfirmOutcome::Confirmed),
+        "the cockpit must receive the repaired report: {re_reported:?}"
     );
     Ok(())
 }

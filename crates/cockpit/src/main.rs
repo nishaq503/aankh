@@ -7,6 +7,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use aankh_core::identity::NodeKey;
+use aankh_protocol::JoinAction;
 use aankh_protocol::cockpit::RunsSnapshot;
 use cockpit::editor;
 use cockpit::key;
@@ -61,6 +62,7 @@ fn main() {
             lab_apply,
             admit_node,
             revoke_node,
+            join_resolve,
         ])
         .run(tauri::generate_context!())
     {
@@ -145,6 +147,7 @@ async fn forward_events(app: tauri::AppHandle, url: String, mut events: mpsc::Re
             WireEvent::Lab(snapshot) => serde_json::to_value(&snapshot).unwrap_or_default(),
             WireEvent::LabOutcome { applied, reason } => serde_json::json!({ "applied": applied, "reason": reason }),
             WireEvent::Roster(outcome) => serde_json::to_value(&outcome).unwrap_or_default(),
+            WireEvent::Join(report) => serde_json::to_value(report).unwrap_or_default(),
         };
         let _ = app.emit(name, &payload);
     }
@@ -162,6 +165,7 @@ fn event_name(event: &WireEvent) -> &'static str {
         WireEvent::Lab(_) => "cockpit://lab",
         WireEvent::LabOutcome { .. } => "cockpit://lab-outcome",
         WireEvent::Roster(_) => "cockpit://roster-outcome",
+        WireEvent::Join(_) => "cockpit://join",
     }
 }
 
@@ -298,5 +302,19 @@ async fn revoke_node(connection: tauri::State<'_, Connection>, node_id: String) 
     let sender = commands.as_ref().ok_or("not connected to a hub")?;
     sender
         .send(wire::WireCommand::RevokeNode { node_id })
+        .map_err(|_| "hub link is closed".to_owned())
+}
+
+#[tauri::command]
+async fn join_resolve(connection: tauri::State<'_, Connection>, node_id: String, action: String) -> Result<(), String> {
+    let action = match action.as_str() {
+        "retry" => JoinAction::Retry,
+        "proceed_degraded" => JoinAction::ProceedDegraded,
+        _ => return Err(format!("unknown join action: {action}")),
+    };
+    let commands = connection.commands.lock().await;
+    let sender = commands.as_ref().ok_or("not connected to a hub")?;
+    sender
+        .send(wire::WireCommand::ResolveJoin { node_id, action })
         .map_err(|_| "hub link is closed".to_owned())
 }

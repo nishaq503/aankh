@@ -82,6 +82,7 @@ use aankh_protocol::Challenge;
 use aankh_protocol::Envelope;
 use aankh_protocol::Hello;
 use aankh_protocol::HubHandoff;
+use aankh_protocol::JoinAction;
 use aankh_protocol::Message;
 use aankh_protocol::PeerConfirmOutcome;
 use aankh_protocol::RefusalCode;
@@ -731,6 +732,20 @@ where
             }
             true
         }
+        Message::JoinResolve(resolve) if operator => {
+            let handles = lock(&ctx.handles);
+            if let Some(handle) = handles.iter().find(|handle| handle.node_id == resolve.node_id && !handle.viewer) {
+                let message = match resolve.action {
+                    JoinAction::Retry => Message::JoinRetry,
+                    JoinAction::ProceedDegraded => Message::JoinProceed,
+                };
+                info!(target = %resolve.node_id, action = ?resolve.action, "join resolution directed at the joining node");
+                enqueue(handle, Outgoing::Frame(message));
+            } else {
+                warn!(target = %resolve.node_id, "join resolution target not connected");
+            }
+            true
+        }
         Message::CockpitRequest if operator => {
             match cockpit_snapshot(ctx) {
                 Ok(snapshot) => {
@@ -989,6 +1004,7 @@ where
         | Message::StepResult(_)
         | Message::WeightFetchResult(_)
         | Message::HubHandoffRequest
+        | Message::JoinResolve(_)
         | Message::JoinReport(_) => {
             refuse_frame(ws, &ctx.identity, seq, RefusalCode::NotAuthorized).await;
             false

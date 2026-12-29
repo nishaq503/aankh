@@ -100,6 +100,7 @@ let viewNodes = new Map();
 let nodesRendered = false;
 let activeTab = "nodes";
 let lastEpoch = null;
+let joinAlert = null;
 
 const TABS = ["nodes", "workflows", "runs", "hitl", "lab"];
 
@@ -223,6 +224,10 @@ function onRosterOutcome(outcome) {
     setStatus(`admitted ${outcome.admitted.slice(0, 8)}`);
   } else if (outcome.revoked) {
     setStatus(`revoked ${outcome.revoked.slice(0, 8)}`);
+    if (joinAlert && joinAlert.node_id === outcome.revoked) {
+      dismissAlert("join-confirm");
+      joinAlert = null;
+    }
   } else if (outcome.refused) {
     const reason = String(outcome.refused).replaceAll("_", " ");
     pushAlert(
@@ -230,6 +235,88 @@ function onRosterOutcome(outcome) {
       `<strong>Introduction refused:</strong> ${esc(reason)}. <button class="btn btn-sm" type="button" data-retry-admit>Retry</button>`,
       "warn",
     );
+  }
+}
+
+function onJoinReport(report) {
+  const failed = report.peers.filter((peer) => peer.outcome !== "confirmed");
+  if (!failed.length) {
+    dismissAlert("join-confirm");
+    joinAlert = null;
+    return;
+  }
+  const keep = joinAlert && joinAlert.node_id === report.node_id;
+  joinAlert = { node_id: report.node_id, degraded: Boolean(keep && joinAlert.degraded), failed };
+  renderJoinAlert();
+}
+
+function renderJoinAlert() {
+  if (!joinAlert) return;
+  const { node_id, degraded, failed } = joinAlert;
+  const marks = failed
+    .map((peer) => {
+      const node = viewNodes.get(peer.node_id);
+      const label = node ? node.name : peer.node_id.slice(0, 8);
+      const outcome =
+        peer.outcome === "unreachable"
+          ? "unreachable"
+          : `refused (${esc(String(peer.outcome.refused).replaceAll("_", " "))})`;
+      return `${esc(label)}: ${outcome}`;
+    })
+    .join(", ");
+  const lead = degraded
+    ? `<strong>Join proceeding degraded for ${esc(node_id.slice(0, 8))}:</strong> ${marks}. The alert persists until a retry succeeds.`
+    : `<strong>Peer confirmation failed for ${esc(node_id.slice(0, 8))}:</strong> ${marks}.`;
+  const buttons = [
+    `<button class="btn btn-sm" type="button" data-join-retry="${esc(node_id)}">Retry</button>`,
+  ];
+  if (!degraded) {
+    buttons.push(
+      `<button class="btn btn-sm" type="button" data-join-proceed="${esc(node_id)}">Proceed degraded</button>`,
+    );
+  }
+  buttons.push(
+    `<button class="btn btn-danger btn-sm" type="button" data-join-abort="${esc(node_id)}">Abort</button>`,
+  );
+  pushAlert("join-confirm", `${lead} ${buttons.join(" ")}`, "warn");
+}
+
+async function joinAlertClick(event) {
+  const retry = event.target.dataset.joinRetry;
+  const proceed = event.target.dataset.joinProceed;
+  const abort = event.target.dataset.joinAbort;
+  if (retry) {
+    try {
+      await tauri.core.invoke("join_resolve", { nodeId: retry, action: "retry" });
+      setStatus(`re-attempting peer confirmation for ${retry.slice(0, 8)}…`);
+    } catch (error) {
+      pushAlert("join-fail", `<strong>Join retry failed:</strong> ${esc(error)}`, "bad");
+    }
+  } else if (proceed) {
+    try {
+      await tauri.core.invoke("join_resolve", { nodeId: proceed, action: "proceed_degraded" });
+      if (joinAlert) {
+        joinAlert.degraded = true;
+        renderJoinAlert();
+      }
+      setStatus(`join proceeding degraded for ${proceed.slice(0, 8)}`);
+    } catch (error) {
+      pushAlert("join-fail", `<strong>Proceed degraded failed:</strong> ${esc(error)}`, "bad");
+    }
+  } else if (abort) {
+    const node = viewNodes.get(abort);
+    const label = node ? node.name : abort.slice(0, 8);
+    const confirmed = window.confirm(
+      `Abort the introduction of ${label} (${abort.slice(0, 8)})? The node is revoked on every machine and must be re-admitted.`,
+    );
+    if (!confirmed) return;
+    try {
+      await tauri.core.invoke("revoke_node", { nodeId: abort });
+      dismissAlert("join-confirm");
+      joinAlert = null;
+    } catch (error) {
+      pushAlert("abort-fail", `<strong>Abort failed:</strong> ${esc(error)}`, "bad");
+    }
   }
 }
 
@@ -364,11 +451,15 @@ async function init() {
   await tauri.event.listen("cockpit://roster-outcome", (event) =>
     onRosterOutcome(event.payload),
   );
+  await tauri.event.listen("cockpit://join", (event) =>
+    onJoinReport(event.payload),
+  );
   $("admit-form").addEventListener("submit", admitSubmit);
   $("alerts").addEventListener("click", (event) => {
     if (event.target.dataset.retryAdmit !== undefined) {
       $("admit-form").requestSubmit();
     }
+    joinAlertClick(event);
   });
   $("node-cards").addEventListener("click", revokeClick);
 }

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -79,6 +80,7 @@ pub struct NodeState {
     epoch_file: Mutex<Option<PathBuf>>,
     roster: Mutex<Vec<RosterEntry>>,
     join: Mutex<Option<JoinReport>>,
+    join_degraded: AtomicBool,
     stale_rejections: AtomicU64,
     last_refusal: Mutex<Option<RefusalCode>>,
 }
@@ -105,7 +107,7 @@ impl NodeState {
 
     pub fn join_complete(&self) -> bool {
         match lock(&self.join).as_ref() {
-            Some(report) => report.peers.iter().all(|peer| peer.outcome == PeerConfirmOutcome::Confirmed),
+            Some(report) => self.join_degraded.load(Ordering::Relaxed) || report.peers.iter().all(|peer| peer.outcome == PeerConfirmOutcome::Confirmed),
             None => false,
         }
     }
@@ -496,6 +498,47 @@ async fn session(
                     Message::RosterUpdate(update) => {
                         apply_update(state, &update);
                         info!(added = update.added.len(), revoked = update.revoked.len(), "roster update applied");
+                    }
+                    Message::JoinRetry => {
+                        let previous = lock(&state.join).clone();
+                        let Some(previous) = previous else {
+                            continue;
+                        };
+                        let targets: Vec<RosterEntry> = state
+                            .roster()
+                            .into_iter()
+                            .filter(|entry| {
+                                previous.peers.iter().any(|peer| {
+                                    peer.node_id == entry.node_id && peer.outcome != PeerConfirmOutcome::Confirmed
+                                })
+                            })
+                            .collect();
+                        if targets.is_empty() {
+                            continue;
+                        }
+                        info!(peers = targets.len(), "join retry re-confirming failed peers");
+                        let retry = peer::confirm_all(&targets, &config.node_key, config.name.as_deref(), &config.tags, tls::HANDSHAKE_TIMEOUT).await;
+                        let peers = previous
+                            .peers
+                            .into_iter()
+                            .map(|peer| match retry.iter().find(|result| result.node_id == peer.node_id) {
+                                Some(result) => result.clone(),
+                                None => peer,
+                            })
+                            .collect();
+                        let report = JoinReport { node_id: previous.node_id, peers };
+                        let confirmed = report.peers.iter().filter(|peer| peer.outcome == PeerConfirmOutcome::Confirmed).count();
+                        info!(confirmed, total = report.peers.len(), "join retry report refreshed");
+                        let envelope = envelope_for(welcome_epoch, &node_id, &mut seq, Message::JoinReport(report.clone()));
+                        *lock(&state.join) = Some(report);
+                        send_envelope(&mut ws, &envelope).await?;
+                    }
+                    Message::JoinProceed => {
+                        state.join_degraded.store(true, Ordering::Relaxed);
+                        let failed = lock(&state.join)
+                            .as_ref()
+                            .map_or(0, |report| report.peers.iter().filter(|peer| peer.outcome != PeerConfirmOutcome::Confirmed).count());
+                        info!(failed, "join proceeding degraded at operator direction");
                     }
                     Message::Ack(ack) => {
                         let kind = match ack.kind.as_str() {

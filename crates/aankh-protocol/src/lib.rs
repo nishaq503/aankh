@@ -79,6 +79,9 @@ pub enum Message {
     Welcome(Welcome),
     RosterUpdate(RosterUpdate),
     JoinReport(JoinReport),
+    JoinResolve(JoinResolve),
+    JoinRetry,
+    JoinProceed,
     Admit(Admit),
     Revoke(Revoke),
     Refused(Refused),
@@ -248,6 +251,19 @@ pub enum PeerConfirmOutcome {
     Confirmed,
     Unreachable,
     Refused(RefusalCode),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinResolve {
+    pub node_id: String,
+    pub action: JoinAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinAction {
+    Retry,
+    ProceedDegraded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -838,6 +854,23 @@ mod tests {
                         },
                     ],
                 }),
+            },
+            Envelope {
+                epoch: 4,
+                node_id: "cockpit".to_owned(),
+                seq: 2,
+                ack: None,
+                payload: Message::JoinResolve(JoinResolve {
+                    node_id: "joiner".to_owned(),
+                    action: JoinAction::ProceedDegraded,
+                }),
+            },
+            Envelope {
+                epoch: 4,
+                node_id: "hub".to_owned(),
+                seq: 3,
+                ack: None,
+                payload: Message::JoinRetry,
             },
         ];
         for envelope in envelopes {
