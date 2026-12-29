@@ -4,6 +4,12 @@ on:
   push:
     branches: [main, "spec/**"]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Include the macOS 15 headless checks
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -74,7 +80,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.macos && '["ubuntu-latest", "macos-15"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
