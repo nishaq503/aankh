@@ -84,6 +84,7 @@ fn os_snapshot(mem_total: u64, mem_used: u64) -> OsSnapshot {
         mem_used_bytes: Some(mem_used),
         swap_total_bytes: None,
         swap_used_bytes: None,
+        memory_pressure: None,
         gpus: vec![],
     }
 }

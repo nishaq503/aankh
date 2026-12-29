@@ -88,6 +88,7 @@ fn seed_telemetry(hub_state: &HubState, node_id: &str, seq: u64, engines: Vec<En
         mem_used_bytes: Some(8 * 1024 * 1024 * 1024),
         swap_total_bytes: None,
         swap_used_bytes: None,
+        memory_pressure: None,
         gpus: vec![],
     };
     hub_state

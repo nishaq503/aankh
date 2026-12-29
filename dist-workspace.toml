@@ -7,6 +7,7 @@ members = ["cargo:."]
 cargo-dist-version = "0.34.0"
 # The upstream CI template does not preserve the checked-in tag-input hardening.
 allow-dirty = ["ci"]
+precise-builds = true
 # CI backends to support
 ci = "github"
 # The installers to generate for each app

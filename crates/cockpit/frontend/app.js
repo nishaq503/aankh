@@ -90,6 +90,7 @@ function nodeHtml(n) {
     ${gaugeHtml(n.os.cpu, 140)}
     ${gaugeHtml(n.os.memory, 140)}
     ${n.os.swap ? gaugeHtml(n.os.swap, 140) : ""}
+    <div class="card-tags">Memory pressure: ${esc(n.os.memory_pressure ?? "unknown")}</div>
     ${gpus}
     ${engines}
   </article>`;
@@ -146,6 +147,7 @@ function patchLive(live) {
       cpu: withHistory(live.os.cpu, node.os.cpu),
       memory: withHistory(live.os.memory, node.os.memory),
       swap: withHistory(live.os.swap, node.os.swap),
+      memory_pressure: live.os.memory_pressure,
     },
     gpus: live.gpus.map((gpu) => {
       const previous = node.gpus.find((item) => item.index === gpu.index);

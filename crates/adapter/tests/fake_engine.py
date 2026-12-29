@@ -353,10 +353,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(200, payload)
             else:
                 self._openai_models(state_of=lambda name: True)
-        elif self.path == "/models" and ARGS.router:
+        elif self.path == "/models":
             loaded = loaded_names()
-            payload = {"object": "list", "data": [{"id": name, "object": "model", "status": {"value": "loaded" if name in loaded else "unloaded"}} for name in model_ids()]}
-            self._send_json(200, payload)
+            data = [{"id": name, "object": "model"} for name in model_ids()]
+            if ARGS.router:
+                for entry in data:
+                    entry["status"] = {"value": "loaded" if entry["id"] in loaded else "unloaded"}
+            self._send_json(200, {"object": "list", "data": data})
         elif self.path == "/slots":
             with LOCK:
                 busy = STATE["slots_busy"]

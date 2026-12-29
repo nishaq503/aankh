@@ -1,4 +1,6 @@
 use aankh_protocol::telemetry::GpuSnapshot;
+#[cfg(any(target_os = "macos", test))]
+use aankh_protocol::telemetry::MemoryPressure;
 use aankh_protocol::telemetry::OsSnapshot;
 use adapter::contract::now_ms;
 use std::time::Duration;
@@ -139,6 +141,16 @@ pub fn parse_swapusage(text: &str) -> Option<(u64, u64)> {
     Some((field(text, "total = ")?, field(text, "used = ")?))
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn parse_memory_pressure(text: &str) -> Option<MemoryPressure> {
+    match text.trim() {
+        "1" => Some(MemoryPressure::Normal),
+        "2" => Some(MemoryPressure::Warning),
+        "4" => Some(MemoryPressure::Critical),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Probes {
     #[cfg(target_os = "linux")]
@@ -188,6 +200,7 @@ async fn platform_snapshot(probes: &mut Probes) -> OsSnapshot {
         mem_used_bytes: mem_used,
         swap_total_bytes: swap_total,
         swap_used_bytes: swap_used,
+        memory_pressure: None,
         gpus: linux_gpus().await,
     }
 }
@@ -222,6 +235,9 @@ async fn platform_snapshot(probes: &mut Probes) -> OsSnapshot {
         Some((total, used)) => (Some(total), Some(used)),
         None => (None, None),
     };
+    let memory_pressure = run("sysctl", &["-n", "kern.memorystatus_vm_pressure_level"])
+        .await
+        .and_then(|text| parse_memory_pressure(&text));
 
     OsSnapshot {
         taken_at_ms: now_ms(),
@@ -230,6 +246,7 @@ async fn platform_snapshot(probes: &mut Probes) -> OsSnapshot {
         mem_used_bytes: mem_used,
         swap_total_bytes: swap_total,
         swap_used_bytes: swap_used,
+        memory_pressure,
         gpus: Vec::new(),
     }
 }
@@ -253,6 +270,7 @@ async fn platform_snapshot(_probes: &mut Probes) -> OsSnapshot {
         mem_used_bytes: None,
         swap_total_bytes: None,
         swap_used_bytes: None,
+        memory_pressure: None,
         gpus: Vec::new(),
     }
 }
@@ -338,6 +356,16 @@ mod tests {
         let used = used.unwrap_or(0);
         assert_eq!(used, (500_000 + 200_000 + 50_000) * 16_384);
         assert!(parse_vm_stat_used("Pages free: 1.\n", 4_096).is_none(), "missing active/wired means unknown");
+    }
+
+    #[test]
+    fn memory_pressure_parses_dispatch_flags_without_guessing() {
+        assert_eq!(parse_memory_pressure("1\n"), Some(MemoryPressure::Normal));
+        assert_eq!(parse_memory_pressure("2"), Some(MemoryPressure::Warning));
+        assert_eq!(parse_memory_pressure("4"), Some(MemoryPressure::Critical));
+        assert_eq!(parse_memory_pressure("0"), None);
+        assert_eq!(parse_memory_pressure("3"), None);
+        assert_eq!(parse_memory_pressure("not available"), None);
     }
 
     #[test]

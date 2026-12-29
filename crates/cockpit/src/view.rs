@@ -8,6 +8,7 @@ use aankh_protocol::cockpit::SeriesPoint;
 use aankh_protocol::telemetry::EngineRecord;
 use aankh_protocol::telemetry::HighWaterMark;
 use aankh_protocol::telemetry::Liveness;
+use aankh_protocol::telemetry::MemoryPressure;
 use aankh_protocol::telemetry::OsSnapshot;
 use aankh_protocol::telemetry::Readiness;
 
@@ -52,6 +53,7 @@ pub struct OsView {
     pub cpu: GaugeView,
     pub memory: GaugeView,
     pub swap: Option<GaugeView>,
+    pub memory_pressure: Option<MemoryPressure>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -181,6 +183,7 @@ fn os_view(os: Option<&OsSnapshot>, lookups: &Lookups) -> OsView {
             high_water: high_water(lookups, "os", "swap_used_pct"),
             spark: spark(lookups, "os", "swap_used_pct"),
         }),
+        memory_pressure: os.and_then(|snapshot| snapshot.memory_pressure),
     }
 }
 
@@ -360,6 +363,7 @@ mod tests {
             mem_used_bytes: Some(8 * GIB),
             swap_total_bytes: Some(0),
             swap_used_bytes: Some(0),
+            memory_pressure: Some(MemoryPressure::Warning),
             gpus: vec![GpuSnapshot {
                 index: 0,
                 name: "RTX 4090".to_owned(),
@@ -480,6 +484,7 @@ mod tests {
         assert_eq!(node.os.memory.value, Some(50.0));
         assert_eq!(node.os.memory.detail.as_deref(), Some("8.0 GiB / 16.0 GiB"));
         assert_eq!(node.os.memory.high_water, None);
+        assert_eq!(node.os.memory_pressure, Some(MemoryPressure::Warning));
         assert!(node.os.swap.is_none());
         let gpu = &node.gpus[0];
         assert_eq!(gpu.name, "RTX 4090");
@@ -506,6 +511,7 @@ mod tests {
         let node = &view.nodes[0];
         assert_eq!(node.name, "node-a");
         assert_eq!(node.os.cpu.value, None);
+        assert_eq!(node.os.memory_pressure, None);
         assert_eq!(node.os.cpu.spark.len(), 2);
         assert_eq!(node.gpus.len(), 0);
         assert_eq!(node.engines.len(), 0);
@@ -522,6 +528,7 @@ mod tests {
         let Some(live) = live else { return };
         assert_eq!(live.taken_at_ms, 5_000);
         assert_eq!(live.os.cpu.value, Some(42.0));
+        assert_eq!(live.os.memory_pressure, Some(MemoryPressure::Warning));
         assert_eq!(live.os.cpu.spark.len(), 0);
         assert_eq!(live.os.cpu.high_water, None);
         assert_eq!(live.engines.len(), 1);

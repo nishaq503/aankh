@@ -164,10 +164,17 @@ impl WeightCache {
     }
 
     pub fn evict_with(&self, free_bytes: u64) -> Result<Vec<String>> {
-        let pinned: BTreeSet<String> = self.pinned().into_iter().map(|model| safe_key(&model)).collect();
+        self.evict_with_hook(free_bytes, || {})
+    }
+
+    fn evict_with_hook(&self, free_bytes: u64, after_pin_snapshot: impl FnOnce()) -> Result<Vec<String>> {
+        let entries = self.entries()?;
+        let pins = lock(&self.pins);
+        let pinned: BTreeSet<String> = pins.keys().map(|model| safe_key(model)).collect();
+        after_pin_snapshot();
         let mut evicted = Vec::new();
         let mut free = free_bytes;
-        for entry in self.entries()? {
+        for entry in entries {
             if free >= self.floor_bytes {
                 break;
             }
@@ -179,6 +186,7 @@ impl WeightCache {
             free = free.saturating_add(entry.size_bytes);
             evicted.push(entry.model);
         }
+        drop(pins);
         if !evicted.is_empty() {
             info!(
                 count = evicted.len(),
@@ -474,6 +482,22 @@ mod tests {
         assert!(cache.get("old").ok().flatten().is_some(), "pinned weight survives");
         assert!(cache.get("mid").ok().flatten().is_none(), "unpinned weight evicted");
         assert_eq!(cache.pinned(), vec!["old".to_owned()]);
+    }
+
+    #[test]
+    fn eviction_serializes_new_pins_with_its_snapshot() -> Result<()> {
+        let dir = scratch_dir("pin-eviction-race").context("create test cache directory")?;
+        let cache = WeightCache::open(&dir, 1)?;
+        cache.put("model", b"weight")?;
+        let mut blocked = false;
+        let evicted = cache.evict_with_hook(0, || {
+            blocked = matches!(cache.pins.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+        })?;
+        ensure!(blocked, "a pin could be registered against a stale eviction snapshot");
+        ensure!(evicted == [safe_key("model")]);
+        cache.pin("model");
+        ensure!(cache.pinned() == ["model"]);
+        Ok(())
     }
 
     #[test]

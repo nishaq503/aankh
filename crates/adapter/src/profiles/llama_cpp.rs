@@ -47,8 +47,25 @@ pub(crate) async fn health_probe(shared: &Shared) -> EngineHealth {
 }
 
 pub(crate) async fn router_mode(shared: &Shared) -> bool {
-    let response = shared.engine_request(reqwest::Method::GET, "/models").send().await;
-    matches!(response, Ok(response) if response.status().is_success())
+    let Ok(response) = shared.engine_request(reqwest::Method::GET, "/models").send().await else {
+        return false;
+    };
+    if !response.status().is_success() {
+        return false;
+    }
+    let Ok(value) = shared::response_json::<serde_json::Value>(response).await else {
+        return false;
+    };
+    value.get("data").and_then(serde_json::Value::as_array).is_some_and(|models| {
+        models.is_empty()
+            || models.iter().any(|model| {
+                model
+                    .get("status")
+                    .and_then(|status| status.get("value"))
+                    .and_then(serde_json::Value::as_str)
+                    .is_some()
+            })
+    })
 }
 
 pub(crate) async fn engine_models(shared: &Shared) -> Result<Vec<ModelInfo>> {

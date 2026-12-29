@@ -569,6 +569,7 @@ mod tests {
             mem_used_bytes: Some(500),
             swap_total_bytes: Some(0),
             swap_used_bytes: Some(0),
+            memory_pressure: None,
             gpus: vec![GpuSnapshot {
                 index: 0,
                 name: "test-gpu".to_owned(),

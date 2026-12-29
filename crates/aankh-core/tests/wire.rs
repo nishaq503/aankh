@@ -146,6 +146,7 @@ fn sample_payload(ts_ms: u64, cpu_pct: f64) -> String {
             mem_used_bytes: None,
             swap_total_bytes: None,
             swap_used_bytes: None,
+            memory_pressure: None,
             gpus: vec![],
         },
         engines: vec![],
@@ -1849,6 +1850,7 @@ async fn operator_journey_from_admission_to_completed_run() -> Result<()> {
         mem_used_bytes: Some(8 * 1024 * 1024 * 1024),
         swap_total_bytes: None,
         swap_used_bytes: None,
+        memory_pressure: None,
         gpus: vec![],
     };
     let engine_record = EngineRecord {

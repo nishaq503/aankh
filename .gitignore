@@ -2,3 +2,5 @@
 .agents/
 .claude/
 crates/cockpit/gen/
+.omp
+

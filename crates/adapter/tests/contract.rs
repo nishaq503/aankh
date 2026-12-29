@@ -839,6 +839,17 @@ async fn profile_conformance_llama_cpp_router() -> Result<()> {
 }
 
 #[tokio::test]
+async fn llama_cpp_empty_router_keeps_model_lifecycle() -> Result<()> {
+    let fake = FakeEngine::spawn(&["--engine", "llama.cpp", "--router"]).await?;
+    let address = format!("http://127.0.0.1:{}", fake.port);
+    let adapter = start_adapter(&profile_spec("llama.cpp", "empty-router", &address), "empty-router-token").await?;
+    ensure!(adapter.handshake.capabilities.iter().any(|cap| cap == "async_load"));
+    ensure!(adapter.handshake.capabilities.iter().any(|cap| cap == "unload"));
+    ensure!(adapter.client()?.models().await?.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn profile_conformance_llama_cpp_single_model() -> Result<()> {
     run_profile_conformance(&ProfileCase {
         profile: "llama.cpp",

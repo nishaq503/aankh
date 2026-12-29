@@ -362,6 +362,7 @@ mod tests {
             mem_used_bytes: Some(used),
             swap_total_bytes: None,
             swap_used_bytes: None,
+            memory_pressure: None,
             gpus: vec![],
         }
     }
