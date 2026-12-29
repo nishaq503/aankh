@@ -2,6 +2,7 @@ mod admin;
 mod hitl;
 mod install;
 mod join;
+mod keygen;
 mod lab;
 mod promote;
 mod run;
@@ -23,6 +24,8 @@ pub struct Cli {
 pub enum Command {
     #[command(about = "Run the daemon (service unit entry point)")]
     Run(run::Options),
+    #[command(about = "Generate a node key without root for userspace operation")]
+    Keygen(keygen::KeygenOptions),
     #[command(about = "Manage the aankhd system service")]
     Service {
         #[command(subcommand)]
@@ -63,6 +66,7 @@ fn main() -> anyhow::Result<()> {
         .init();
     match cli.command {
         Command::Run(args) => runtime()?.block_on(run::cmd(&args)),
+        Command::Keygen(args) => keygen::cmd(&args),
         Command::Join(args) => runtime()?.block_on(join::cmd(&args)),
         Command::Admit(args) => runtime()?.block_on(admin::admit(&args)),
         Command::Revoke(args) => runtime()?.block_on(admin::revoke(&args)),

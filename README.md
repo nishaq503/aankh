@@ -34,13 +34,13 @@ The project still needs real-engine conformance and multi-machine validation. Th
 
 Every node runs `aankhd`. A node can also provide storage or hold the hub capability. The hub coordinates workflows and maintains cluster state; storage holds artifacts and hub state used during promotion. The cockpit connects to the hub with its own node identity.
 
-| Component | Purpose |
-| --- | --- |
-| [`aankhd`](crates/aankhd/) | Headless node daemon and operator CLI |
-| [`aankh-core`](crates/aankh-core/) | Supervision, telemetry, routing, workflows, storage, and hub state |
-| [`aankh-protocol`](crates/aankh-protocol/) | Shared wire messages and data types |
-| [`aankh-adapter`](crates/adapter/) | Engine-specific profiles and loopback adapter service |
-| [`cockpit`](crates/cockpit/) | Tauri desktop application |
+| Component                                  | Purpose                                                            |
+| ------------------------------------------ | ------------------------------------------------------------------ |
+| [`aankhd`](crates/aankhd/)                 | Headless node daemon and operator CLI                              |
+| [`aankh-core`](crates/aankh-core/)         | Supervision, telemetry, routing, workflows, storage, and hub state |
+| [`aankh-protocol`](crates/aankh-protocol/) | Shared wire messages and data types                                |
+| [`aankh-adapter`](crates/adapter/)         | Engine-specific profiles and loopback adapter service              |
+| [`cockpit`](crates/cockpit/)               | Tauri desktop application                                          |
 
 Node connections use TLS with pinned public keys. An operator admits and revokes node identities; hub promotion is an explicit operation. See the [wire and identity decision](docs/adr/0003-wire-transport-identity.md) and [promotion decision](docs/adr/0002-hub-promotion-handoff.md).
 
@@ -73,6 +73,8 @@ The cockpit requires a graphical desktop. Its frontend is included in the reposi
 ```
 
 The installer requires a storage address. Configure the storage and hub capabilities, promote a hub, and admit the other node and cockpit keys before using the cluster. Storage can be colocated with the hub. Addresses use pinned public keys, rather than the cluster-token scheme in the original proposal.
+
+Root is not required to generate a node key: `aankhd keygen --key-file <path>` writes a mode-0600 key file, refuses to overwrite an existing key, and reports the public-key hex to capture for `aankhd admit --public-key` on the hub machine. Use the same path for `aankhd run --key-file`.
 
 The service configuration is `/etc/aankh/aankh.toml`, secrets are read from `/etc/aankh/aankh.env`, and the default node key and data directory are under `/var/lib/aankh`. Configuration changes apply on restart. The daemon's [`run` options](crates/aankhd/src/run.rs) allow these paths to be overridden, and the [configuration definitions](crates/aankh-core/src/config.rs) describe the accepted fields.
 

@@ -1,4 +1,5 @@
 use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::process::Stdio;
@@ -261,6 +262,29 @@ fn admit_rejects_a_malformed_node_address() -> Result<()> {
     ensure!(!status.success(), "admit with a malformed --address must fail");
     let listing = rig.roster_output()?;
     ensure!(!listing.contains(&newcomer_id), "the malformed admission must not reach the roster: {listing}");
+    Ok(())
+}
+
+#[test]
+fn keygen_writes_a_private_key_and_refuses_overwrite() -> Result<()> {
+    let root = scratch_dir("keygen")?;
+    let key_path = root.join("node-key");
+    let key_arg = key_path.to_str().context("key path is not valid UTF-8")?;
+    let output = Command::new(AANKHD_BIN)
+        .args(["keygen", "--key-file", key_arg])
+        .output()
+        .context("run keygen")?;
+    ensure!(output.status.success(), "keygen failed: {}", String::from_utf8_lossy(&output.stderr));
+    let text = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let key = NodeKey::load(&key_path).context("load the generated key")?;
+    ensure!(text.contains(&key.public_hex()), "keygen output missing the public key: {text}");
+    let mode = std::fs::metadata(&key_path).context("stat the key file")?.permissions().mode() & 0o777;
+    ensure!(mode == 0o600, "key file mode is {mode:o}, want 600");
+    let second = Command::new(AANKHD_BIN)
+        .args(["keygen", "--key-file", key_arg])
+        .output()
+        .context("run keygen twice")?;
+    ensure!(!second.status.success(), "keygen must refuse to overwrite an existing key");
     Ok(())
 }
 
