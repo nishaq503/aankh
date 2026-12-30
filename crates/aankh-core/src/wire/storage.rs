@@ -945,6 +945,7 @@ async fn serve_loop(listener: TcpListener, acceptor: TlsAcceptor, store: Arc<Sto
                 Err(err) => error!(%err, "storage wire accept failed"),
             },
             _ = cleanup.tick() => {
+                while sessions.try_join_next().is_some() {}
                 let _guard = store.uploads.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Err(error) = store.upload_file_lock().and_then(|_file_guard| store.cleanup_expired_uploads()) {
                     warn!(%error, "weight upload cleanup failed");
@@ -1648,8 +1649,9 @@ pub async fn push_once(storage_address: &str, key: &NodeKey, outbox: &Outbox) ->
                 }
             }
             Message::Refused(refused) => {
+                reusable = false;
                 warn!(code = %refused.code, id, "storage refused a pushed row; keeping it for retry");
-                return Ok(delivered);
+                break;
             }
             Message::Stored(stored) => {
                 outbox.acknowledge(DEST_STORAGE, &kind, id)?;

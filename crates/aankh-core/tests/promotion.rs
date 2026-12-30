@@ -311,6 +311,29 @@ async fn a_failed_serve_start_keeps_the_capability_tick_loop_alive() -> Result<(
 }
 
 #[tokio::test]
+async fn a_demoted_hub_clears_its_claim_when_the_record_moves() -> Result<()> {
+    let root = scratch_dir("demotion-claim")?;
+    let storage = start_storage(&root, "s").await?;
+    let a = start_capability(&root, "a", &storage.address)?;
+    storage.store.set_hub_ids([a.key.node_id()]);
+    bootstrap_promote(&a, &storage.address).await?;
+    let serving = wait_until(|| TcpStream::connect(("127.0.0.1", a.port)).is_ok(), TEST_TIMEOUT).await;
+    ensure!(serving, "hub never came up after bootstrap promotion");
+    let winner = NodeKey::generate();
+    storage.store.set_hub_ids([a.key.node_id(), winner.node_id()]);
+    storage.store.set_hub_record(&HubRecord {
+        node_id: winner.node_id(),
+        address: tls::format_address("127.0.0.1:9", &winner.public_hex()),
+        epoch: 2,
+    })?;
+    let demoted = wait_until(|| load_claim(&a.data_dir).is_ok_and(|claim| claim.is_none()), TEST_TIMEOUT).await;
+    ensure!(demoted, "a demoted hub must clear its claim when the record moves to another node");
+    a.task.abort();
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn direct_promotion_moves_state_and_reforms_the_cluster() -> Result<()> {
     let root = scratch_dir("direct")?;
     let storage = start_storage(&root, "s").await?;

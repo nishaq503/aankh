@@ -373,6 +373,9 @@ impl HubCapability {
             if let Some(epoch) = wire_exited_epoch {
                 halt_serving(&mut serving);
                 error!(epoch, "hub wire server task exited while serving");
+                if desired.is_none() && matches!(record, Ok(Some(_))) {
+                    clear_claim(&self.data_dir);
+                }
             }
             let restart = match (serving.as_ref(), desired) {
                 (None, Some(epoch)) => Some(epoch),

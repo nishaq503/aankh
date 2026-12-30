@@ -203,6 +203,7 @@ function dismissAlert(key) {
 }
 
 function confirmDialog(message, confirmLabel) {
+  if (document.querySelector('[role="alertdialog"]')) return Promise.resolve(false);
   return new Promise((resolve) => {
     const opener = document.activeElement;
     const overlay = document.createElement("div");

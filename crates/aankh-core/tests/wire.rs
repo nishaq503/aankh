@@ -341,6 +341,36 @@ async fn failing_handshakes_never_wedge_the_hub_listener() -> Result<()> {
 }
 
 #[tokio::test]
+async fn the_hub_wire_server_stops_when_the_engine_dispatch_channel_closes() -> Result<()> {
+    let root = scratch_dir("dispatch-close")?;
+    let roster = open_roster(&root)?;
+    let hub_key = NodeKey::generate();
+    roster.admit(&entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    let hub_state = open_hub_state(&root)?;
+    let port = free_port()?;
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.context("bind hub listener")?;
+    let identity = hub::HubIdentity {
+        node_id: hub_key.node_id(),
+        epoch: hub::INITIAL_EPOCH,
+        key: hub_key,
+    };
+    let (dispatch_tx, dispatch_rx) = mpsc::channel(8);
+    let (event_tx, event_rx) = mpsc::channel(8);
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let server = tokio::spawn(async move { hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx, shutdown_rx).await });
+    let _keep_events = event_rx;
+    let serving = wait_until(|| std::net::TcpStream::connect(("127.0.0.1", port)).is_ok(), TEST_TIMEOUT).await;
+    ensure!(serving, "the hub listener never came up");
+    ensure!(!server.is_finished(), "the serve task exited before the dispatch channel closed");
+    drop(dispatch_tx);
+    let joined = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .context("the serve task never stopped after the dispatch channel closed")?;
+    joined.context("the serve task panicked")?.context("the serve task must stop cleanly")?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn roster_update_propagates_to_connected_nodes() -> Result<()> {
     let root = scratch_dir("propagation")?;
     let roster = open_roster(&root)?;

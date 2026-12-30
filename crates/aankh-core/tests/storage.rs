@@ -939,6 +939,65 @@ async fn storage_calls_reuse_one_connection() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_generically_refused_push_does_not_pool_the_session() -> Result<()> {
+    use aankh_core::outbox::KIND_PROVENANCE;
+    use aankh_protocol::ProvenanceEvent;
+
+    let root = scratch_dir("refused-push-pool")?;
+    let storage = start_storage(&root, "refused").await?;
+    let hub_key = NodeKey::generate();
+    let node_key = NodeKey::generate();
+    storage.store.set_hub_ids([hub_key.node_id()]);
+    storage.store.set_roster(&[entry(&node_key, "node")])?;
+    storage.store.set_hub_record(&HubRecord {
+        node_id: hub_key.node_id(),
+        address: hub_address(&hub_key),
+        epoch: 1,
+    })?;
+    let proxy = start_connection_proxy(&storage).await?;
+
+    let outbox = Outbox::open(
+        Path::new(":memory:"),
+        OutboxConfig {
+            ram_bytes: 1 << 20,
+            disk_bytes: 1 << 20,
+        },
+    )
+    .context("open the test outbox")?;
+    let provenance = Message::RunProvenance(RunProvenance {
+        run_id: "run-1".to_owned(),
+        events: vec![ProvenanceEvent {
+            at_ms: 1,
+            kind: "step.dispatched".to_owned(),
+            detail: "dispatched".to_owned(),
+        }],
+    });
+    let text = serde_json::to_string(&(1u64, provenance)).context("serialize provenance")?;
+    outbox.push(DEST_STORAGE, KIND_PROVENANCE, text).context("queue provenance")?;
+    outbox.commit().context("commit provenance")?;
+    let delivered = wire::storage::push_once(&proxy.address, &node_key, &outbox).await?;
+    ensure!(!delivered, "a non-hub node must not deliver provenance rows");
+    ensure!(
+        proxy.connections.load(Ordering::Relaxed) == 1,
+        "the refused push must connect exactly once, opened {}",
+        proxy.connections.load(Ordering::Relaxed)
+    );
+    let record = wire::storage::discover(&proxy.address, &node_key, CLIENT_TIMEOUT).await?;
+    ensure!(
+        record.as_ref().is_some_and(|record| record.node_id == hub_key.node_id()),
+        "discovery must return the hub record: {record:?}"
+    );
+    ensure!(
+        proxy.connections.load(Ordering::Relaxed) == 2,
+        "a generically refused push must not pool the session, connections: {}",
+        proxy.connections.load(Ordering::Relaxed)
+    );
+    proxy.task.abort();
+    storage.task.abort();
+    Ok(())
+}
+
 async fn start_registry(body: Vec<u8>) -> Result<String> {
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
