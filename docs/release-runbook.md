@@ -6,12 +6,12 @@ Windows, the Homebrew desktop cask, and AUR are outside this release.
 
 ## Release channels
 
-| Workflow | Output |
-| --- | --- |
-| `release.yml` | GitHub Release, archives, shell installers, checksums, and Homebrew formulae |
-| `release-npm.yml` | `@nishaq503/aankhd` npm fetch package, downloaded from the matching GitHub Release |
-| `publish-crates.yml` | `aankh-protocol`, `aankh-adapter`, `aankh-core`, and `aankhd`, in dependency order |
-| `release-ghcr.yml` | Multi-architecture GHCR image for Linux amd64 and arm64 |
+| Workflow              | Output                                                                                                 |
+| --------------------- | ------------------------------------------------------------------------------------------------------ |
+| `release.yml`         | GitHub Release, archives, shell installers, checksums, and Homebrew formulae                           |
+| `release-npm.yml`     | `@nishaq503/aankhd` npm fetch package, downloaded from the matching GitHub Release                     |
+| `publish-crates.yml`  | `aankh-protocol`, `aankh-adapter`, `aankh-core`, and `aankhd`, in dependency order                     |
+| `release-ghcr.yml`    | Multi-architecture GHCR image for Linux amd64 and arm64                                                |
 | `release-desktop.yml` | Cockpit bundles for macOS and Linux, attached to the GitHub Release and retained as workflow artifacts |
 
 The `aankhd` archive and npm package contain both `aankhd` and
