@@ -195,7 +195,7 @@ function onLabOutcome(outcome) {
   }
 }
 
-function labClick(event) {
+async function labClick(event) {
   const target = event.target;
   const body = $("lab-body");
   if (target.dataset.addTier !== undefined) {
@@ -209,12 +209,11 @@ function labClick(event) {
   if (target.dataset.removeTier !== undefined) {
     if (!syncLabState()) return;
     const tier = target.dataset.removeTier;
-    if (
-      !window.confirm(
-        `Remove tier ${tier}? Its role mapping goes with it. The hub cascades the removal.`,
-      )
-    )
-      return;
+    const confirmed = await confirmDialog(
+      `Remove tier ${tier}? Its role mapping goes with it. The hub cascades the removal.`,
+      "Remove",
+    );
+    if (!confirmed) return;
     labState.tiers = labState.tiers.filter((t) => t !== tier);
     labState.mappings = labState.mappings.filter((m) => m.role !== tier);
     renderLab();

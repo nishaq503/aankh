@@ -202,6 +202,50 @@ function dismissAlert(key) {
   if (alert) alert.remove();
 }
 
+function confirmDialog(message, confirmLabel) {
+  return new Promise((resolve) => {
+    const opener = document.activeElement;
+    const overlay = document.createElement("div");
+    overlay.className = "modal";
+    overlay.innerHTML = `<div class="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-message">
+      <header class="modal-head"><h3 id="confirm-dialog-title">Confirm</h3></header>
+      <p id="confirm-dialog-message">${esc(message)}</p>
+      <footer class="modal-actions">
+        <button class="btn" type="button" data-confirm-cancel>Cancel</button>
+        <button class="btn btn-danger" type="button" data-confirm-ok>${esc(confirmLabel)}</button>
+      </footer>
+    </div>`;
+    document.body.appendChild(overlay);
+    const ok = overlay.querySelector("[data-confirm-ok]");
+    const cancel = overlay.querySelector("[data-confirm-cancel]");
+    const close = (result) => {
+      overlay.remove();
+      document.removeEventListener("keydown", onKeydown, true);
+      if (opener && opener.isConnected) opener.focus();
+      resolve(result);
+    };
+    const onKeydown = (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        close(false);
+      } else if (event.key === "Tab") {
+        event.preventDefault();
+        (event.shiftKey ? cancel : ok).focus();
+      }
+    };
+    overlay.addEventListener("click", (event) => {
+      if (
+        event.target === overlay ||
+        event.target.closest("[data-confirm-cancel]")
+      )
+        close(false);
+      else if (event.target.closest("[data-confirm-ok]")) close(true);
+    });
+    document.addEventListener("keydown", onKeydown, true);
+    cancel.focus();
+  });
+}
+
 function gib(bytes) {
   return (bytes / 1073741824).toFixed(1);
 }
@@ -306,8 +350,9 @@ async function joinAlertClick(event) {
   } else if (abort) {
     const node = viewNodes.get(abort);
     const label = node ? node.name : abort.slice(0, 8);
-    const confirmed = window.confirm(
+    const confirmed = await confirmDialog(
       `Abort the introduction of ${label} (${abort.slice(0, 8)})? The node is revoked on every machine and must be re-admitted.`,
+      "Abort",
     );
     if (!confirmed) return;
     try {
@@ -350,8 +395,9 @@ async function revokeClick(event) {
   if (!node_id) return;
   const node = viewNodes.get(node_id);
   const label = node ? node.name : node_id.slice(0, 8);
-  const confirmed = window.confirm(
+  const confirmed = await confirmDialog(
     `Revoke ${label} (${node_id.slice(0, 8)})? The node leaves the roster on every machine.`,
+    "Revoke",
   );
   if (!confirmed) return;
   try {
