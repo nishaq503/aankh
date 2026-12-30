@@ -38,6 +38,7 @@ use crate::profiles;
 use crate::shared::EngineHealth;
 use crate::shared::Shared;
 use crate::shared::build_record;
+use crate::shared::config_name;
 use crate::shared::fetch_engine_models;
 use crate::shared::fetch_models;
 use crate::shared::live_health;
@@ -138,10 +139,11 @@ async fn load_model(State(shared): State<Arc<Shared>>, Json(body): Json<ModelReq
         Ok(listing) => listing,
         Err(error) => return error_response(StatusCode::SERVICE_UNAVAILABLE, "engine_unreachable", &error.to_string()),
     };
-    let state = listing.iter().find(|entry| entry.name == model).map(|entry| entry.state);
-    let Some(state) = state else {
+    let Some(entry) = listing.iter().find(|entry| config_name(&shared.spec, &entry.name) == model) else {
         return error_response(StatusCode::NOT_FOUND, "unknown_model", &format!("engine does not list {model:?}"));
     };
+    let state = entry.state;
+    let engine_id = entry.name.clone();
     if matches!(state, ModelState::Loaded | ModelState::Loading) {
         return error_response(StatusCode::CONFLICT, "busy", "model already loaded or loading");
     }
@@ -154,7 +156,7 @@ async fn load_model(State(shared): State<Arc<Shared>>, Json(body): Json<ModelReq
         state: ModelState::Loading,
         detail: None,
     });
-    tokio::spawn(run_load_operation(shared.clone(), model.clone()));
+    tokio::spawn(run_load_operation(shared.clone(), model.clone(), engine_id));
     (StatusCode::ACCEPTED, Json(OperationAccepted { operation_id, model, resolved })).into_response()
 }
 
@@ -164,8 +166,8 @@ enum LoadPoll {
     Failed(&'static str, String),
 }
 
-async fn run_load_operation(shared: Arc<Shared>, model: String) {
-    if let Err(error) = profiles::engine_load(shared.profile, &shared, &model).await {
+async fn run_load_operation(shared: Arc<Shared>, model: String, engine_id: String) {
+    if let Err(error) = profiles::engine_load(shared.profile, &shared, &engine_id).await {
         let _ = shared.events.send(AdapterEvent::Fault {
             model: Some(model.clone()),
             class: "engine_unreachable".to_owned(),
@@ -179,7 +181,7 @@ async fn run_load_operation(shared: Arc<Shared>, model: String) {
     loop {
         let outcome = tokio::select! {
             () = tokio::time::sleep_until(deadline) => LoadPoll::Failed("load_timeout", "model load timed out".to_owned()),
-            _ = interval.tick() => poll_load_once(&shared, &model).await,
+            _ = interval.tick() => poll_load_once(&shared, &engine_id).await,
         };
         match outcome {
             LoadPoll::Loaded => {
@@ -234,20 +236,21 @@ async fn unload_model(State(shared): State<Arc<Shared>>, Json(body): Json<ModelR
         Ok(listing) => listing,
         Err(error) => return error_response(StatusCode::SERVICE_UNAVAILABLE, "engine_unreachable", &error.to_string()),
     };
-    let state = listing.iter().find(|entry| entry.name == model).map(|entry| entry.state);
-    let Some(state) = state else {
+    let Some(entry) = listing.iter().find(|entry| config_name(&shared.spec, &entry.name) == model) else {
         return error_response(StatusCode::NOT_FOUND, "unknown_model", &format!("engine does not list {model:?}"));
     };
+    let state = entry.state;
+    let engine_id = entry.name.clone();
     if state != ModelState::Loaded {
         return error_response(StatusCode::CONFLICT, "not_loaded", "model is not loaded");
     }
 
-    if let Err(error) = profiles::engine_unload(shared.profile, &shared, &model).await {
+    if let Err(error) = profiles::engine_unload(shared.profile, &shared, &engine_id).await {
         return error_response(StatusCode::BAD_GATEWAY, "unload_failed", &error.to_string());
     }
 
     let operation_id = shared.next_operation_id();
-    tokio::spawn(run_unload_operation(shared.clone(), model.clone()));
+    tokio::spawn(run_unload_operation(shared.clone(), model.clone(), engine_id));
     (
         StatusCode::ACCEPTED,
         Json(OperationAccepted {
@@ -259,7 +262,7 @@ async fn unload_model(State(shared): State<Arc<Shared>>, Json(body): Json<ModelR
         .into_response()
 }
 
-async fn run_unload_operation(shared: Arc<Shared>, model: String) {
+async fn run_unload_operation(shared: Arc<Shared>, model: String, engine_id: String) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let mut interval = tokio::time::interval(Duration::from_millis(500));
     loop {
@@ -274,7 +277,7 @@ async fn run_unload_operation(shared: Arc<Shared>, model: String) {
             }
             _ = interval.tick() => {
                 let unloaded = match fetch_engine_models(&shared).await {
-                    Ok(listing) => listing.iter().find(|entry| entry.name == model).is_none_or(|entry| entry.state != ModelState::Loaded),
+                    Ok(listing) => listing.iter().find(|entry| entry.name == engine_id).is_none_or(|entry| entry.state != ModelState::Loaded),
                     Err(_) => false,
                 };
                 if unloaded {
@@ -288,6 +291,21 @@ async fn run_unload_operation(shared: Arc<Shared>, model: String) {
         state: ModelState::NotLoaded,
         detail: None,
     });
+}
+
+fn translate_model(shared: &Arc<Shared>, parsed: Option<&serde_json::Value>, body: Bytes) -> Bytes {
+    let Some(value) = parsed else {
+        return body;
+    };
+    let Some(model) = value.get("model").and_then(serde_json::Value::as_str) else {
+        return body;
+    };
+    let Some(engine_id) = lock(&shared.alias_map).get(model).cloned() else {
+        return body;
+    };
+    let mut translated = value.clone();
+    translated["model"] = serde_json::json!(engine_id);
+    serde_json::to_vec(&translated).map_or(body, Bytes::from)
 }
 
 fn resolved_config(shared: &Shared, model: &str) -> serde_json::Value {
@@ -308,10 +326,12 @@ async fn passthrough(State(shared): State<Arc<Shared>>, uri: OriginalUri, body: 
 }
 
 async fn forward(shared: &Arc<Shared>, path: &str, body: Bytes, request_id: String, abort_rx: watch::Receiver<bool>) -> Response {
-    let streaming = serde_json::from_slice::<serde_json::Value>(&body)
-        .ok()
+    let parsed = serde_json::from_slice::<serde_json::Value>(&body).ok();
+    let streaming = parsed
+        .as_ref()
         .and_then(|value| value.get("stream").and_then(serde_json::Value::as_bool).filter(|streaming| *streaming))
         .is_some();
+    let body = translate_model(shared, parsed.as_ref(), body);
 
     let start = Instant::now();
     let request = shared

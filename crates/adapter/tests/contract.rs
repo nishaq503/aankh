@@ -288,6 +288,115 @@ async fn attach_conformance_lifecycle() -> Result<()> {
 }
 
 #[tokio::test]
+async fn alias_renames_the_engine_reported_id_in_listings() -> Result<()> {
+    let fake = FakeEngine::spawn(&["--models", "/models/alpha.gguf"]).await?;
+    let address = format!("http://127.0.0.1:{}", fake.port);
+    let spec = json!({
+        "contract": CONTRACT_VERSION,
+        "profile": "basalt",
+        "mode": "attach",
+        "engine": "alias-engine",
+        "address": address,
+        "models": [ { "path": "/models/alpha.gguf", "alias": "alpha" } ],
+    });
+    let adapter = start_adapter(&spec, "alias-token").await?;
+    let client = adapter.client()?;
+    let models = client.models().await?;
+    ensure!(
+        models.iter().any(|model| model.name == "alpha"),
+        "the configured alias surfaces in the listing: {models:?}"
+    );
+    ensure!(
+        !models.iter().any(|model| model.name == "/models/alpha.gguf"),
+        "the alias replaces the raw engine-reported id: {models:?}"
+    );
+    let record = client.metrics().await?;
+    ensure!(
+        record.models.iter().any(|model| model.name == "alpha"),
+        "the alias surfaces in the telemetry record: {:?}",
+        record.models
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn engines_without_alias_keep_the_engine_reported_id() -> Result<()> {
+    let fake = FakeEngine::spawn(&["--models", "/models/alpha.gguf"]).await?;
+    let address = format!("http://127.0.0.1:{}", fake.port);
+    let spec = json!({
+        "contract": CONTRACT_VERSION,
+        "profile": "basalt",
+        "mode": "attach",
+        "engine": "plain-engine",
+        "address": address,
+        "models": [ { "path": "/models/alpha.gguf" } ],
+    });
+    let adapter = start_adapter(&spec, "plain-token").await?;
+    let models = adapter.client()?.models().await?;
+    ensure!(
+        models.iter().any(|model| model.name == "/models/alpha.gguf"),
+        "no alias configured: the engine-reported id stays visible: {models:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn alias_dispatch_translates_to_the_engine_reported_id() -> Result<()> {
+    let fake = FakeEngine::spawn(&["--models", "/models/alpha.gguf", "--load-delay", "0.2"]).await?;
+    let address = format!("http://127.0.0.1:{}", fake.port);
+    let spec = json!({
+        "contract": CONTRACT_VERSION,
+        "profile": "basalt",
+        "mode": "attach",
+        "engine": "dispatch-engine",
+        "address": address,
+        "models": [ { "path": "/models/alpha.gguf", "alias": "alpha" } ],
+    });
+    let adapter = start_adapter(&spec, "dispatch-token").await?;
+    let client = adapter.client()?;
+    let accepted = client.load_model("alpha").await?;
+    ensure!(!accepted.operation_id.is_empty(), "load returns an operation id");
+    let state_client = reqwest::Client::builder().no_proxy().build().context("build state client")?;
+    let state_url = format!("http://127.0.0.1:{}/__harness/state", fake.port);
+    let loaded = poll_until(Duration::from_secs(15), || async {
+        let state: Value = state_client
+            .get(&state_url)
+            .send()
+            .await
+            .context("harness state")?
+            .json()
+            .await
+            .context("harness body")?;
+        let loaded = state.get("loaded").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(loaded.contains(&json!("/models/alpha.gguf")).then_some(()))
+    })
+    .await?;
+    ensure!(loaded.is_some(), "the load reached the engine under the engine-reported id, not the alias");
+    let settled = poll_until(Duration::from_secs(15), || async {
+        let models = client.models().await?;
+        let alpha = models.iter().find(|model| model.name == "alpha");
+        Ok(alpha.is_some_and(|info| info.state == ModelState::Loaded).then_some(()))
+    })
+    .await?;
+    ensure!(settled.is_some(), "alpha reads loaded under the alias once the load settles");
+    client.unload_model("alpha").await?;
+    let raw = reqwest::Client::builder().no_proxy().build().context("build raw client")?;
+    let response = raw
+        .post(format!("http://127.0.0.1:{}/v1/chat/completions", adapter.handshake.port))
+        .bearer_auth("dispatch-token")
+        .json(&json!({"model": "alpha", "messages": []}))
+        .send()
+        .await
+        .context("chat request")?;
+    let value: Value = response.json().await.context("chat body")?;
+    ensure!(
+        value.get("model").and_then(Value::as_str) == Some("/models/alpha.gguf"),
+        "the forwarded completion carries the engine-reported id: {value:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn wrong_contract_version_is_permanent_failure() -> Result<()> {
     let mut spec = attach_spec("gate", "http://127.0.0.1:1");
     spec["contract"] = json!(999);

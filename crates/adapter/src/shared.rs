@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::path::Path;
@@ -248,6 +249,7 @@ pub(crate) struct Shared {
     pub events: broadcast::Sender<AdapterEvent>,
     pub diag: Diagnostics,
     pub overrides: Mutex<HashMap<String, ModelState>>,
+    pub alias_map: Mutex<HashMap<String, String>>,
     pub instance_refs: Mutex<HashMap<String, String>>,
     pub next_id: AtomicU64,
 }
@@ -283,6 +285,7 @@ impl Shared {
             events: broadcast::channel(256).0,
             diag: Diagnostics::default(),
             overrides: Mutex::new(HashMap::new()),
+            alias_map: Mutex::new(HashMap::new()),
             instance_refs: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
         })
@@ -885,6 +888,18 @@ pub(crate) fn model_name(model: &ModelSpec) -> String {
     }
 }
 
+pub(crate) fn config_name<'a>(spec: &'a EngineSpec, engine_name: &'a str) -> Cow<'a, str> {
+    match spec
+        .models
+        .iter()
+        .find(|model| model.path == engine_name)
+        .and_then(|model| model.alias.as_deref())
+    {
+        Some(alias) => Cow::Borrowed(alias),
+        None => Cow::Borrowed(engine_name),
+    }
+}
+
 pub(crate) async fn query_engine_health(shared: &Shared) -> EngineHealth {
     profiles::health_probe(shared.profile, shared).await
 }
@@ -971,7 +986,13 @@ async fn fetch_engine_metrics_text(shared: &Shared) -> Result<String> {
 pub(crate) async fn fetch_models(shared: &Shared) -> Result<Vec<ModelInfo>> {
     let mut rows = profiles::engine_models(shared.profile, shared).await?;
     let overrides = lock(&shared.overrides);
+    let mut alias_map = lock(&shared.alias_map);
     for row in &mut rows {
+        let public = config_name(&shared.spec, &row.name).into_owned();
+        if public != row.name {
+            alias_map.insert(public.clone(), row.name.clone());
+        }
+        row.name = public;
         if let Some(state) = overrides.get(&row.name) {
             row.state = *state;
         }
