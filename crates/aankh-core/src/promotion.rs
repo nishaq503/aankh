@@ -333,6 +333,7 @@ pub struct HubCapability {
 struct Serving {
     epoch: u64,
     tasks: Vec<JoinHandle<()>>,
+    serve_task: JoinHandle<()>,
     shutdown_tx: watch::Sender<bool>,
 }
 
@@ -368,18 +369,18 @@ impl HubCapability {
                 }
                 _ => None,
             };
+            let wire_exited_epoch = serving.as_ref().filter(|current| current.serve_task.is_finished()).map(|current| current.epoch);
+            if let Some(epoch) = wire_exited_epoch {
+                halt_serving(&mut serving);
+                error!(epoch, "hub wire server task exited while serving");
+            }
             let restart = match (serving.as_ref(), desired) {
                 (None, Some(epoch)) => Some(epoch),
                 (Some(current), Some(epoch)) if current.epoch != epoch => Some(epoch),
                 _ => None,
             };
             if serving.is_some() && (desired.is_none() || restart.is_some()) {
-                let reason = if desired.is_none() {
-                    "the current-hub record belongs to another node"
-                } else {
-                    "the hub epoch moved"
-                };
-                stop_serving(&mut serving, reason);
+                stop_serving(&mut serving, demotion_reason(&record, desired));
                 if desired.is_none() && matches!(record, Ok(Some(_))) {
                     clear_claim(&self.data_dir);
                 }
@@ -416,18 +417,24 @@ impl HubCapability {
                 .with_provenance(provenance_tx),
         );
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let mut tasks = Vec::new();
-        tasks.push(tokio::spawn(engine.run(event_rx)));
-        tasks.push(tokio::spawn(drain_provenance(provenance_rx, Arc::clone(&self.outbox), epoch)));
+        let tasks = vec![
+            tokio::spawn(engine.run(event_rx)),
+            tokio::spawn(drain_provenance(provenance_rx, Arc::clone(&self.outbox), epoch)),
+        ];
         let roster = Arc::clone(&self.roster);
         let hub_state = Arc::clone(&self.hub_state);
-        tasks.push(tokio::spawn(async move {
+        let serve_task = tokio::spawn(async move {
             if let Err(error) = wire::hub::serve_with_listener(listener, roster, identity, hub_state, dispatch_rx, event_tx, shutdown_rx).await {
                 error!(%error, "hub wire server stopped");
             }
-        }));
+        });
         info!(epoch, bind = %self.bind, "hub capability serving");
-        Ok(Serving { epoch, tasks, shutdown_tx })
+        Ok(Serving {
+            epoch,
+            tasks,
+            serve_task,
+            shutdown_tx,
+        })
     }
 
     async fn replicate_once(&self, epoch: u64) -> bool {
@@ -476,13 +483,29 @@ async fn drain_provenance(mut provenance_rx: mpsc::UnboundedReceiver<Message>, o
     }
 }
 
-fn stop_serving(serving: &mut Option<Serving>, reason: &str) {
-    let Some(current) = serving.take() else {
-        return;
-    };
+fn demotion_reason(record: &Result<Option<HubRecord>>, desired: Option<u64>) -> &'static str {
+    if desired.is_some() {
+        return "the hub epoch moved";
+    }
+    match record {
+        Err(_) => "storage authority cannot be confirmed",
+        Ok(None) => "the current-hub record is gone",
+        Ok(Some(_)) => "the current-hub record belongs to another node",
+    }
+}
+
+fn halt_serving(serving: &mut Option<Serving>) -> Option<u64> {
+    let current = serving.take()?;
     let _ = current.shutdown_tx.send(true);
     for task in current.tasks {
         task.abort();
     }
-    error!(epoch = current.epoch, reason, "hub capability demoted");
+    current.serve_task.abort();
+    Some(current.epoch)
+}
+
+fn stop_serving(serving: &mut Option<Serving>, reason: &str) {
+    if let Some(epoch) = halt_serving(serving) {
+        error!(epoch, reason, "hub capability demoted");
+    }
 }

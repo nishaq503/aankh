@@ -107,7 +107,7 @@ pub const INITIAL_EPOCH: u64 = 1;
 const ROSTER_POLL: Duration = Duration::from_secs(1);
 const HUB_FRAME_LIMIT: usize = 8 * 1024 * 1024;
 const PRE_AUTH_LIMIT: usize = 16 * 1024;
-const MAX_PENDING_HANDSHAKES: usize = 64;
+pub const MAX_PENDING_HANDSHAKES: usize = 64;
 const OUTGOING_CAPACITY: usize = 64;
 
 #[derive(Debug, Clone)]

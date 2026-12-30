@@ -308,6 +308,39 @@ async fn admitted_node_welcomes_with_full_roster() -> Result<()> {
 }
 
 #[tokio::test]
+async fn failing_handshakes_never_wedge_the_hub_listener() -> Result<()> {
+    let root = scratch_dir("handshake-failure")?;
+    let roster = open_roster(&root)?;
+    let hub_key = NodeKey::generate();
+    let node_key = NodeKey::generate();
+    roster.admit(&entry(&hub_key, "hub-rig")).context("self-admit hub")?;
+    roster.admit(&entry(&node_key, "rig-2")).context("admit node")?;
+    let hub_state = open_hub_state(&root)?;
+    let hub_address = start_hub(Arc::clone(&roster), &hub_key, hub_state).await?;
+
+    let storm: Vec<_> = (0..hub::MAX_PENDING_HANDSHAKES + 6)
+        .map(|_| {
+            let hub_address = hub_address.clone();
+            tokio::spawn(async move {
+                if let Ok(mut ws) = tls::connect(&hub_address, None).await {
+                    let _ = ws.send(WsMessage::from("not json".to_owned())).await;
+                    let _ = ws.flush().await;
+                }
+            })
+        })
+        .collect();
+    for task in storm {
+        let _ = task.await;
+    }
+
+    let (_tx, rx) = mpsc::channel(8);
+    let state = spawn_node(&hub_address, node_key, "rig-2", test_outbox()?, rx)?;
+    let established = wait_until(|| state.epoch() == hub::INITIAL_EPOCH, TEST_TIMEOUT).await;
+    ensure!(established, "node never welcomed after failed handshakes: refusal {:?}", state.last_refusal());
+    Ok(())
+}
+
+#[tokio::test]
 async fn roster_update_propagates_to_connected_nodes() -> Result<()> {
     let root = scratch_dir("propagation")?;
     let roster = open_roster(&root)?;

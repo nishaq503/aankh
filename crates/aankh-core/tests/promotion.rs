@@ -275,6 +275,42 @@ async fn bootstrap_promotion_claims_the_record_and_serves() -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_failed_serve_start_keeps_the_capability_tick_loop_alive() -> Result<()> {
+    let root = scratch_dir("serve-start-failure")?;
+    let storage = start_storage(&root, "s").await?;
+    let a = start_capability(&root, "a", &storage.address)?;
+    storage.store.set_hub_ids([a.key.node_id()]);
+    let occupant = std::net::TcpListener::bind(("127.0.0.1", a.port)).context("occupy the hub port")?;
+    bootstrap_promote(&a, &storage.address).await?;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    ensure!(!a.task.is_finished(), "the capability tick loop exited after a failed serve start");
+    ensure!(load_claim(&a.data_dir)?.is_some(), "a failed serve start must not clear the claim");
+    let occupied = tokio::time::timeout(Duration::from_secs(2), tls::connect(&a.address, None)).await;
+    let occupied_refused = match occupied {
+        Err(_) => true,
+        Ok(result) => result.is_err(),
+    };
+    ensure!(occupied_refused, "the hub must not serve through the occupied port");
+    drop(occupant);
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    let mut serving = false;
+    while tokio::time::Instant::now() < deadline {
+        let probe = tokio::time::timeout(Duration::from_secs(2), tls::connect(&a.address, None)).await;
+        if probe.is_ok_and(|result| result.is_ok()) {
+            serving = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    ensure!(serving, "the hub never resumed serving after the port freed");
+    ensure!(!a.task.is_finished(), "the capability tick loop exited during recovery");
+    ensure!(load_claim(&a.data_dir)?.is_some(), "recovery must keep the claim");
+    a.task.abort();
+    storage.task.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn direct_promotion_moves_state_and_reforms_the_cluster() -> Result<()> {
     let root = scratch_dir("direct")?;
     let storage = start_storage(&root, "s").await?;
